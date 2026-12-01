@@ -216,6 +216,10 @@ export async function reservationAudit(db: Database, userId: string, rid: string
 export async function readReservationByToken(db: Database, config: Config, token: string, lock = false): Promise<ReservationRecord> {
   if (lock) {
     const candidate = await readReservationByToken(db, config, token);
+    // 与商家路径保持 restaurant → reservation 锁序：后续事件/邮件外键需对 restaurants 取 KEY SHARE，
+    // 若先锁订位再等餐厅，会与持有餐厅 FOR UPDATE、正等待该订位的商家处理互相死锁。
+    // 不检查餐厅状态：停用后顾客仍保留查看/取消已有订位的权利。
+    await db.query('SELECT id FROM restaurants WHERE id=$1 FOR UPDATE', [candidate.restaurant_id]);
     await readReservation(db, candidate.restaurant_id, candidate.id, true);
     await db.query(`SELECT id FROM reservation_access_tokens WHERE token_hash=$1
       AND restaurant_id=$2 AND reservation_id=$3 FOR UPDATE`, [tokenHash(config, token), candidate.restaurant_id, candidate.id]);

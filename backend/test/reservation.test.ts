@@ -237,6 +237,72 @@ test('顾客令牌查询、取消与终态保护', async () => {
   assert.equal(finalCancel.json().code, 'RESERVATION_FINAL');
 });
 
+test('顾客取消与商家处理同一订位按 restaurant → reservation 同序加锁，不死锁', async () => {
+  const operator = await actor(`lock-order-${randomUUID()}@example.com`);
+  const { slug, rid } = await shop(operator, 'Lock Order Shop');
+  const created = await submit(slug, booking(slug));
+  assert.equal(created.response.statusCode, 201, created.response.body);
+  const token = created.response.json().manage_token as string;
+  const reservationId = (await owner.query('SELECT id FROM reservations WHERE restaurant_id=$1', [rid])).rows[0].id;
+  // 模拟商家路径：已持有餐厅 FOR UPDATE，随后才去锁订位行。
+  const merchant = await pool.connect();
+  try {
+    await merchant.query('BEGIN');
+    const merchantPid = (await merchant.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+    await merchant.query('SELECT id FROM restaurants WHERE id=$1 FOR UPDATE', [rid]);
+    const cancel = app.inject({ method: 'POST', url: `/api/v1/public/reservations/${token}/cancel`,
+      headers: { 'content-type': 'application/json', origin: config.website!.publicOrigin },
+      payload: { expected_revision: 1 } });
+    // 顾客取消必须在餐厅锁上等待，而不是先拿到订位行锁。
+    const deadline = Date.now() + 5000;
+    let waiting = false;
+    do {
+      waiting = Boolean((await owner.query(`SELECT 1 FROM pg_stat_activity WHERE usename='restaurant_test_app'
+        AND $1::int=ANY(pg_blocking_pids(pid))`, [merchantPid])).rowCount);
+    } while (!waiting && Date.now() < deadline);
+    assert.ok(waiting, '顾客取消应在餐厅锁处等待');
+    const held = (await owner.query(`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+      WHERE c.relname='reservations' AND l.locktype='tuple' AND l.granted`)).rows[0].n;
+    assert.equal(held, 0, '等待餐厅锁时顾客不能已持有订位行元组锁');
+    // 旧实现在此处死锁（PG 检测后中止其中一方）；新锁序下商家可直接锁到订位并完成。
+    const row = await merchant.query('SELECT status FROM reservations WHERE restaurant_id=$1 AND id=$2 FOR UPDATE', [rid, reservationId]);
+    assert.equal(row.rows[0].status, 'pending');
+    await merchant.query('COMMIT');
+    const response = await cancel;
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(response.json().reservation.status, 'cancelled');
+  } catch (error) {
+    await merchant.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    merchant.release();
+  }
+});
+
+test('真实商家拒绝与顾客取消并发：一方成功、另一方得到明确冲突，不出现死锁 503', async () => {
+  const operator = await actor(`race-${randomUUID()}@example.com`);
+  const { slug, rid } = await shop(operator, 'Race Shop');
+  for (let round = 0; round < 6; round += 1) {
+    const created = await submit(slug, booking(slug, { local_time: `${12 + round}:00` }));
+    assert.equal(created.response.statusCode, 201, created.response.body);
+    const token = created.response.json().manage_token as string;
+    const reservationId = (await owner.query(`SELECT id FROM reservations WHERE restaurant_id=$1 AND public_reference=$2`,
+      [rid, created.response.json().reservation.reference])).rows[0].id;
+    const [guest, merchant] = await Promise.all([
+      app.inject({ method: 'POST', url: `/api/v1/public/reservations/${token}/cancel`,
+        headers: { 'content-type': 'application/json', origin: config.website!.publicOrigin },
+        payload: { expected_revision: 1 } }),
+      request('POST', `/restaurants/${rid}/reservations/${reservationId}/decision`, operator,
+        { decision: 'decline', expected_revision: 1, reason: 'Fully booked' }, { 'idempotency-key': id('race') }),
+    ]);
+    const statuses = [guest.statusCode, merchant.statusCode].sort();
+    assert.deepEqual(statuses, [200, 409], `${guest.body} | ${merchant.body}`);
+    const final = (await owner.query('SELECT status,revision FROM reservations WHERE id=$1', [reservationId])).rows[0];
+    assert.equal(final.revision, 2);
+    assert.ok(['cancelled', 'declined'].includes(final.status));
+  }
+});
+
 test('商家处理：确认幂等、审计、跨店隔离与邮箱通知', async () => {
   const operator = await actor(`merchant-${randomUUID()}@example.com`);
   const { slug, rid } = await shop(operator, 'Merchant Shop');
