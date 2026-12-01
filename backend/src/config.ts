@@ -15,7 +15,7 @@ export interface Config {
   storageMode: 'local' | 's3';
   storageLocalRoot: string;
   s3?: { region: string; bucket: string; endpoint?: string; forcePathStyle: boolean };
-  website?: { apiKey?: string; baseUrl: string; model: string; publicOrigin: string; port: number; host: string; baseDomain?: string };
+  website?: { apiKey?: string; baseUrl: string; model: string; publicOrigin: string; port: number; host: string; hosted?: boolean; baseDomain?: string };
   emailMode: 'disabled' | 'smtp' | 'postmark';
   smtp?: { host: string; port: number; secure: boolean; user: string; pass: string; from: string };
   postmark?: { serverToken: string; from: string };
@@ -26,7 +26,48 @@ function parseConfigUrl(value: string, key: 'DATABASE_URL' | 'MIGRATION_DATABASE
   catch { throw new Error(`无效配置 ${key}`); }
 }
 
+export type WebsiteDeploymentMode = 'local' | 'hosted' | 'unconfigured';
+
+function hostedWebsiteOrigin(value: string, appOrigin: string): string | null {
+  try {
+    const url = new URL(value);
+    const labels = url.hostname.split('.');
+    if (url.protocol !== 'https:' || url.port || url.username || url.password || url.origin === appOrigin ||
+        (value !== url.origin && value !== `${url.origin}:443`) || url.hostname.length > 253 || labels.length < 2 ||
+        labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ||
+        !/[a-z]/.test(labels.at(-1)!) || /(?:^|\.)(?:localhost|local|internal|lan|home)$/.test(url.hostname)) return null;
+    return url.origin;
+  } catch { return null; }
+}
+
+export function websitePublicOrigin(config: Config): string | null {
+  const website = config.website;
+  if (!website || (website.hosted !== undefined && typeof website.hosted !== 'boolean')) return null;
+  if (website.hosted === true) return hostedWebsiteOrigin(website.publicOrigin, config.appOrigin);
+  if (config.nodeEnv === 'production') return null;
+  try {
+    const url = new URL(website.publicOrigin);
+    if (url.protocol !== 'http:' || url.origin !== website.publicOrigin || url.username || url.password ||
+        url.origin === config.appOrigin || !['localhost', '127.0.0.1'].includes(url.hostname) ||
+        Number(url.port) !== website.port) return null;
+    return url.origin;
+  } catch { return null; }
+}
+
+export function websiteDeploymentMode(config: Config): WebsiteDeploymentMode {
+  if (!websitePublicOrigin(config)) return 'unconfigured';
+  return config.website?.hosted === true ? 'hosted' : 'local';
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  return parseServiceConfig(env);
+}
+// The public Sites process only queues reservation messages. It has no reason to
+// hold provider/model credentials; backend and mail keep their production checks.
+export function loadSitesConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  return parseServiceConfig({ ...env, EMAIL_MODE: 'disabled', DEEPSEEK_API_KEY: undefined }, true);
+}
+function parseServiceConfig(env: NodeJS.ProcessEnv, sitesOnly = false): Config {
   const required = (key: string): string => {
     const value = env[key];
     if (!value) throw new Error(`缺少配置 ${key}`);
@@ -52,7 +93,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (Buffer.byteLength(tokenPepper) < 32 || Buffer.byteLength(cursorSecret) < 32) throw new Error('TOKEN_PEPPER/CURSOR_SECRET 至少32字节');
   if (!/^[a-fA-F0-9]{64}$/.test(outboxEncryptionKey)) throw new Error('OUTBOX_ENCRYPTION_KEY 必须64位hex');
   const emailMode = env.EMAIL_MODE ?? (nodeEnv === 'production' ? 'smtp' : 'disabled');
-  if (!['disabled', 'smtp', 'postmark'].includes(emailMode) || (nodeEnv === 'production' && emailMode === 'disabled')) throw new Error('无效配置 EMAIL_MODE');
+  if (!['disabled', 'smtp', 'postmark'].includes(emailMode) || (nodeEnv === 'production' && emailMode === 'disabled' && !sitesOnly)) throw new Error('无效配置 EMAIL_MODE');
   let smtp: Config['smtp'], postmark: Config['postmark'];
   if (emailMode === 'smtp') {
     const secure = env.SMTP_SECURE ?? 'true';
@@ -87,14 +128,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (baseUrl !== 'https://api.deepseek.com') throw new Error('本轮仅允许已核验的 DeepSeek 官方接口，禁止向未知主机发送密钥');
   const model = env.DEEPSEEK_MODEL ?? 'deepseek-flash';
   if (model !== 'deepseek-flash') throw new Error('本轮指定 DeepSeek V4.1 Flash，model 必须 deepseek-flash');
+  const hostedFlag = env.SITE_HOSTED_ENABLED ?? 'false';
+  if (!['true', 'false'].includes(hostedFlag)) throw new Error('无效配置 SITE_HOSTED_ENABLED');
+  const hosted = hostedFlag === 'true';
   const sitePort = number('SITE_PORT', 4174);
-  const publicOrigin = env.SITE_PUBLIC_ORIGIN ?? `http://localhost:${sitePort}`;
+  // Railway routes public traffic and deployment health checks to $PORT. A Sites
+  // process listening on a different SITE_PORT would never receive either.
+  if (sitesOnly && hosted && env.PORT !== undefined && Number(env.PORT) !== sitePort)
+    throw new Error('托管站点 PORT 与 SITE_PORT 必须一致');
+  let publicOrigin = hosted ? required('SITE_PUBLIC_ORIGIN') : env.SITE_PUBLIC_ORIGIN ?? `http://localhost:${sitePort}`;
   const publicAddress = parseConfigUrl(publicOrigin, 'SITE_PUBLIC_ORIGIN');
-  if (publicAddress.origin !== publicOrigin || publicAddress.username || publicAddress.password || publicOrigin === origin ||
-      !['http:', 'https:'].includes(publicAddress.protocol)) throw new Error('SITE_PUBLIC_ORIGIN 必须为独立站点 origin');
-  if (nodeEnv !== 'production' && (!['localhost', '127.0.0.1'].includes(publicAddress.hostname) || publicAddress.protocol !== 'http:' || Number(publicAddress.port) !== sitePort)) throw new Error('本轮本地站点只允许独立端口的回环 HTTP 地址');
-  if (nodeEnv === 'production' && publicAddress.protocol !== 'https:') throw new Error('正式站点必须配置 HTTPS origin，公网发布尚未验收');
-  const website = { apiKey: env.DEEPSEEK_API_KEY, baseUrl, model, publicOrigin, port: sitePort, host: '127.0.0.1', baseDomain: env.SITE_BASE_DOMAIN };
+  if (hosted) {
+    const hostedOrigin = hostedWebsiteOrigin(publicOrigin, origin);
+    if (!hostedOrigin) throw new Error('SITE_PUBLIC_ORIGIN 必须为独立公共 DNS 主机的精确 HTTPS origin');
+    publicOrigin = hostedOrigin;
+  } else {
+    if (publicAddress.origin !== publicOrigin || publicAddress.username || publicAddress.password || publicOrigin === origin ||
+        !['http:', 'https:'].includes(publicAddress.protocol)) throw new Error('SITE_PUBLIC_ORIGIN 必须为独立站点 origin');
+    if (nodeEnv !== 'production' && (!['localhost', '127.0.0.1'].includes(publicAddress.hostname) || publicAddress.protocol !== 'http:' || Number(publicAddress.port) !== sitePort)) throw new Error('本轮本地站点只允许独立端口的回环 HTTP 地址');
+    if (nodeEnv === 'production' && env.SITE_PUBLIC_ORIGIN !== undefined && publicAddress.protocol !== 'https:') throw new Error('生产 SITE_PUBLIC_ORIGIN 必须 HTTPS');
+  }
+  const siteHost = env.SITE_HOST ?? (hosted ? '::' : '127.0.0.1');
+  if (!siteHost || /[\s/@?#\\]/.test(siteHost)) throw new Error('无效配置 SITE_HOST');
+  const website = { apiKey: env.DEEPSEEK_API_KEY, baseUrl, model, publicOrigin, port: sitePort, host: siteHost, hosted, baseDomain: env.SITE_BASE_DOMAIN };
   return { nodeEnv: nodeEnv as Config['nodeEnv'], databaseUrl, migrationDatabaseUrl: env.MIGRATION_DATABASE_URL, appOrigin: origin, host: env.HOST ?? '127.0.0.1', port: number('PORT', 4000), tokenPepper, cursorSecret, outboxEncryptionKey, storageMode: storageMode as Config['storageMode'], storageLocalRoot, s3, website, emailMode: emailMode as Config['emailMode'], smtp, postmark };
 }
 

@@ -8,7 +8,7 @@ import type { Asset, AssetKind } from './assets-types';
 import { profileFields } from './profile';
 import type { Restaurant } from './types';
 import {
-  isWebsiteJobActive, isWebsiteWriteUncertain, safeLocalPublicationUrl,
+  isWebsiteJobActive, isWebsiteWriteUncertain, safePublicationUrl,
   websiteApi, websiteSlugPattern,
 } from './website-api';
 import {
@@ -737,7 +737,8 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     } });
   }
   async function reviewPublication() {
-    if (!selected || !preview || preview.versionId !== selected.id || preview.checksum !== selected.checksum || inputLocked || jobsActive || restaurantDirty || contentDirty || !active || reviewFlightRef.current) return;
+    if (!selected || !preview || preview.versionId !== selected.id || preview.checksum !== selected.checksum || inputLocked || jobsActive || restaurantDirty || contentDirty || !active || reviewFlightRef.current
+      || !['local', 'hosted'].includes(state?.publication.deployment_mode ?? '')) return;
     const candidateId = selected.id;
     const controller = new AbortController(); reviewFlightRef.current = controller; setReviewPending(true); setError(null);
     try {
@@ -763,7 +764,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   const publishStale = !!publishReview && !!workbenchReport && (workbenchReport.publication.revision !== publishReview.input.expected_revision
     || workbenchReport.current_public_content_hash !== publishReview.report.current_public_content_hash);
   function publish() {
-    if (publishStale || !publishReview || !publishTarget || selectedId !== publishTarget.id || preview?.versionId !== publishTarget.id || !state || inputLocked || jobsActive || !publicationConfirmed || publishReview.report.publication.deployment_mode !== 'local'
+    if (publishStale || !publishReview || !publishTarget || selectedId !== publishTarget.id || preview?.versionId !== publishTarget.id || !state || inputLocked || jobsActive || !publicationConfirmed || !['local', 'hosted'].includes(publishReview.report.publication.deployment_mode) || !['local', 'hosted'].includes(state.publication.deployment_mode)
       || publicationNeedsCheck || checking || loadError || restaurantDirty || contentDirty || !['draft', 'active'].includes(restaurant.status)
       || ((publishReview.input.content_mode === 'historical' || publishReview.version.origin === 'legacy') && !historicalConfirmed)) return;
     if (publishReview.input.slug !== undefined && !websiteSlugPattern.test(publishReview.input.slug)) return;
@@ -825,7 +826,8 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
       if (previewFlightRef.current === controller) { previewFlightRef.current = null; setPreviewPending(false); }
     }
   }
-  const publicUrl = state ? safeLocalPublicationUrl(state.publication.url, state.publication.slug) : null;
+  const publicUrl = state ? safePublicationUrl(state.publication.url, state.publication.slug, state.publication.deployment_mode) : null;
+  const publicationAvailable = !!state && ['local', 'hosted'].includes(state.publication.deployment_mode);
   const prefix = `website-${restaurant.id}`;
   const activeJobs = state?.jobs.filter(isWebsiteJobActive) ?? [];
   const generationJobs = [...(state?.jobs ?? [])].filter(job => job.kind === 'generate')
@@ -925,18 +927,18 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
       <button type="button" onClick={() => { autoPreviewRef.current = preview.versionId; closePreview(); }}>Close preview</button>
     </section> : !previewPending && <div className="wb-notice"><p>{selected ? "The saved preview is not open." : "Create a draft to preview your website."}</p>{selected && <button type="button" disabled={!active} onClick={() => void openPreview(selected)}>Open saved preview</button>}</div>}
   </>;
-  const publicationPanel = <section className="wb-publication"><p className="wb-small">{publicUrl ? "Local test only · not a public domain" : "Publishing requires the local deployment service."}{publishedNumber ? ` · Published v${publishedNumber}` : ""}</p>
+  const publicationPanel = <section className="wb-publication"><p className="wb-small">{state?.publication.deployment_mode === 'local' ? "Local test only · not a public domain" : state?.publication.deployment_mode === 'hosted' ? publicUrl ? "Public link ready · hosted website" : "Hosted publication configured · no public link available yet" : "Website publication is not configured."}{publishedNumber ? ` · Published v${publishedNumber}` : ""}</p>
     {publicationNeedsCheck && <p className="wb-notice">Original publication was acknowledged. Current publication still needs a read check; do not resubmit.</p>}
-    <button type="button" className="primary-button" disabled={!preview || !selected || preview.versionId !== selected.id || inputLocked || jobsActive || contentDirty || restaurantDirty || !!loadError || publicationNeedsCheck || state?.publication.deployment_mode !== "local"} onClick={() => void reviewPublication()}>{reviewPending ? "Reading review…" : preview ? `Publish preview v${preview.versionNumber}` : "Publish saved preview"}</button>
+    <button type="button" className="primary-button" disabled={!preview || !selected || preview.versionId !== selected.id || inputLocked || jobsActive || contentDirty || restaurantDirty || !!loadError || publicationNeedsCheck || !publicationAvailable} onClick={() => void reviewPublication()}>{reviewPending ? "Reading review…" : preview ? `Publish preview v${preview.versionNumber}` : "Publish saved preview"}</button>
     {publishReview && publishTarget && publicationConfirmed && <section className="wb-review" role="dialog" aria-modal="false" aria-labelledby={`${prefix}-publish-review`}><h3 id={`${prefix}-publish-review`}>Review preview v{publishReview.version.version_number}</h3>{publishStale && <p role="alert">Saved facts or publication changed. Cancel and review this draft again.</p>}<p>Target: {publishReview.version.id}</p><p className="wb-small">Publication revision {publishReview.input.expected_revision}. This publishes only the reviewed website; it never restores restaurant or menu data.</p>
-      {!publishReview.report.publication.slug && <label className="field" htmlFor={`${prefix}-slug`}>Local website path<input id={`${prefix}-slug`} value={slug} minLength={3} maxLength={50} pattern={websiteSlugPattern.source} disabled={pending !== null || !!attempt} onChange={event => { setSlug(event.target.value); setPublishReview(current => current ? { ...current, input: { ...current.input, slug: event.target.value } } : null); }} /><span className="wb-small">3–50 lowercase letters / digits / hyphens. Not a domain registration.</span></label>}
+      {!publishReview.report.publication.slug && <label className="field" htmlFor={`${prefix}-slug`}>{publishReview.report.publication.deployment_mode === 'local' ? 'Local website path' : 'Website path'}<input id={`${prefix}-slug`} value={slug} minLength={3} maxLength={50} pattern={websiteSlugPattern.source} disabled={pending !== null || !!attempt} onChange={event => { setSlug(event.target.value); setPublishReview(current => current ? { ...current, input: { ...current.input, slug: event.target.value } } : null); }} /><span className="wb-small">3–50 lowercase letters / digits / hyphens. Not a domain registration.</span></label>}
       {publishReview.contentReview ? <WebsiteContentReviewPanel review={publishReview.contentReview} /> : publishReview.version.origin === 'content_refresh' && <p className="wb-small">The previous content-save comparison is not retained in this session. Review the saved preview; current restaurant differences below are not a comparison with the published website.</p>}
       {(publishReview.input.content_mode === "historical" || publishReview.version.origin === 'legacy') && <><p className="wb-notice">This draft contains historical facts that differ from the saved restaurant. Review the differences before restoring this website.</p><h4>Historical version vs saved restaurant</h4><WebsiteDifferences differences={publishReview.report.differences} beforeLabel="Historical version" afterLabel="Saved restaurant" /><label className="wb-check"><input type="checkbox" checked={historicalConfirmed} disabled={pending !== null || !!attempt} onChange={event => setHistoricalConfirmed(event.target.checked)} />I reviewed the historical facts. Publish this website without restoring restaurant data.</label></>}
-      <button type="button" className="primary-button" disabled={publishStale || inputLocked || jobsActive || contentDirty || restaurantDirty || ((publishReview.input.content_mode === "historical" || publishReview.version.origin === 'legacy') && !historicalConfirmed) || (publishReview.input.slug !== undefined && !websiteSlugPattern.test(publishReview.input.slug))} onClick={publish}>Confirm publish</button><button type="button" disabled={pending !== null} onClick={() => { setPublishTarget(null); setPublishReview(null); setPublicationConfirmed(false); }}>Cancel</button>
+      <button type="button" className="primary-button" disabled={publishStale || inputLocked || jobsActive || contentDirty || restaurantDirty || !publicationAvailable || !['local', 'hosted'].includes(publishReview.report.publication.deployment_mode) || ((publishReview.input.content_mode === "historical" || publishReview.version.origin === 'legacy') && !historicalConfirmed) || (publishReview.input.slug !== undefined && !websiteSlugPattern.test(publishReview.input.slug))} onClick={publish}>Confirm publish</button><button type="button" disabled={pending !== null} onClick={() => { setPublishTarget(null); setPublishReview(null); setPublicationConfirmed(false); }}>Cancel</button>
     </section>}
   </section>;
   if (expired) return <p role="alert">Session expired. Sign in again; original requests will not be replayed.</p>;
   return <WebsiteWorkbench restaurantId={restaurant.id} active={active} busy={busy || pending !== null || !!attempt || reviewPending} restaurantDirty={restaurantDirty} selectedId={selectedId} previewVersion={preview ? { id: preview.versionId, version_number: preview.versionNumber } : undefined}
-    refreshToken={`${restaurant.revision}:${state?.menu.revision ?? 0}:${state?.publication.revision ?? 0}:${jobsActive}:${reload}`} design={design} preview={previewPanel} status={status} publication={publicationPanel}
+    refreshToken={`${restaurant.revision}:${state?.menu.revision ?? 0}:${state?.publication.revision ?? 0}:${state?.publication.deployment_mode ?? 'unconfigured'}:${state?.publication.url ?? ''}:${jobsActive}:${reload}`} design={design} preview={previewPanel} status={status} publication={publicationPanel}
     onPreview={selectVersion} onReport={reportChanged} onSaved={onContentSaved} onContentReview={contentReviewChanged} onDirtyChange={contentChanged} onBusyChange={contentRequestChanged} />;
 }

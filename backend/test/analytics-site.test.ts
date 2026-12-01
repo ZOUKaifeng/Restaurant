@@ -94,15 +94,16 @@ beforeEach(async () => {
   await owner.query(`TRUNCATE ${tables}`);
   fixture = await seed();
   app = createSiteApp({ pool, config });
-  app.addHook('onSend', async (request, _reply, payload) => {
+  const site = app;
+  site.addHook('onSend', async (request, _reply, payload) => {
     if (beforeSend) await beforeSend(request);
     return payload;
   });
   // 排在业务 onResponse 后，避免 inject 返回时真实 PG 写入仍未提交；无需 sleep 或无界轮询。
-  app.addHook('onResponse', async request => {
+  site.after(() => site.addHook('onResponse', async request => {
     const marker = request.headers['x-test-completion-id'];
     if (typeof marker === 'string') completions.get(marker)?.();
-  });
+  }));
   await app.ready();
 });
 
@@ -332,7 +333,7 @@ test('localhost 正常访问仅进入 local_test，生产签名与本地签名�
   assert.throws(() => verifyAnalyticsContext(token, fixture.slug, production), invalidContext);
   assert.throws(() => verifyAnalyticsContext(productionToken, fixture.slug, config), invalidContext);
   rejected(await post(productionToken));
-  assert.throws(() => createSiteApp({ pool, config: production }), /不允许生产模式/);
+  assert.throws(() => createSiteApp({ pool, config: production }), /未配置/);
   const health = await request({ method: 'GET', url: '/health/ready' });
   assert.equal(health.statusCode, 200);
   assert.equal(health.json<{ analytics_namespace: string }>().analytics_namespace, 'local_test');

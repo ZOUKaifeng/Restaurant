@@ -80,7 +80,7 @@ export interface WebsitePublication {
   published_version_id: string | null;
   slug: string | null;
   url: string | null;
-  deployment_mode: 'local' | 'unconfigured';
+  deployment_mode: 'local' | 'hosted' | 'unconfigured';
 }
 export interface WebsiteState {
   agent: WebsiteAgent;

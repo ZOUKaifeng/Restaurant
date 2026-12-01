@@ -7,7 +7,8 @@ import { connectionConfig, loadMigrations, projectTables, PROJECT_REF, SESSION_H
 
 test('Supabase empty initializer catalogue contains the exact current migrations, including calendar schema but no grants', () => {
   const migrations = loadMigrations();
-  assert.equal(migrations.length, 14);
+  assert.equal(migrations.length, 15);
+  assert.equal(migrations[14].version, '015_hosted_sites');
   const tables = projectTables(migrations);
   assert.equal(tables.length, 38);
   assert.equal(new Set(tables).size, tables.length);

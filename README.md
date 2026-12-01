@@ -23,11 +23,26 @@ AI 餐厅建站与订桌平台。
 - **Backend：**Root Directory设为 `/backend`，自动识别该目录的 `Dockerfile`；清除遗留 Railpack Build Command，Start Command留空采用镜像默认，或使用 `npm start`。设置 `HOST=::`、`PORT=4000`，健康检查 `/api/v1/health/ready`。
 - **Mail worker：**同样使用 `/backend` 根目录及其Dockerfile，Start Command改为 `npm run mail:start`；与Backend共用 `TOKEN_PEPPER`、`CURSOR_SECRET`、`OUTBOX_ENCRYPTION_KEY`、数据库CA/应用账号及邮件发送配置（Railway Trial用下方Postmark HTTPS）。worker无HTTP服务，不配置HTTP健康检查；Frontend、Backend、Mail均须常驻，关闭睡眠。
 - **生产配置：**`APP_ORIGIN` 必须是实际Frontend的HTTPS Origin，不是Backend地址或示例地址；认证邮件链接配置完成后才能实际测试。数据库CA采用 `DATABASE_SSL_CA` 内联PEM，不同时配置 `DATABASE_SSL_CA_FILE`。服务启动不自动迁移；迁移另用独立受控角色，应用不得使用超级用户角色。
-- **公开站点：**`SITE_PUBLIC_ORIGIN` 的期望值为 `https://sites.tablefolk.work`，尚未配置、未上线；sites仍在生产环境禁用，不能将期望域名当作现有可用网址。
+- **公开站点：**新增共享Sites托管发布，`SITE_HOSTED_ENABLED`默认false，生产只有显式开启并配置独立HTTPS `SITE_PUBLIC_ORIGIN`后才可发布；关闭时仍unconfigured。实际域名与DNS尚待用户绑定，不将 `https://sites.tablefolk.work` 或其他示例当现有可用网址。部署需先追加015迁移，详见下方站内托管发布。
 - **上线门禁：**当前 `trustProxy=false`，代理后的客户端限流可能聚合到代理地址；开放真实流量前必须完成受信代理范围与客户端IP/限流复核，不能直接信任任意转发头。云端邮件、对象存储方案仅已接受，尚未交付或实测；Frontend与Backend可独立更新，但须核验接口兼容及正常回滚。
 - **CI与配置方式：**GitHub CI增加检查及前后端Docker构建，不执行Railway部署、不注入生产密钥；Linux镜像和远程CI结果仍待主任务补记。按当前官方说明，Config as Code的legacy配置已弃用，过渡期至2026-12-01；本候选选择Docker＋控制台最小配置，不新增legacy TOML文件。
 
 发布分支交付记录：[Railway发布分支交付](outputs/Table-Folk-Railway发布分支交付-2026-11-23.html)（不包含生产凭据或真实账号用量快照）。
+
+## 站内托管发布（2026-11-30）
+
+Cloudflare for SaaS／商家自有域名留到后续，不改变现有Railway管理平台或Supabase认证方式。本批实现独立Sites origin上的共享 `/s/:slug` 官网、媒体、订位及管理链接；生成HTML不与后台同源，不放宽CSP／sandbox。
+
+- **先迁移：**新增 `015_hosted_sites.sql` 仅扩展发布模式CHECK为local/hosted/unconfigured。001–014不改、现有发布和业务数据不回填或删除；正式云库仍需单独授权后由受控owner执行追加迁移。不能重跑空生产初始化脚本去升级已有数据；应用启动不自动迁移、不使用owner。
+- **Sites服务：**Railway新增独立Sites，Root Directory `/backend`，复用现有Dockerfile，Start Command `npm run sites:start`；`SITE_HOST=::`、`SITE_PORT=4174`、`PORT=4174`，Public Networking目标端口4174，健康检查 `/health/ready`。托管模式下 `PORT` 与 `SITE_PORT` 不一致会拒绝启动（Railway把流量和健康检查都发到 `$PORT`）。可先用Railway生成的正式HTTPS域名，不必等商家域名。普通Host只接受配置域名，Railway专用 `healthcheck.railway.app` 仅可访问GET/HEAD ready，不开放餐厅路由；健康检查不占访客限流桶。
+- **访客限流：**托管模式按Railway官方文档的 `X-Real-IP`（仅当是合法IP）区分访客，否则退回连接地址；`trustProxy` 仍为false，任何转发头都不影响Host、协议或权限判断。若Sites前面再加Cloudflare等代理，须重新确认真实访客IP来源。
+- **邮件链接：**订位邮件里的查看/取消链接只使用经校验的站点origin；Mail未配置托管站点时邮件不含链接（只提示使用确认邮件），不会把localhost或后台地址发给顾客。
+- **共享引用：**Sites与Backend/Mail使用同一应用DB连接及CA、APP_ORIGIN、TOKEN_PEPPER、CURSOR_SECRET、OUTBOX_ENCRYPTION_KEY；Sites使用自己的最小私有S3读取凭据。Sites入口只排队通知，不要求Postmark/SMTP或DeepSeek密钥，不复制owner、模型或发信供应商秘密。
+- **启用配置：**Sites、Backend、Mail使用一致的 `SITE_PUBLIC_ORIGIN`（实际独立HTTPS origin）和 `SITE_HOSTED_ENABLED=true`。Sites就绪前不要在Backend开启发布。localhost、本机IP、后台同源、任意请求Host均不能作为hosted站点来源。Backend原PORT4000/HOST、Frontend PORT8080和上游不改；Mail保持Postmark及原密钥。
+- **推荐部署顺序：**最新CI通过→授权追加015→新Sites部署并验证域名/HTTPS/ready→Backend更新并开启托管配置→新Frontend部署（旧前端不认识hosted模式）→Mail同步站点来源。具体DNS记录从Railway控制台取得，不猜CNAME/TXT值、不自动更改域名。直接域名接入先覆盖指定平台域，商家域名绑定不在本批。
+- **发布／回滚：**hosted新发布要求真实会话、CSRF、版本归属与审核/hash/revision；首次slug唯一，后续不可更名。旧local发布不会因开启hosted自动曝光，须商家显式重新发布；历史回滚只移动指针，不将旧菜单写回当前资料。幂等旧回执仍按原记录返回，当前状态另外读取，不拿旧回执冒充当前线上版本。
+- **订位安全：**网页与公开JSON API统一检查当前模式、发布、店主/餐厅状态和素材完整性；新入单锁内再次核验开关/隐私版本/营业时段及当前网站版本，写真实website_version_id。顾客仍匿名、申请pending、不收订金、不自动排桌。旧合法管理令牌不因官网临时下线而消失，取消仍显式POST并校验撤销／过期。
+- **验收与剩余门禁：**本地/CI通过不代表已部署或真实S3／邮箱／域名验收。先用隔离验收环境和指定餐厅，验证官网图片、订位、商家处理、顾客收信管理、统计和内容更新回滚。当前保 `trustProxy=false`，Railway代理IP下限流可能聚合；正式外部流量前必须复核受信代理和客户端IP，不直接信任任意转发头。备份恢复、正式条款、Cloudflare自定义域名和付款权益均不因此完成。
 
 ## Postmark HTTPS事务邮件（2026-11-24）
 

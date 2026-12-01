@@ -9,7 +9,7 @@ const syntheticSecret = 'synthetic-private-value-never-output-2026';
 const env: NodeJS.ProcessEnv = {
   NODE_ENV: 'production', HOST: '::', PORT: '4000',
   DATABASE_URL: `postgresql://restaurant_app:${syntheticSecret}@database.example.test:5432/postgres?sslmode=verify-full`,
-  APP_ORIGIN: 'https://app.example.test', SITE_PUBLIC_ORIGIN: 'https://sites.example.test',
+  APP_ORIGIN: 'https://app.example.test', SITE_PUBLIC_ORIGIN: 'https://sites.example.test', SITE_HOSTED_ENABLED: 'true',
   TOKEN_PEPPER: syntheticSecret, CURSOR_SECRET: `${syntheticSecret}-cursor`, OUTBOX_ENCRYPTION_KEY: '0'.repeat(64),
   EMAIL_MODE: 'smtp', SMTP_HOST: 'smtp.example.test', SMTP_PORT: '587', SMTP_SECURE: 'false',
   SMTP_USER: syntheticSecret, SMTP_PASS: syntheticSecret, SMTP_FROM: 'noreply@example.test',
@@ -42,15 +42,23 @@ test('真实URL解析失败独立指出字段，原始非法URL及密码不出�
   }
 });
 
-test('生产必填站点HTTPS、SMTP、S3、密钥保护保持不变', () => {
-  for (const change of [{ SITE_PUBLIC_ORIGIN: undefined }, { EMAIL_MODE: 'disabled' },
-    { STORAGE_MODE: 'local' }, { OUTBOX_ENCRYPTION_KEY: syntheticSecret }, { PORT: '0' }]) {
+test('显式托管才要求站点HTTPS，生产SMTP、S3、密钥保护保持不变', () => {
+  for (const [change, expected] of [
+    [{ SITE_PUBLIC_ORIGIN: undefined }, '缺少配置 SITE_PUBLIC_ORIGIN'],
+    [{ SITE_PUBLIC_ORIGIN: 'http://localhost:4174' }, 'SITE_PUBLIC_ORIGIN 必须为独立公共 DNS 主机的精确 HTTPS origin'],
+    [{ SITE_HOSTED_ENABLED: syntheticSecret }, '无效配置 SITE_HOSTED_ENABLED'],
+    [{ SITE_HOST: syntheticSecret + '\n' }, '无效配置 SITE_HOST'],
+    [{ EMAIL_MODE: 'disabled' }, '无效配置 EMAIL_MODE'],
+    [{ STORAGE_MODE: 'local' }, '生产素材必须配置 S3，不能回退本地存储'],
+    [{ OUTBOX_ENCRYPTION_KEY: syntheticSecret }, 'OUTBOX_ENCRYPTION_KEY 必须64位hex'],
+    [{ PORT: '0' }, '无效配置 PORT'],
+  ] as const) {
     const line = startupFailureLine('CONFIG', configError({ ...env, ...change }));
-    assert.match(line, /拒绝启动/);
-    assert.doesNotMatch(line, /详细异常已隐藏/);
+    assert.equal(line, `后端启动失败 [CONFIG] 环境配置：${expected}；拒绝启动\n`);
     assertPrivate(line);
   }
   assert.equal(loadConfig(env).smtp?.secure, false);
+  assert.equal(loadConfig({ ...env, SITE_HOSTED_ENABLED: undefined, SITE_PUBLIC_ORIGIN: undefined }).website?.hosted, false);
 });
 
 test('只允许精确的本机错误消息，不能把任意前缀和原始堆栈写入日志', () => {

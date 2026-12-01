@@ -1,7 +1,7 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyError } from 'fastify';
 import rateLimit from '@fastify/rate-limit';
 import type { Pool } from 'pg';
-import type { Config } from './config.js';
+import { websiteDeploymentMode, websitePublicOrigin, type Config } from './config.js';
 import { createAssetStore } from './asset-storage.js';
 import { readPublicWebsite } from './website-access.js';
 import { WEBSITE_CSP, WEBSITE_SANDBOX } from './website-html.js';
@@ -9,6 +9,7 @@ import { parse, serialize, type DefaultTreeAdapterMap } from 'parse5';
 import { ApiError } from './errors.js';
 import { id } from './db.js';
 import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { installSiteAnalytics } from './analytics-site.js';
 import {
   cancelGuestReservation, createReservation, readPublicSite, readReservationByToken,
@@ -47,8 +48,11 @@ function statusLabel(status: ReservationRecord['status']): string {
 function sameOrigin(request: { headers: Record<string, unknown>; }, config: Config): void {
   const origin = request.headers.origin;
   if (origin === undefined) return;
+  if (origin === websitePublicOrigin(config)) return;
+  // The local test runner can use localhost or 127.0.0.1 interchangeably. Hosted
+  // requests must match the configured HTTPS origin, not merely a Host header.
   const host = request.headers.host;
-  try { if (typeof origin === 'string' && (new URL(origin).host === host || origin === config.website?.publicOrigin)) return; } catch { /* 拒绝无效Origin。 */ }
+  try { if (websiteDeploymentMode(config) === 'local' && typeof origin === 'string' && new URL(origin).origin === origin && new URL(origin).protocol === 'http:' && new URL(origin).host === host) return; } catch { /* 拒绝无效Origin。 */ }
   throw new ApiError(403);
 }
 function formError(error: unknown): string {
@@ -106,113 +110,141 @@ function successPage(row: ReservationRecord, token: string | null): string {
 }
 
 export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) {
-  if (config.nodeEnv === 'production' || !config.website || !['localhost', '127.0.0.1'].includes(new URL(config.website.publicOrigin).hostname)) throw new Error('本地站点服务不是公网部署，不允许生产模式');
+  const mode = websiteDeploymentMode(config), origin = websitePublicOrigin(config);
+  if (mode === 'unconfigured' || !origin || !config.website) throw new Error('站点服务未配置；托管发布须显式开启并使用独立HTTPS origin');
   const app = Fastify({ logger: false, trustProxy: false, bodyLimit: 16384, requestTimeout: 15000,
     requestIdHeader: false, genReqId: () => randomUUID() });
   const store = createAssetStore(config);
   const hostnames = new Set(['localhost', '127.0.0.1']);
-  app.register(rateLimit, { max: 90, timeWindow: '1 minute' });
-  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string', bodyLimit: 16384 }, (_request, body, done) => {
-    const result: Record<string, string> = {};
-    for (const [key, value] of new URLSearchParams(String(body))) if (!Object.hasOwn(result, key)) result[key] = value;
-    done(null, result);
-  });
-  app.addHook('onRequest', async (request, reply) => {
-    const path = request.url.split('?')[0] ?? '';
-    const reservationPage = path.endsWith('/reserve') || /^\/r\/[A-Za-z0-9_-]{43}(?:\/cancel)?$/.test(path);
-    reply.header('Cache-Control', 'no-store').header('X-Content-Type-Options', 'nosniff').header('Referrer-Policy', 'no-referrer').header('X-Robots-Tag', 'noindex, nofollow')
-      .header('Content-Security-Policy', reservationPage ? RESERVATION_CSP : `${WEBSITE_CSP}; ${WEBSITE_SANDBOX}`);
-    const host = request.headers.host ?? request.headers[':authority'];
-    let hostname = '';
-    try { hostname = new URL(`http://${host}`).hostname; } catch { /* 无效主机拒绝。 */ }
-    if (!hostnames.has(hostname)) return reply.code(403).type('text/plain').send('Invalid local host');
-    const writable = request.method === 'POST' && (path.endsWith('/reserve') || /^\/r\/[A-Za-z0-9_-]{43}\/cancel$/.test(path)
-      || /^\/s\/[a-z0-9][a-z0-9-]{1,48}[a-z0-9]\/events$/.test(path));
-    if (!['GET', 'HEAD'].includes(request.method) && !writable) return reply.code(405).header('Allow', 'GET, HEAD').send('Read-only website service');
-  });
-  app.addHook('onClose', async () => store.close());
-  app.setErrorHandler((_, __, reply) => reply.code(503).type('text/plain').send('Website temporarily unavailable'));
-  app.setNotFoundHandler((_, reply) => reply.code(404).type('text/plain').send('Website not found'));
-  const analytics = installSiteAnalytics(app, pool, config);
-  app.get('/health/ready', async () => { await pool.query('SELECT 1'); return { status: 'ready', mode: 'local', analytics_namespace: 'local_test', production_acceptance_complete: false }; });
-  app.get('/s/:slug', async (request, reply) => {
-    if (Object.keys(request.query as object).length) return reply.code(404).send('Website not found');
-    const { slug } = request.params as { slug: string };
-    const site = await readPublicWebsite(pool, slug);
-    if (!site) return reply.code(404).send('Website not found');
-    const urls = new Map(site.assets.map(asset => [asset.id, `/s/${site.slug}/media/${asset.id}?version=${site.version_id}`]));
-    const html = rewritePublicAssetReferences(site.html, urls).replaceAll('__SITE_RESERVE__', `/s/${site.slug}/go/reserve`);
-    analytics.track(request, reply, site, 'page_view');
-    return reply.type('text/html; charset=utf-8').send(html);
-  });
-  app.get('/s/:slug/reserve', async (request, reply) => {
-    const { slug } = request.params as { slug: string };
-    if (!SLUG.test(slug) || Object.keys(request.query as object).length) return reply.code(404).send('Website not found');
-    const published = await readPublicWebsite(pool, slug);
-    const site = published ? await readPublicSite(pool, slug) : null;
-    if (!site || !site.enabled || !published) return reply.code(404).send('Website not found');
-    const html = formPage(site, slug, {});
-    analytics.track(request, reply, published, 'reservation_form_view');
-    return reply.type('text/html; charset=utf-8').send(html);
-  });
-  app.post('/s/:slug/reserve', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (request, reply) => {
-    const { slug } = request.params as { slug: string };
-    if (!SLUG.test(slug)) return reply.code(404).send('Website not found');
-    sameOrigin(request, config);
-    const site = await readPublicSite(pool, slug);
-    if (!site || !site.enabled) return reply.code(404).send('Website not found');
-    const values = (request.body ?? {}) as Record<string, string>;
-    try {
-      const { input, idempotencyKey } = parseForm(values, site);
-      const result = await createReservation(pool, config, site, input, idempotencyKey, request.id);
-      return reply.type('text/html; charset=utf-8').code(result.replay ? 200 : 201).send(successPage(result.reservation, result.token));
-    } catch (error) {
-      if (!(error instanceof ApiError)) throw error;
-      return reply.type('text/html; charset=utf-8').code(error.status).send(formPage(site, slug, values, formError(error)));
-    }
-  });
-  app.get('/r/:token', async (request, reply) => {
-    const { token } = request.params as { token: string };
-    if (!TOKEN.test(token)) return reply.code(404).send('Reservation not found');
-    try {
-      const row = await readReservationByToken(pool, config, token);
-      const restaurant = (await pool.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [row.restaurant_id])).rows[0];
-      return reply.type('text/html; charset=utf-8').send(managePage(token, row, restaurant?.name ?? 'Restaurant'));
-    } catch (error) {
-      if (error instanceof ApiError) return reply.code(error.status).type('text/plain').send('Reservation not found or link expired');
-      throw error;
-    }
-  });
-  app.post('/r/:token/cancel', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (request, reply) => {
-    const { token } = request.params as { token: string };
-    if (!TOKEN.test(token)) return reply.code(404).send('Reservation not found');
-    sameOrigin(request, config);
-    const values = (request.body ?? {}) as Record<string, string>;
-    const expected = Number(values.expected_revision);
-    if (!Number.isSafeInteger(expected) || expected < 1) return reply.code(422).type('text/plain').send('Invalid revision');
-    try {
-      await cancelGuestReservation(pool, config, token, expected, request.id, null);
-      return reply.code(303).header('Location', `/r/${token}`).send();
-    } catch (error) {
-      if (!(error instanceof ApiError)) throw error;
-      const row = await readReservationByToken(pool, config, token).catch(() => null);
-      if (!row) return reply.code(404).type('text/plain').send('Reservation not found');
-      const restaurant = (await pool.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [row.restaurant_id])).rows[0];
-      return reply.code(error.status).type('text/html; charset=utf-8').send(managePage(token, row, restaurant?.name ?? 'Restaurant', formError(error)));
-    }
-  });
-  app.get('/s/:slug/media/:assetId', async (request, reply) => {
-    const { slug, assetId } = request.params as { slug: string; assetId: string };
-    const query = request.query as Record<string, unknown>;
-    if (Object.keys(query).some(key => key !== 'version') || typeof query.version !== 'string' || !/^wsv_[A-Za-z0-9_-]{24}$/.test(query.version) || !/^ast_[A-Za-z0-9_-]{24}$/.test(assetId)) return reply.code(404).send('Media not found');
-    const site = await readPublicWebsite(pool, slug);
-    const asset = site?.assets.find(item => item.id === assetId);
-    if (!site || site.version_id !== query.version || !asset) return reply.code(404).send('Media not found');
-    const bytes = await store.read(asset.storage_backend, asset.storage_key, asset.size_bytes, asset.checksum);
-    const current = await readPublicWebsite(pool, slug);
-    if (!current || current.version_id !== site.version_id || current.revision !== site.revision) return reply.code(404).send('Media not found');
-    if (asset.mime_type === 'application/pdf') return reply.type('application/octet-stream').header('Content-Disposition', 'attachment; filename="menu.pdf"').send(bytes);
-    return reply.type(asset.mime_type).header('Content-Disposition', 'inline').send(bytes);
+  // Behind Railway's edge every socket comes from the proxy, so request.ip alone
+  // would put all visitors of all restaurants into one bucket. Railway documents
+  // X-Real-IP as the client address; only that single header is honored, only in
+  // hosted mode, and only when it is a syntactically valid IP. trustProxy stays
+  // false so no forwarded header ever influences Host, protocol or authorization.
+  const visitorKey = (request: { ip: string; headers: Record<string, unknown> }): string => {
+    const real = request.headers['x-real-ip'];
+    if (mode === 'hosted' && typeof real === 'string' && real.length <= 45 && isIP(real) !== 0) return `edge:${real}`;
+    return `socket:${request.ip}`;
+  };
+  app.register(rateLimit, { max: 90, timeWindow: '1 minute', keyGenerator: visitorKey });
+  // Register routes after plugins install their onRoute hooks; otherwise the
+  // declared global/per-route rate limits never attach to these routes.
+  app.after(() => {
+    app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string', bodyLimit: 16384 }, (_request, body, done) => {
+      const result: Record<string, string> = {};
+      for (const [key, value] of new URLSearchParams(String(body))) if (!Object.hasOwn(result, key)) result[key] = value;
+      done(null, result);
+    });
+    app.addHook('onRequest', async (request, reply) => {
+      const path = request.url.split('?')[0] ?? '';
+      const reservationPage = path.endsWith('/reserve') || /^\/r\/[A-Za-z0-9_-]{43}(?:\/cancel)?$/.test(path);
+      reply.header('Cache-Control', 'no-store').header('X-Content-Type-Options', 'nosniff').header('Referrer-Policy', 'no-referrer').header('X-Robots-Tag', 'noindex, nofollow')
+        .header('Content-Security-Policy', reservationPage ? RESERVATION_CSP : `${WEBSITE_CSP}; ${WEBSITE_SANDBOX}`);
+      const host = request.headers.host ?? request.headers[':authority'];
+      let hostname = '';
+      try { hostname = new URL(`http://${host}`).hostname; } catch { /* 无效主机拒绝。 */ }
+      const hostedAuthority = typeof host === 'string' && (host === new URL(origin).host || host === `${new URL(origin).host}:443`);
+      const railwayHealthcheck = mode === 'hosted' && path === '/health/ready' && ['GET', 'HEAD'].includes(request.method)
+        && typeof host === 'string' && (host === 'healthcheck.railway.app' || host === `healthcheck.railway.app:${config.website!.port}`);
+      if (!railwayHealthcheck && ((mode === 'hosted' && !hostedAuthority) || (mode === 'local' && !hostnames.has(hostname))))
+        return reply.code(403).type('text/plain').send('Invalid site host');
+      const writable = request.method === 'POST' && (path.endsWith('/reserve') || /^\/r\/[A-Za-z0-9_-]{43}\/cancel$/.test(path)
+        || /^\/s\/[a-z0-9][a-z0-9-]{1,48}[a-z0-9]\/events$/.test(path));
+      if (!['GET', 'HEAD'].includes(request.method) && !writable) return reply.code(405).header('Allow', 'GET, HEAD').send('Read-only website service');
+    });
+    app.addHook('onClose', async () => store.close());
+    app.setErrorHandler<FastifyError>((error, __, reply) => {
+      // Client errors from Fastify itself (oversized body, bad media type, malformed
+      // form/JSON) stay 4xx so they are not reported as an outage.
+      const fastifyStatus = typeof error.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : null;
+      const status = error instanceof ApiError ? error.status : fastifyStatus ?? 503;
+      // The rate-limit plugin already set the accurate remaining window.
+      if (status === 429 && !reply.hasHeader('Retry-After')) reply.header('Retry-After', '60');
+      return reply.code(status).type('text/plain').send(status >= 500 ? 'Website temporarily unavailable' : 'Request not accepted');
+    });
+    app.setNotFoundHandler((_, reply) => reply.code(404).type('text/plain').send('Website not found'));
+    const analytics = installSiteAnalytics(app, pool, config);
+    app.get('/health/ready', { config: { rateLimit: false } }, async () => { await pool.query('SELECT 1'); return { status: 'ready', mode,
+      analytics_namespace: config.nodeEnv === 'production' ? 'production' : 'local_test', production_acceptance_complete: false }; });
+    app.get('/s/:slug', async (request, reply) => {
+      if (Object.keys(request.query as object).length) return reply.code(404).send('Website not found');
+      const { slug } = request.params as { slug: string };
+      const site = await readPublicWebsite(pool, slug, mode);
+      if (!site) return reply.code(404).send('Website not found');
+      const urls = new Map(site.assets.map(asset => [asset.id, `/s/${site.slug}/media/${asset.id}?version=${site.version_id}`]));
+      const html = rewritePublicAssetReferences(site.html, urls).replaceAll('__SITE_RESERVE__', `/s/${site.slug}/go/reserve`);
+      analytics.track(request, reply, site, 'page_view');
+      return reply.type('text/html; charset=utf-8').send(html);
+    });
+    app.get('/s/:slug/reserve', async (request, reply) => {
+      const { slug } = request.params as { slug: string };
+      if (!SLUG.test(slug) || Object.keys(request.query as object).length) return reply.code(404).send('Website not found');
+      const published = await readPublicWebsite(pool, slug, mode);
+      const site = published ? await readPublicSite(pool, slug, mode) : null;
+      if (!site || !site.enabled || !published) return reply.code(404).send('Website not found');
+      const html = formPage(site, slug, {});
+      analytics.track(request, reply, published, 'reservation_form_view');
+      return reply.type('text/html; charset=utf-8').send(html);
+    });
+    app.post('/s/:slug/reserve', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (request, reply) => {
+      const { slug } = request.params as { slug: string };
+      if (!SLUG.test(slug)) return reply.code(404).send('Website not found');
+      sameOrigin(request, config);
+      const site = await readPublicSite(pool, slug, mode);
+      if (!site || !site.enabled) return reply.code(404).send('Website not found');
+      const values = (request.body ?? {}) as Record<string, string>;
+      try {
+        const { input, idempotencyKey } = parseForm(values, site);
+        const result = await createReservation(pool, config, site, input, idempotencyKey, request.id);
+        return reply.type('text/html; charset=utf-8').code(result.replay ? 200 : 201).send(successPage(result.reservation, result.token));
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        return reply.type('text/html; charset=utf-8').code(error.status).send(formPage(site, slug, values, formError(error)));
+      }
+    });
+    app.get('/r/:token', async (request, reply) => {
+      const { token } = request.params as { token: string };
+      if (!TOKEN.test(token)) return reply.code(404).send('Reservation not found');
+      try {
+        const row = await readReservationByToken(pool, config, token);
+        const restaurant = (await pool.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [row.restaurant_id])).rows[0];
+        return reply.type('text/html; charset=utf-8').send(managePage(token, row, restaurant?.name ?? 'Restaurant'));
+      } catch (error) {
+        if (error instanceof ApiError) return reply.code(error.status).type('text/plain').send('Reservation not found or link expired');
+        throw error;
+      }
+    });
+    app.post('/r/:token/cancel', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (request, reply) => {
+      const { token } = request.params as { token: string };
+      if (!TOKEN.test(token)) return reply.code(404).send('Reservation not found');
+      sameOrigin(request, config);
+      const values = (request.body ?? {}) as Record<string, string>;
+      const expected = Number(values.expected_revision);
+      if (!Number.isSafeInteger(expected) || expected < 1) return reply.code(422).type('text/plain').send('Invalid revision');
+      try {
+        await cancelGuestReservation(pool, config, token, expected, request.id, null);
+        return reply.code(303).header('Location', `/r/${token}`).send();
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        const row = await readReservationByToken(pool, config, token).catch(() => null);
+        if (!row) return reply.code(404).type('text/plain').send('Reservation not found');
+        const restaurant = (await pool.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [row.restaurant_id])).rows[0];
+        return reply.code(error.status).type('text/html; charset=utf-8').send(managePage(token, row, restaurant?.name ?? 'Restaurant', formError(error)));
+      }
+    });
+    app.get('/s/:slug/media/:assetId', async (request, reply) => {
+      const { slug, assetId } = request.params as { slug: string; assetId: string };
+      const query = request.query as Record<string, unknown>;
+      if (Object.keys(query).some(key => key !== 'version') || typeof query.version !== 'string' || !/^wsv_[A-Za-z0-9_-]{24}$/.test(query.version) || !/^ast_[A-Za-z0-9_-]{24}$/.test(assetId)) return reply.code(404).send('Media not found');
+      const site = await readPublicWebsite(pool, slug, mode);
+      const asset = site?.assets.find(item => item.id === assetId);
+      if (!site || site.version_id !== query.version || !asset) return reply.code(404).send('Media not found');
+      const bytes = await store.read(asset.storage_backend, asset.storage_key, asset.size_bytes, asset.checksum);
+      const current = await readPublicWebsite(pool, slug, mode);
+      if (!current || current.version_id !== site.version_id || current.revision !== site.revision) return reply.code(404).send('Media not found');
+      if (asset.mime_type === 'application/pdf') return reply.type('application/octet-stream').header('Content-Disposition', 'attachment; filename="menu.pdf"').send(bytes);
+      return reply.type(asset.mime_type).header('Content-Disposition', 'inline').send(bytes);
+    });
   });
   return app;
 }

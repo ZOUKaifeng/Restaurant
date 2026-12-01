@@ -1,5 +1,5 @@
 import { ApiError, merchantRequest, notifySessionExpired } from './api';
-import { safeLocalPublicationUrl, websiteSlugPattern } from './website-api';
+import { safePublicationUrl, websiteSlugPattern } from './website-api';
 import type { RestaurantProfile } from './types';
 import type { MenuData } from './menu-types';
 import type { WebsiteContentVersion, WebsiteContentVersionPage, WebsiteEditableContent, WebsiteWorkbenchReport, WebsiteContentDifference, WebsiteContentPreviewInput, WebsiteContentPreviewResult } from './website-types';
@@ -93,8 +93,8 @@ export function readWorkbench(value: unknown, rid: string, baseId?: string): Web
   if (d.restaurant_id !== rid || d.ai_usage_mode !== 'observation') return fail();
   const p = object(d.publication, ['revision', 'published_version_id', 'slug', 'url', 'deployment_mode']);
   const slug = p.slug === null ? null : match(p.slug, websiteSlugPattern), url = p.url === null ? null : string(p.url);
-  const publication = { revision: integer(p.revision), published_version_id: nullableId(p.published_version_id), slug, url, deployment_mode: enumeration(p.deployment_mode, ['local', 'unconfigured']) };
-  if ((url !== null && (!safeLocalPublicationUrl(url, slug) || !publication.published_version_id || publication.deployment_mode !== 'local')) || (publication.published_version_id !== null && !slug)) return fail();
+  const publication = { revision: integer(p.revision), published_version_id: nullableId(p.published_version_id), slug, url, deployment_mode: enumeration(p.deployment_mode, ['local', 'hosted', 'unconfigured']) };
+  if ((url !== null && (!safePublicationUrl(url, slug, publication.deployment_mode) || !publication.published_version_id)) || (publication.published_version_id !== null && !slug)) return fail();
   const version = (v: unknown) => v === null ? null : readContentVersion(v, rid);
   const published = version(d.published_version), editing = version(d.editing_version), latest = version(d.latest_version);
   const blockers = array(d.blockers).map(v => enumeration(v, blockerCodes));

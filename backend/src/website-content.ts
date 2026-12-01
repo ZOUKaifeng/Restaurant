@@ -115,7 +115,7 @@ export function registerWebsiteContent(app: FastifyInstance, pool: Pool, config:
         (typeof query.base_version_id !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(query.base_version_id)))) throw new ApiError(400);
     return locked(pool, config, session, rid, async db => {
       const row = await readRestaurantContent(db, rid), content = await editableContent(db, row);
-      const pub = (await db.query('SELECT revision,published_version_id,slug FROM website_publications WHERE restaurant_id=$1', [rid])).rows[0];
+      const pub = (await db.query('SELECT revision,published_version_id,slug,deployment_mode FROM website_publications WHERE restaurant_id=$1', [rid])).rows[0];
       const latest = (await db.query<WebsiteVersion>('SELECT * FROM website_versions WHERE restaurant_id=$1 ORDER BY version_number DESC LIMIT 1', [rid])).rows[0] ?? null;
       const published = pub?.published_version_id ? await readVersion(db, rid, pub.published_version_id) : null;
       const editing = query.base_version_id ? await readVersion(db, rid, query.base_version_id as string) : published ?? latest;

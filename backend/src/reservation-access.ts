@@ -1,10 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import type { Config } from './config.js';
+import { websiteDeploymentMode, type Config } from './config.js';
 import type { Database } from './db.js';
 import { id, transaction } from './db.js';
 import { ApiError } from './errors.js';
 import { digest, encryptAction, normalizeEmail, secret } from './security.js';
+import { readPublicWebsite, type PublicWebsite } from './website-access.js';
 
 export type ReservationStatus = 'pending' | 'confirmed' | 'declined' | 'cancelled';
 export type ReservationActor = 'guest' | 'merchant' | 'system';
@@ -45,6 +46,7 @@ export interface MerchantReservationView extends PublicReservationView {
 export interface PublicSite {
   slug: string; restaurant_id: string; restaurant_name: string; timezone: string | null;
   enabled: boolean; notice: string | null; privacy_notice_version: string | null;
+  owner_user_id?: string; published_version_id?: string;
 }
 export interface CreateReservationInput {
   guest_name: string; guest_email: string | null; guest_phone: string | null; party_size: number;
@@ -84,14 +86,15 @@ export function maskEmail(value: string | null): string | null {
   return `${local.slice(0, 1)}${'*'.repeat(Math.min(3, Math.max(1, local.length - 1)))}@${domain}`;
 }
 
-export async function readPublicSite(db: Database, slug: string): Promise<PublicSite | null> {
-  const row = (await db.query<{ slug: string; restaurant_id: string; restaurant_name: string; timezone: string | null;
-    enabled: boolean; notice: string | null; privacy_notice_version: string | null }>(`
-    SELECT p.slug,r.id AS restaurant_id,r.name AS restaurant_name,r.timezone,r.reservation_enabled AS enabled,
-      r.reservation_notice AS notice,r.privacy_notice_version
-    FROM website_publications p JOIN restaurants r ON r.id=p.restaurant_id
-    WHERE p.slug=$1 AND p.published_version_id IS NOT NULL`, [slug])).rows[0];
-  return row ?? null;
+function derivedPublicSite(website: PublicWebsite): PublicSite {
+  return { slug: website.slug, restaurant_id: website.restaurant_id, restaurant_name: website.restaurant_name,
+    timezone: website.timezone, enabled: website.reservation_enabled, notice: website.reservation_notice,
+    privacy_notice_version: website.privacy_notice_version, owner_user_id: website.owner_user_id,
+    published_version_id: website.version_id };
+}
+export async function readPublicSite(db: Database, slug: string, mode: 'local' | 'hosted' = 'local'): Promise<PublicSite | null> {
+  const website = await readPublicWebsite(db, slug, mode);
+  return website ? derivedPublicSite(website) : null;
 }
 export function requireReservationConfigured(site: PublicSite): void {
   if (!site.enabled || !site.timezone || !site.privacy_notice_version) throw new ApiError(422, 'RESERVATION_NOT_CONFIGURED');
@@ -211,10 +214,17 @@ export async function reservationAudit(db: Database, userId: string, rid: string
   [id('aud'), rid, userId, action, reservationId, requestId]);
 }
 export async function readReservationByToken(db: Database, config: Config, token: string, lock = false): Promise<ReservationRecord> {
+  if (lock) {
+    const candidate = await readReservationByToken(db, config, token);
+    await readReservation(db, candidate.restaurant_id, candidate.id, true);
+    await db.query(`SELECT id FROM reservation_access_tokens WHERE token_hash=$1
+      AND restaurant_id=$2 AND reservation_id=$3 FOR UPDATE`, [tokenHash(config, token), candidate.restaurant_id, candidate.id]);
+    // 两种行锁都拿到之后再检查撤销和真实到期时间，不能使用事务开始时间。
+    return readReservationByToken(db, config, token);
+  }
   const result = await db.query<ReservationRecord>(`SELECT ${reservationColumns}
     FROM reservation_access_tokens t JOIN reservations r ON r.restaurant_id=t.restaurant_id AND r.id=t.reservation_id
-    WHERE t.token_hash=$1 AND t.revoked_at IS NULL AND t.expires_at>now()${lock ? ' FOR UPDATE OF r' : ''}`,
-  [tokenHash(config, token)]);
+    WHERE t.token_hash=$1 AND t.revoked_at IS NULL AND t.expires_at>clock_timestamp()`, [tokenHash(config, token)]);
   if (!result.rows[0]) throw new ApiError(404);
   return result.rows[0];
 }
@@ -234,42 +244,61 @@ export interface CreateResult { reservation: ReservationRecord; token: string | 
 export async function createReservation(pool: Pool, config: Config, site: PublicSite,
   input: CreateReservationInput, idempotencyKey: string, requestId: string): Promise<CreateResult> {
   const fingerprint = reservationFingerprint(site.restaurant_id, input);
+  const mode = websiteDeploymentMode(config);
+  // 锁前读取只用于确定身份；实际可见性、当前版本和设置必须在等待结束后重新验证。
+  const candidate = mode === 'unconfigured' ? null : await readPublicWebsite(pool, site.slug, mode);
   return transaction(pool, async db => {
-    const existing = (await db.query<ReservationRecord>(`SELECT ${reservationColumns} FROM reservations r
-      WHERE r.restaurant_id=$1 AND r.idempotency_key=$2`, [site.restaurant_id, idempotencyKey])).rows[0];
-    if (existing) {
+    const replay = async (): Promise<CreateResult | null> => {
+      const existing = (await db.query<ReservationRecord>(`SELECT ${reservationColumns} FROM reservations r
+        WHERE r.restaurant_id=$1 AND r.idempotency_key=$2`, [site.restaurant_id, idempotencyKey])).rows[0];
+      if (!existing) return null;
       if (existing.initial_request_fingerprint !== fingerprint) throw new ApiError(409, 'IDEMPOTENCY_CONFLICT');
       return { reservation: existing, token: null, replay: true };
-    }
-    const settings = await readSettings(db, site.restaurant_id);
-    if (!settings.timezone) throw new ApiError(422, 'RESERVATION_NOT_CONFIGURED');
+    };
+    const existing = await replay();
+    if (existing) return existing;
+    if (mode === 'unconfigured' || !candidate?.owner_user_id || !candidate.version_id ||
+      candidate.restaurant_id !== site.restaurant_id ||
+      (site.owner_user_id !== undefined && site.owner_user_id !== candidate.owner_user_id)) throw new ApiError(404);
+    // 与商家写入保持 user → restaurant → member → publication；不可变版本只 SELECT，不申请写锁。
+    if (!(await db.query('SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE', [candidate.owner_user_id])).rowCount) throw new ApiError(404);
+    if (!(await db.query('SELECT id FROM restaurants WHERE id=$1 FOR UPDATE', [candidate.restaurant_id])).rowCount) throw new ApiError(404);
+    if (!(await db.query(`SELECT id FROM restaurant_members WHERE restaurant_id=$1 AND user_id=$2
+      AND role='owner' FOR UPDATE`, [candidate.restaurant_id, candidate.owner_user_id])).rowCount) throw new ApiError(404);
+    if (!(await db.query('SELECT restaurant_id FROM website_publications WHERE restaurant_id=$1 FOR UPDATE',
+      [candidate.restaurant_id])).rowCount) throw new ApiError(404);
+    const concurrent = await replay();
+    if (concurrent) return concurrent;
+    const current = await readPublicWebsite(db, site.slug, mode);
+    if (!current || current.restaurant_id !== candidate.restaurant_id || current.owner_user_id !== candidate.owner_user_id ||
+      !current.version_id) throw new ApiError(404);
+    const currentSite = derivedPublicSite(current);
+    const settings = await readSettings(db, current.restaurant_id);
+    requireReservationConfigured({ ...currentSite, enabled: settings.enabled, timezone: settings.timezone,
+      privacy_notice_version: settings.privacy_notice_version });
+    if (input.privacy_notice_version !== settings.privacy_notice_version) throw new ApiError(422, 'PRIVACY_NOTICE_STALE');
+    const timezone = settings.timezone!;
     if (!withinBusinessHours(settings.intervals, input.local_date, input.local_time)) throw new ApiError(422, 'RESERVATION_CLOSED');
-    const start = await resolveLocalStart(db, input.local_date, input.local_time, settings.timezone, input.utc_offset_minutes);
+    const start = await resolveLocalStart(db, input.local_date, input.local_time, timezone, input.utc_offset_minutes);
     const window = (await db.query<{ valid: boolean }>(`SELECT $1::timestamptz>clock_timestamp()+interval '15 minutes'
       AND $1::timestamptz<clock_timestamp()+interval '90 days' AS valid`, [start])).rows[0]!;
     if (!window.valid) throw new ApiError(422, 'RESERVATION_TIME_OUT_OF_RANGE');
     const reservationId = id('rsv');
     let inserted: ReservationRecord | undefined;
     for (let attempt = 0; attempt < 5 && !inserted; attempt += 1) {
-      try {
-        inserted = (await db.query<ReservationRecord>(`INSERT INTO reservations(id,restaurant_id,public_reference,source,
-          website_version_id,guest_name,guest_email,guest_email_normalized,guest_phone,party_size,requested_local_date,
-          requested_local_time,timezone_snapshot,requested_start_at,guest_note,privacy_notice_version,
-          privacy_notice_shown_at,idempotency_key,initial_request_fingerprint,status,revision)
-          VALUES($1,$2,$3,'website',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,clock_timestamp(),$16,$17,'pending',1)
-          RETURNING ${reservationColumns.replaceAll('r.', '')}`, [reservationId, site.restaurant_id, newPublicReference(),
-          null, input.guest_name, input.guest_email, input.guest_email ? normalizeEmail(input.guest_email) : null,
-          input.guest_phone, input.party_size, input.local_date, input.local_time, settings.timezone, start,
-          input.note, input.privacy_notice_version, idempotencyKey, fingerprint])).rows[0];
-      } catch (error) {
-        const constraint = (error as { constraint?: string }).constraint;
-        if (constraint === 'reservations_restaurant_id_idempotency_key_key') {
-          const replay = (await db.query<ReservationRecord>(`SELECT ${reservationColumns} FROM reservations r
-            WHERE r.restaurant_id=$1 AND r.idempotency_key=$2`, [site.restaurant_id, idempotencyKey])).rows[0];
-          if (replay && replay.initial_request_fingerprint === fingerprint) return { reservation: replay, token: null, replay: true };
-          throw new ApiError(409, 'IDEMPOTENCY_CONFLICT');
-        }
-        if (constraint !== 'reservations_restaurant_id_public_reference_key') throw error;
+      inserted = (await db.query<ReservationRecord>(`INSERT INTO reservations(id,restaurant_id,public_reference,source,
+        website_version_id,guest_name,guest_email,guest_email_normalized,guest_phone,party_size,requested_local_date,
+        requested_local_time,timezone_snapshot,requested_start_at,guest_note,privacy_notice_version,
+        privacy_notice_shown_at,idempotency_key,initial_request_fingerprint,status,revision)
+        VALUES($1,$2,$3,'website',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,clock_timestamp(),$16,$17,'pending',1)
+        ON CONFLICT DO NOTHING
+        RETURNING ${reservationColumns.replaceAll('r.', '')}`, [reservationId, current.restaurant_id, newPublicReference(),
+        current.version_id, input.guest_name, input.guest_email, input.guest_email ? normalizeEmail(input.guest_email) : null,
+        input.guest_phone, input.party_size, input.local_date, input.local_time, timezone, start,
+        input.note, input.privacy_notice_version, idempotencyKey, fingerprint])).rows[0];
+      if (!inserted) {
+        const conflictReplay = await replay();
+        if (conflictReplay) return conflictReplay;
       }
     }
     if (!inserted) throw new ApiError(503, 'REFERENCE_ALLOCATION_FAILED');
@@ -277,7 +306,7 @@ export async function createReservation(pool: Pool, config: Config, site: Public
     await insertEvent(db, { restaurantId: site.restaurant_id, reservationId: inserted.id, eventType: 'created',
       actorType: 'guest', actorUserId: null, fromStatus: null, toStatus: 'pending', revision: 1,
       requestId, fingerprint, changes: { party_size: input.party_size, local_date: input.local_date, local_time: input.local_time } });
-    await queueReservationMail(db, config, inserted, 'reservation_received', token, site.restaurant_name);
+    await queueReservationMail(db, config, inserted, 'reservation_received', token, current.restaurant_name);
     return { reservation: inserted, token, replay: false };
   });
 }

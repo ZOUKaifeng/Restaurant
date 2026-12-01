@@ -7,7 +7,7 @@ const configKeys = [
   'TOKEN_PEPPER', 'CURSOR_SECRET', 'OUTBOX_ENCRYPTION_KEY', 'EMAIL_MODE',
   'SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM', 'POSTMARK_SERVER_TOKEN',
   'STORAGE_MODE', 'S3_REGION', 'S3_BUCKET', 'S3_ENDPOINT', 'S3_FORCE_PATH_STYLE',
-  'SITE_PORT', 'SITE_PUBLIC_ORIGIN',
+  'SITE_PORT', 'SITE_PUBLIC_ORIGIN', 'SITE_HOSTED_ENABLED', 'SITE_HOST',
 ] as const;
 const messages = [
   ...configKeys.flatMap(key => [`缺少配置 ${key}`, `无效配置 ${key}`]),
@@ -24,7 +24,8 @@ const messages = [
   '本轮指定 DeepSeek V4.1 Flash，model 必须 deepseek-flash',
   'SITE_PUBLIC_ORIGIN 必须为独立站点 origin',
   '本轮本地站点只允许独立端口的回环 HTTP 地址',
-  '正式站点必须配置 HTTPS origin，公网发布尚未验收',
+  '生产 SITE_PUBLIC_ORIGIN 必须 HTTPS',
+  'SITE_PUBLIC_ORIGIN 必须为独立公共 DNS 主机的精确 HTTPS origin',
   '本地数据库 URL 不得附带主机、角色或会话覆盖参数',
   '远程数据库必须配置 sslmode=verify-full 和 DATABASE_SSL_CA（或 DATABASE_SSL_CA_FILE）',
   '远程数据库证书只能配置 DATABASE_SSL_CA 或 DATABASE_SSL_CA_FILE 其中一个',

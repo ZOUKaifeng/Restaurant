@@ -164,9 +164,11 @@ test('公开提交：营业时间、隐私版本、幂等与来源限制', async
   const conflict = await submit(slug, booking(slug, { party_size: 3 }), 'booking-key-0000000000001');
   assert.equal(conflict.response.statusCode, 409);
   assert.equal(conflict.response.json().code, 'IDEMPOTENCY_CONFLICT');
-  const rows = await owner.query(`SELECT status,revision,public_reference FROM reservations WHERE restaurant_id=$1`, [rid]);
+  const rows = await owner.query(`SELECT status,revision,public_reference,website_version_id FROM reservations WHERE restaurant_id=$1`, [rid]);
   assert.equal(rows.rowCount, 1);
   assert.equal(rows.rows[0].status, 'pending');
+  assert.equal(rows.rows[0].website_version_id,
+    (await owner.query('SELECT published_version_id FROM website_publications WHERE restaurant_id=$1', [rid])).rows[0].published_version_id);
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events WHERE restaurant_id=$1`, [rid])).rows[0].n, 1);
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_access_tokens WHERE restaurant_id=$1`, [rid])).rows[0].n, 1);
   const outbox = (await owner.query(`SELECT template_key,payload,sensitive_payload_ciphertext,status FROM email_outbox

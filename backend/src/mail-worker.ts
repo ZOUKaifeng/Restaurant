@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
 import nodemailer from 'nodemailer';
 import type { Pool } from 'pg';
-import { loadConfig, type Config } from './config.js';
+import { loadConfig, websitePublicOrigin, type Config } from './config.js';
 import { assertAppDatabase, createPool, transaction } from './db.js';
 import { secret } from './security.js';
 import { sendPostmarkMail, PostmarkMailError } from './postmark-mail.js';
@@ -61,7 +61,10 @@ export async function runMailBatch(pool: Pool, config: Config, postmarkFetch?: t
       const reference = typeof payload.reference === 'string' ? payload.reference : '';
       const when = `${typeof payload.local_date === 'string' ? payload.local_date : ''} ${typeof payload.local_time === 'string' ? payload.local_time : ''}`.trim();
       const party = typeof payload.party_size === 'number' ? payload.party_size : '';
-      url = token ? new URL(`/r/${encodeURIComponent(token)}`, config.website?.publicOrigin ?? config.appOrigin) : null;
+      // Only a validated site origin may appear in a customer link. A Mail service
+      // missing the hosted settings must not email localhost or app-origin links.
+      const siteOrigin = websitePublicOrigin(config);
+      url = token && siteOrigin ? new URL(`/r/${encodeURIComponent(token)}`, siteOrigin) : null;
       const intro: Record<string, string> = {
         reservation_received: 'We received your reservation request. It is a request only and is not confirmed until the restaurant responds.',
         reservation_confirmed: 'The restaurant confirmed your reservation.',

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import type { Config } from './config.js';
+import { websiteDeploymentMode, websitePublicOrigin, type Config, type WebsiteDeploymentMode } from './config.js';
 import type { Database } from './db.js';
 import { ApiError, invalid } from './errors.js';
 import type { WebsiteSnapshot } from './website-html.js';
@@ -9,7 +9,7 @@ import type { WebsiteAgentProgress, WebsiteAgentEvent } from './website-agent-ty
 
 export interface WebsiteSettings {
   apiKey?: string; baseUrl: string; model: string; publicOrigin: string;
-  port: number; host: string; baseDomain?: string;
+  port: number; host: string; hosted?: boolean; baseDomain?: string;
 }
 export type WebsiteRuntimeConfig = Config & { website?: WebsiteSettings };
 export interface WebsiteMessage { role: 'user' | 'assistant'; content: string }
@@ -55,7 +55,7 @@ export interface WebsiteVersion extends Omit<WebsiteVersionView, 'created_at'> {
 }
 export interface WebsitePublication {
   revision: number; published_version_id: string | null; slug: string | null;
-  url: string | null; deployment_mode: 'local' | 'unconfigured';
+  url: string | null; deployment_mode: WebsiteDeploymentMode;
 }
 export interface WebsiteState {
   agent: WebsiteAgent; versions: WebsiteVersionView[]; jobs: WebsiteJobView[]; publication: WebsitePublication;
@@ -82,20 +82,15 @@ export function websiteSettings(config: Config): WebsiteSettings | undefined {
 export function requireWebsiteAI(config: Config): void {
   if (!websiteSettings(config)?.apiKey?.trim()) throw new ApiError(503, 'AI_NOT_CONFIGURED');
 }
-export function localWebsiteOrigin(config: Config): string | null {
-  const value = websiteSettings(config)?.publicOrigin;
-  if (config.nodeEnv === 'production' || !value) return null;
-  try {
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.origin !== value || url.origin === config.appOrigin || url.username || url.password) return null;
-    return value;
-  } catch { return null; }
-}
-export function publicationView(config: Config, row?: { revision: number; published_version_id: string | null; slug: string | null }): WebsitePublication {
-  const origin = localWebsiteOrigin(config);
+export const localWebsiteOrigin = websitePublicOrigin;
+export function publicationView(config: Config, row?: {
+  revision: number; published_version_id: string | null; slug: string | null; deployment_mode?: WebsiteDeploymentMode;
+}): WebsitePublication {
+  const origin = websitePublicOrigin(config), mode = websiteDeploymentMode(config);
+  const matchingMode = row?.deployment_mode === undefined || row.deployment_mode === mode;
   return { revision: row?.revision ?? 0, published_version_id: row?.published_version_id ?? null,
-    slug: row?.slug ?? null, url: origin && row?.slug ? `${origin}/s/${row.slug}` : null,
-    deployment_mode: origin ? 'local' : 'unconfigured' };
+    slug: row?.slug ?? null, url: origin && matchingMode && row?.slug && row.published_version_id ? `${origin}/s/${row.slug}` : null,
+    deployment_mode: mode };
 }
 export async function ownedWebsiteRestaurant(db: Database, userId: string, rid: string, lock = false): Promise<WebsiteRestaurant> {
   const result = await db.query<WebsiteRestaurant>(`SELECT r.* FROM restaurants r
@@ -157,7 +152,7 @@ export async function websiteAudit(db: PoolClient, userId: string, rid: string, 
 }
 
 // 公共服务只按当前指针读取；状态或归属撤销后立即失效。素材下载须再以 slug、version_id、asset_id 查询此清单。
-export const WEBSITE_PUBLIC_READ_QUERY = `SELECT p.restaurant_id,p.slug,p.revision,v.id AS version_id,v.html,v.checksum,v.snapshot,v.asset_ids,
+export const WEBSITE_PUBLIC_READ_QUERY = `SELECT p.restaurant_id,p.slug,p.revision,u.id AS owner_user_id,v.id AS version_id,v.html,v.checksum,v.snapshot,v.asset_ids,
   r.name AS restaurant_name,r.timezone,r.reservation_enabled,r.reservation_notice,r.privacy_notice_version,
   COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'mime_type',a.mime_type,'checksum',a.checksum,
     'size_bytes',a.size_bytes,'storage_backend',a.storage_backend,'storage_key',a.storage_key) ORDER BY a.id)
@@ -166,21 +161,21 @@ export const WEBSITE_PUBLIC_READ_QUERY = `SELECT p.restaurant_id,p.slug,p.revisi
   JOIN restaurants r ON r.id=p.restaurant_id AND r.status IN ('draft','active')
   JOIN restaurant_members m ON m.restaurant_id=r.id AND m.role='owner' AND m.status='active'
   JOIN users u ON u.id=m.user_id AND u.status='active' AND u.email_verified_at IS NOT NULL
-  WHERE p.slug=$1 AND p.deployment_mode='local' AND NOT EXISTS (
+  WHERE p.slug=$1 AND p.deployment_mode=$2 AND NOT EXISTS (
     SELECT 1 FROM jsonb_array_elements(v.snapshot->'assets') saved LEFT JOIN assets a
     ON a.restaurant_id=v.restaurant_id AND a.id=saved->>'id' AND a.status='ready'
     AND a.checksum=saved->>'checksum' AND a.mime_type=saved->>'mime_type' WHERE a.id IS NULL)
   LIMIT 1`;
 export interface PublicWebsite {
-  restaurant_id: string; slug: string; revision: number; version_id: string; html: string; checksum: string;
+  restaurant_id: string; owner_user_id: string; slug: string; revision: number; version_id: string; html: string; checksum: string;
   snapshot: WebsiteSnapshot; asset_ids: string[];
   restaurant_name: string; timezone: string | null; reservation_enabled: boolean;
   reservation_notice: string | null; privacy_notice_version: string | null;
   assets: Array<{ id: string; mime_type: string; checksum: string; size_bytes: number; storage_backend: 'local' | 's3'; storage_key: string }>;
 }
-export async function readPublicWebsite(db: Database, slug: string): Promise<PublicWebsite | null> {
+export async function readPublicWebsite(db: Database, slug: string, mode: 'local' | 'hosted' = 'local'): Promise<PublicWebsite | null> {
   if (!/^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/.test(slug) || ['admin', 'api', 'auth', 'www'].includes(slug)) return null;
-  const row = (await db.query<PublicWebsite>(WEBSITE_PUBLIC_READ_QUERY, [slug])).rows[0];
+  const row = (await db.query<PublicWebsite>(WEBSITE_PUBLIC_READ_QUERY, [slug, mode])).rows[0];
   if (!row) return null;
   verifyWebsiteVersion(row);
   return row;

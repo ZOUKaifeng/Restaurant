@@ -418,6 +418,113 @@ function wbResponses(current = wb(), write = () => response(result()), more) {
   };
 }
 
+const HOSTED_URL = 'https://sites.example.com/s/fixture-dining';
+function publication(overrides = {}) { return { revision: 1, published_version_id: VID, slug: 'fixture-dining', url: HOSTED_URL, deployment_mode: 'hosted', ...overrides }; }
+function publishedWorkbench(p = publication()) { return wb({ publication: p, published_version: cv() }); }
+
+const invalidHostedUrls = [
+  'http://sites.example.com/s/fixture-dining', 'ftp://sites.example.com/s/fixture-dining',
+  'javascript:alert(1)', 'data:text/html,test', '//sites.example.com/s/fixture-dining',
+  'https://sites.example.com:8443/s/fixture-dining', 'https://user@sites.example.com/s/fixture-dining',
+  'https://user:pass@sites.example.com/s/fixture-dining', 'https://sites.example.com/s/fixture-dining?q=1',
+  'https://sites.example.com/s/fixture-dining#anchor', 'https://sites.example.com/s/fixture-dining?',
+  'https://sites.example.com/s/fixture-dining#', 'https://sites.example.com/s/other-dining',
+  'https://sites.example.com/s/fixture-dining/', 'https://sites.example.com/app',
+  'https://sites.example.com/x/../s/fixture-dining', 'https://sites.example.com/s/%66ixture-dining',
+  'https://localhost/s/fixture-dining', 'https://site.localhost/s/fixture-dining',
+  'https://site.local/s/fixture-dining', 'https://site.internal/s/fixture-dining',
+  'https://site.lan/s/fixture-dining', 'https://site.home/s/fixture-dining',
+  'https://127.0.0.1/s/fixture-dining', 'https://2130706433/s/fixture-dining',
+  'https://0x7f000001/s/fixture-dining', 'https://10.0.0.1/s/fixture-dining',
+  'https://203.0.113.10/s/fixture-dining', 'https://[::1]/s/fixture-dining',
+  'https://[2001:db8::1]/s/fixture-dining', 'https://site/s/fixture-dining',
+  'https://bad_name.example.com/s/fixture-dining', 'https://-bad.example.com/s/fixture-dining',
+  'https://sites.example.com./s/fixture-dining', 'https://sites.example.123/s/fixture-dining',
+  `https://${'a'.repeat(64)}.example.com/s/fixture-dining`,
+];
+
+test('共享安全 URL：保留 local 原签名与回环语义，hosted 仅默认 HTTPS 端口和精确路径，未知模式无链接', () => {
+  const { safeLocalPublicationUrl, safePublicationUrl } = load('website-api.ts');
+  for (const url of ['http://localhost:3000/s/fixture-dining', 'https://127.0.0.1:5173/s/fixture-dining', 'http://[::1]:3000/s/fixture-dining']) {
+    assert.equal(safeLocalPublicationUrl(url, 'fixture-dining'), new URL(url).href);
+    assert.equal(safePublicationUrl(url, 'fixture-dining', 'local'), safeLocalPublicationUrl(url, 'fixture-dining'));
+    assert.equal(safePublicationUrl(url, 'fixture-dining', 'hosted'), null);
+  }
+  assert.equal(safeLocalPublicationUrl(HOSTED_URL, 'fixture-dining'), null);
+  assert.equal(safePublicationUrl(HOSTED_URL, 'fixture-dining', 'hosted'), HOSTED_URL);
+  assert.equal(safePublicationUrl('https://sites.example.com:443/s/fixture-dining', 'fixture-dining', 'hosted'), HOSTED_URL);
+  for (const mode of ['local', 'unconfigured', 'external', undefined]) assert.equal(safePublicationUrl(HOSTED_URL, 'fixture-dining', mode), null);
+  for (const url of invalidHostedUrls) assert.equal(safePublicationUrl(url, 'fixture-dining', 'hosted'), null, url);
+  for (const slug of [null, '', 'api', 'Fixture-dining', 'other-dining']) assert.equal(safePublicationUrl(HOSTED_URL, slug, 'hosted'), null);
+  assert.equal(safePublicationUrl(null, 'fixture-dining', 'hosted'), null);
+  assert.equal(calls.length, 0);
+});
+
+test('hosted 同源保护按浏览器 origin 复核，包括显式443；无 window 时 SSR 安全校验不抛异常', () => {
+  const { safePublicationUrl } = load('website-api.ts');
+  window.location.origin = 'https://sites.example.com';
+  assert.equal(safePublicationUrl(HOSTED_URL, 'fixture-dining', 'hosted'), null);
+  assert.equal(safePublicationUrl('https://sites.example.com:443/s/fixture-dining', 'fixture-dining', 'hosted'), null);
+  window.location.origin = 'https://app.example.com';
+  assert.equal(safePublicationUrl(HOSTED_URL, 'fixture-dining', 'hosted'), HOSTED_URL);
+  const browser = globalThis.window;
+  try { delete globalThis.window; assert.equal(safePublicationUrl(HOSTED_URL, 'fixture-dining', 'hosted'), HOSTED_URL); }
+  finally { globalThis.window = browser; }
+  assert.equal(calls.length, 0);
+});
+
+test('workbench 响应严格接受 hosted，拒绝模式错配、危险地址和 HTTPS app 同源，不请求网络', () => {
+  const c = client();
+  assert.deepEqual(c.readWorkbench(publishedWorkbench(), RID).publication, publication());
+  assert.equal(c.readWorkbench(publishedWorkbench(publication({ url: 'https://sites.example.com:443/s/fixture-dining' })), RID).publication.deployment_mode, 'hosted');
+  for (const url of [...invalidHostedUrls, 'https://localhost:5173/s/fixture-dining']) assert.throws(() => c.readWorkbench(publishedWorkbench(publication({ url })), RID), apiError(502, 'RESPONSE_INVALID'), url);
+  for (const overrides of [{ deployment_mode: 'local' }, { deployment_mode: 'unconfigured' }, { deployment_mode: 'external' }, { url: 1 }, { slug: null }, { published_version_id: null }]) {
+    assert.throws(() => c.readWorkbench(publishedWorkbench(publication(overrides)), RID), apiError(502, 'RESPONSE_INVALID'));
+  }
+  window.location.origin = 'https://sites.example.com';
+  assert.throws(() => c.readWorkbench(publishedWorkbench(), RID), apiError(502, 'RESPONSE_INVALID'));
+  assert.equal(calls.length, 0);
+});
+
+for (const mode of ['local', 'hosted', 'unconfigured']) test(`publication ${mode} URL null 保留历史发布指针，未发布 null 也合法`, async () => {
+  const p = publication({ deployment_mode: mode, url: null });
+  assert.deepEqual(client().readWorkbench(publishedWorkbench(p), RID).publication, p);
+  responder = () => response(state({ publication: p }));
+  assert.deepEqual((await websiteApi.get(RID)).publication, p);
+  const empty = { ...p, revision: 0, published_version_id: null, slug: null };
+  assert.deepEqual(client().readWorkbench(wb({ publication: empty }), RID).publication, empty);
+  responder = () => response(state({ publication: empty }));
+  assert.deepEqual((await websiteApi.get(RID)).publication, empty);
+  assert.equal(writes().length, 0);
+});
+
+test('websiteApi GET 和发布回执同用 hosted 安全校验，模式非法和错误路径拒绝为 RESPONSE_INVALID', async () => {
+  const p = publication();
+  responder = () => response(state({ publication: p }));
+  assert.deepEqual((await websiteApi.get(RID)).publication, p);
+  responder = () => response(p);
+  assert.deepEqual(await websiteApi.publish(RID, { version_id: VID, expected_revision: 0 }, KEY), p);
+  for (const overrides of [...invalidHostedUrls.map(url => ({ url })), { deployment_mode: 'local' }, { deployment_mode: 'unconfigured' }, { deployment_mode: 'external' }, { url: true }, { slug: null }, { published_version_id: null }]) {
+    responder = () => response(state({ publication: publication(overrides) }));
+    await assert.rejects(websiteApi.get(RID), apiError(502, 'RESPONSE_INVALID'));
+  }
+  window.location.origin = 'https://sites.example.com';
+  responder = () => response(state({ publication: p }));
+  await assert.rejects(websiteApi.get(RID), apiError(502, 'RESPONSE_INVALID'));
+  responder = () => response(p);
+  await assert.rejects(websiteApi.publish(RID, { version_id: VID, expected_revision: 0 }, KEY), apiError(502, 'RESPONSE_INVALID'));
+  assert.equal(calls.every(c => c.url.startsWith('/api/v1/')), true, '只访问内存同源接口，不 fetch 发布链接');
+});
+
+test('契约 hosted 枚举与共享站点描述，不增加客户自定义域名属性', () => {
+  const contract = JSON.parse(readFileSync(resolve(root, '../backend/contracts/website-content.openapi.json'), 'utf8'));
+  const p = contract.components.schemas.Publication;
+  assert.deepEqual(p.properties.deployment_mode.enum, ['local', 'hosted', 'unconfigured']);
+  assert.deepEqual(Object.keys(p.properties), ['revision', 'published_version_id', 'slug', 'url', 'deployment_mode']);
+  assert.ok(p.description.includes('独立 HTTPS')); assert.ok(p.description.includes('/s/{slug}'));
+  assert.equal(calls.length, 0);
+});
+
 test('契约夹具与严格响应：无源码、无版本、跨店、未知键、false AI 与 hash/revision 枚举', () => {
   const c = client(); assert.deepEqual(c.readWorkbench(wb(), RID), wb());
   const empty = wb({ editing_version: null, latest_version: null, blockers: ['WEBSITE_BASE_REQUIRED'] }); assert.equal(c.readWorkbench(empty, RID).latest_version, null);
@@ -557,6 +664,109 @@ test('未知发布目标锁定 enhanced字段：恢复/重试保留 hash checksu
   const wbElement = h.tree; wbElement.props.onPreview(cv({ id: VID2 })); h.commit(); await h.settle();
   h.click('Check result / Retry same request'); await h.settle(); checkTransport(writes()[0], 'POST', body, KEY);
   assert.equal(savedAttempt().body.version_id, VID); assert.equal(savedAttempt().body.content_mode, 'current');
+});
+
+for (const mode of ['local', 'hosted', 'unconfigured']) test(`发布按钮 ${mode} 模式：仅 local/hosted 可审核，SSR 与事件保护一致`, async () => {
+  const p = { ...wb().publication, deployment_mode: mode };
+  panelResponses({ items: [], current: state({ versions: [cv()], publication: p }), extra: call => {
+    if (call.url.includes('/workbench')) return response(wb({ publication: p }));
+    if (call.url.endsWith('/preview')) return response({ html: '<html><head></head><body>Saved real preview</body></html>', checksum: HASH, assets: [] });
+    throw new Error(`未配置接口 ${call.url}`);
+  } });
+  const h = panelHarness(); await h.settle(); await h.settle(); await h.settle();
+  const button = h.button('Publish preview v1');
+  assert.equal(button.props.disabled, mode === 'unconfigured');
+  const before = calls.length, doc = documentOf(renderToStaticMarkup(h.tree.props.publication));
+  assert.equal(calls.length, before, 'SSR 不执行任何请求');
+  const rendered = nodes(doc, n => n.tagName === 'button' && text(n) === 'Publish preview v1')[0];
+  assert.equal(attr(rendered, 'disabled') !== undefined, mode === 'unconfigured');
+  assert.equal(text(doc).includes('Local test'), mode === 'local');
+  button.props.onClick(); h.commit(); await h.settle();
+  assert.equal(calls.filter(c => c.url.includes('/workbench')).length, mode === 'unconfigured' ? 0 : 1);
+  if (mode !== 'unconfigured') {
+    h.change('-slug', 'fixture-dining'); assert.equal(h.button('Confirm publish').props.disabled, false);
+    assert.equal(content(h.tree.props.publication).includes('Local website path'), mode === 'local');
+  }
+  assert.equal(writes().length, 0); assert.equal(calls.some(c => /generations|messages/.test(c.url)), false);
+});
+
+test('hosted SSR 展示 Published、Public link ready 和 Open website，跨域安全链接不声称 DNS 已验证', async () => {
+  const p = publication(), current = publishedWorkbench(p);
+  panelResponses({ items: [], current: state({ versions: [cv()], publication: p }), extra: call => {
+    if (call.url.includes('/workbench')) return response(current);
+    if (call.url.endsWith('/preview')) return response({ html: '<html><head></head><body>Saved published preview</body></html>', checksum: HASH, assets: [] });
+    throw new Error(`未配置接口 ${call.url}`);
+  } });
+  const parent = panelHarness(); await parent.settle(); await parent.settle(); await parent.settle();
+  const child = hooksHarness('WebsiteWorkbench.tsx', parent.tree.props); await child.settle();
+  const before = calls.length, doc = documentOf(child.markup()); assert.equal(calls.length, before);
+  const link = nodes(doc, n => n.tagName === 'a' && text(n) === 'Open website')[0];
+  assert.ok(link); assert.equal(attr(link, 'href'), HOSTED_URL); assert.equal(attr(link, 'target'), '_blank');
+  assert.equal(attr(link, 'rel'), 'noopener noreferrer'); assert.ok(text(doc).includes('Published · v1'));
+  assert.ok(text(doc).includes('Public link ready')); assert.equal(text(doc).includes('Local test'), false);
+  assert.doesNotMatch(text(doc), /DNS verified|domain verified/i);
+  assert.equal(parent.button('Publish preview v1').props.disabled, false);
+  assert.equal(attr(nodes(doc, n => n.tagName === 'button' && text(n) === 'Publish preview v1')[0], 'disabled'), undefined);
+  window.location.origin = 'https://sites.example.com';
+  child.setProps({ busy: true });
+  assert.equal(nodes(documentOf(child.markup()), n => n.tagName === 'a' && attr(n, 'href') === HOSTED_URL).length, 0, 'href 暴露前再次检查应用同源');
+  assert.equal(writes().length, 0);
+});
+
+test('hosted runtime 停用不改 revision：工作台复读 URL null，保留历史 Published 但不暴露旧公共链接', async () => {
+  let p = publication();
+  panelResponses({ items: [], current: () => state({ versions: [cv()], publication: p }), extra: call => {
+    if (call.url.includes('/workbench')) return response(publishedWorkbench(p));
+    if (call.url.endsWith('/preview')) return response({ html: '<html><head></head><body>Saved published preview</body></html>', checksum: HASH, assets: [] });
+    throw new Error(`未配置接口 ${call.url}`);
+  } });
+  const parent = panelHarness(); await parent.settle(); await parent.settle(); await parent.settle();
+  const child = hooksHarness('WebsiteWorkbench.tsx', parent.tree.props); await child.settle(); await parent.settle();
+  assert.equal(nodes(documentOf(child.markup()), n => n.tagName === 'a' && text(n) === 'Open website').length, 1);
+  const token = parent.tree.props.refreshToken, previousReads = calls.filter(c => c.url.includes('/workbench')).length;
+  p = publication({ deployment_mode: 'unconfigured', url: null });
+  parent.click('Check website status'); await parent.settle();
+  assert.notEqual(parent.tree.props.refreshToken, token, '部署配置变化即使没有新发布 revision 也需复读');
+  child.setProps(parent.tree.props); await child.settle(); await parent.settle();
+  assert.ok(calls.filter(c => c.url.includes('/workbench')).length > previousReads);
+  const doc = documentOf(child.markup()); assert.ok(text(doc).includes('Published · v1'));
+  assert.equal(text(doc).includes('Public link ready'), false);
+  assert.equal(nodes(doc, n => n.tagName === 'a' && attr(n, 'href') === HOSTED_URL).length, 0);
+  assert.equal(parent.button('Publish preview v1').props.disabled, true); assert.equal(writes().length, 0);
+});
+
+test('hosted 首次正式发布发送原 hash/revision/checksum，复读当前状态后才显示公共链接', async () => {
+  let p = { ...wb().publication, deployment_mode: 'hosted' };
+  panelResponses({ items: [], current: () => state({ versions: [cv()], publication: p }), extra: call => {
+    if (call.url.includes('/workbench')) return response(wb({ publication: p, published_version: p.published_version_id ? cv() : null }));
+    if (call.url.endsWith('/preview')) return response({ html: '<html><head></head><body>Saved real preview</body></html>', checksum: HASH, assets: [] });
+    if (call.url.endsWith('/publication')) { p = publication(); return response(p); }
+    throw new Error(`未配置接口 ${call.url}`);
+  } });
+  const h = panelHarness(); await h.settle(); await h.settle(); await h.settle();
+  h.click('Publish preview v1'); await h.settle(); h.change('-slug', 'fixture-dining');
+  assert.equal(h.button('Confirm publish').props.disabled, false); h.click('Confirm publish'); await h.settle(); await h.settle();
+  assert.equal(writes().length, 1);
+  assert.deepEqual(JSON.parse(writes()[0].options.body), { version_id: VID, expected_revision: 0, expected_checksum: HASH,
+    expected_public_content_hash: HASH, content_mode: 'current', review_confirmed: true, slug: 'fixture-dining' });
+  assert.ok(content(h.tree.props.publication).includes('Public link ready'));
+  assert.ok(calls.slice(calls.indexOf(writes()[0]) + 1).some(c => c.url === BASE));
+  assert.equal(savedAttempt(), null); assert.equal(calls.some(c => /generations|messages/.test(c.url)), false);
+});
+
+test('已打开 hosted 审核后 runtime 变 unconfigured，禁用确认且不能绕过事件发送发布', async () => {
+  let p = { ...wb().publication, deployment_mode: 'hosted' };
+  panelResponses({ items: [], current: () => state({ versions: [cv()], publication: p }), extra: call => {
+    if (call.url.includes('/workbench')) return response(wb({ publication: p }));
+    if (call.url.endsWith('/preview')) return response({ html: '<html><head></head><body>Saved real preview</body></html>', checksum: HASH, assets: [] });
+    throw new Error(`未配置接口 ${call.url}`);
+  } });
+  const h = panelHarness(); await h.settle(); await h.settle(); await h.settle();
+  h.click('Publish preview v1'); await h.settle(); h.change('-slug', 'fixture-dining');
+  p = { ...p, deployment_mode: 'unconfigured' }; h.click('Check website status'); await h.settle();
+  assert.equal(h.button('Confirm publish').props.disabled, true);
+  h.button('Confirm publish').props.onClick(); h.commit(); await h.settle();
+  assert.equal(writes().length, 0);
 });
 
 test('真实 Publish review→Confirm：发送 current hash/checksum，回执后的 GET失败不重放', async () => {

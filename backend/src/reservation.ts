@@ -1,13 +1,13 @@
 import { createHmac } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
-import type { Config } from './config.js';
+import { websiteDeploymentMode, websitePublicOrigin, type Config } from './config.js';
 import { id, transaction } from './db.js';
 import { ApiError, invalid } from './errors.js';
 import { equal, lockAuthenticated, normalizeEmail, requireSession, requireWrite, type Session } from './security.js';
 import {
   cancelFingerprint, cancelGuestReservation, createReservation, decisionFingerprint, insertEvent, lockOwnedRestaurant,
-  merchantView, publicView, readPublicSite, readReservation, readReservationByToken, readSettings, requireReservationConfigured,
+  merchantView, publicView, readPublicSite, readReservation, readReservationByToken, readSettings,
   requireSettingsRevision, reservationAudit, reservationColumns, restaurantName, queueReservationMail,
   type CreateReservationInput, type PublicSite, type ReservationRecord,
 } from './reservation-access.js';
@@ -57,8 +57,8 @@ function text(value: unknown, field: string, max: number, required = true): stri
 function requirePublicOrigin(request: FastifyRequest, config: Config): void {
   const origin = request.headers.origin;
   if (origin === undefined) return;
-  if (origin === config.website?.publicOrigin ||
-    (config.nodeEnv !== 'production' && origin === config.appOrigin)) return;
+  if (origin === websitePublicOrigin(config) ||
+    (config.nodeEnv !== 'production' && websiteDeploymentMode(config) === 'local' && origin === config.appOrigin)) return;
   throw new ApiError(403);
 }
 function slugOf(request: FastifyRequest): string {
@@ -122,8 +122,8 @@ function parseCreate(value: Record<string, unknown>): CreateReservationInput {
     note: text(value.note, 'note', 1000, false), privacy_notice_version: notice,
     privacy_consent: true, utc_offset_minutes: offset };
 }
-function reservationReply(row: ReservationRecord, site: Pick<PublicSite, 'restaurant_name' | 'timezone'>) {
-  return publicView(row, site.restaurant_name, site.timezone ?? row.timezone_snapshot);
+function reservationReply(row: ReservationRecord, site: Pick<PublicSite, 'restaurant_name'>) {
+  return publicView(row, site.restaurant_name, row.timezone_snapshot);
 }
 
 export function registerReservations(app: FastifyInstance, pool: Pool, config: Config): void {
@@ -137,10 +137,10 @@ export function registerReservations(app: FastifyInstance, pool: Pool, config: C
         ['guest_email', 'guest_phone', 'note', 'utc_offset_minutes']);
       const input = parseCreate(value);
       const key = idem(request);
-      const site = await readPublicSite(pool, slug);
+      const mode = websiteDeploymentMode(config);
+      if (mode === 'unconfigured') throw new ApiError(404);
+      const site = await readPublicSite(pool, slug, mode);
       if (!site) throw new ApiError(404);
-      requireReservationConfigured(site);
-      if (input.privacy_notice_version !== site.privacy_notice_version) throw new ApiError(422, 'PRIVACY_NOTICE_STALE');
       const result = await createReservation(pool, config, site, input, key, request.id);
       return reply.code(result.replay ? 200 : 201).header('Idempotency-Replayed', String(result.replay)).send({
         reservation: reservationReply(result.reservation, site),

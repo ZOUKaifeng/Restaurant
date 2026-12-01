@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
-import type { Config } from './config.js';
+import { websiteDeploymentMode, type Config } from './config.js';
 import { readPublicWebsite, type PublicWebsite } from './website-access.js';
 import { digest, equal, SESSION_COOKIE } from './security.js';
 import { ApiError } from './errors.js';
@@ -52,6 +52,8 @@ export function verifyAnalyticsContext(token: unknown, slug: string, config: Con
 export function analyticsDedupeKey(value: string): string { return createHash('sha256').update(value).digest('hex'); }
 
 export function installSiteAnalytics(app: FastifyInstance, pool: Pool, config: Config) {
+  const mode = websiteDeploymentMode(config);
+  if (mode === 'unconfigured') throw new Error('站点统计需要已配置的独立站点');
   const pending = new WeakMap<FastifyRequest, PendingEvent>();
   app.addHook('onResponse', async (request, reply) => {
     const event = pending.get(request);
@@ -70,7 +72,7 @@ export function installSiteAnalytics(app: FastifyInstance, pool: Pool, config: C
   app.get('/s/:slug/go/reserve', async (request, reply) => {
     if (Object.keys(request.query as object).length) return reply.code(404).send('Website not found');
     const { slug } = request.params as { slug: string };
-    const site = await readPublicWebsite(pool, slug);
+    const site = await readPublicWebsite(pool, slug, mode);
     if (!site || !site.reservation_enabled) return reply.code(404).send('Website not found');
     track(request, reply, site, 'reservation_click');
     return reply.code(303).header('Location', `/s/${site.slug}/reserve`).send();
@@ -90,7 +92,7 @@ export function installSiteAnalytics(app: FastifyInstance, pool: Pool, config: C
       return reply.code(403).send({ code: 'ANALYTICS_ORIGIN_INVALID' });
     try {
       const context = verifyAnalyticsContext(body.context, slug, config);
-      const site = await readPublicWebsite(pool, slug);
+      const site = await readPublicWebsite(pool, slug, mode);
       if (!site || site.version_id !== context.version_id || site.revision !== context.publication_revision
         || site.restaurant_id !== context.restaurant_id || !site.reservation_enabled)
         return reply.code(409).send({ code: 'ANALYTICS_CONTEXT_STALE' });

@@ -54,17 +54,33 @@ export function safeLocalPublicationUrl(value: string | null, slug: string | nul
     return url.href;
   } catch { return null; }
 }
+export function safePublicationUrl(value: string | null, slug: string | null, mode: WebsitePublication['deployment_mode']): string | null {
+  if (mode === 'local') return safeLocalPublicationUrl(value, slug);
+  if (mode !== 'hosted' || !value || !slug || !websiteSlugPattern.test(slug)) return null;
+  try {
+    const url = new URL(value);
+    const labels = url.hostname.split('.');
+    // 地址与模式只取自可信后端；这里复核格式和跨域隔离，不声称已验证 DNS 或可达性。
+    if (url.protocol !== 'https:' || url.port || url.username || url.password || url.search || url.hash
+      || url.pathname !== `/s/${slug}` || url.hostname.length > 253 || labels.length < 2
+      || labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+      || !/[a-z]/.test(labels.at(-1)!) || /(?:^|\.)(?:localhost|local|internal|lan|home)$/.test(url.hostname)
+      || (value !== `${url.origin}/s/${slug}` && value !== `${url.origin}:443/s/${slug}`)
+      || (typeof window !== 'undefined' && url.origin === window.location.origin)) return null;
+    return url.href;
+  } catch { return null; }
+}
 function readPublication(value: unknown): WebsitePublication {
   const data = record(value);
   const slug = data.slug === null ? null : text(data.slug);
   const url = data.url === null ? null : text(data.url);
   const publishedId = nullableId(data.published_version_id);
-  if (!['local', 'unconfigured'].includes(text(data.deployment_mode)) || (slug !== null && !websiteSlugPattern.test(slug))
-    || (url !== null && !safeLocalPublicationUrl(url, slug))
+  const mode = text(data.deployment_mode);
+  if (!['local', 'hosted', 'unconfigured'].includes(mode) || (slug !== null && !websiteSlugPattern.test(slug))
+    || (url !== null && !safePublicationUrl(url, slug, mode as WebsitePublication['deployment_mode']))
     || (publishedId !== null && slug === null)
-    || (data.deployment_mode === 'unconfigured' && url !== null)
     || (publishedId === null && url !== null)) throw invalid();
-  return { revision: revision(data.revision), published_version_id: publishedId, slug, url, deployment_mode: data.deployment_mode as WebsitePublication['deployment_mode'] };
+  return { revision: revision(data.revision), published_version_id: publishedId, slug, url, deployment_mode: mode as WebsitePublication['deployment_mode'] };
 }
 function readVersion(value: unknown, restaurantId: string): WebsiteVersion {
   const data = record(value);
@@ -350,7 +366,7 @@ const errorMessages: Record<string, string> = {
   WEBSITE_VERSION_LIMIT: '这是旧任务的版本限额错误，并非当前生成限制；请核对任务记录后手动决定是否重新生成。',
   AGENT_CANCELLED: '你已确认停止本次生成；不会自动发布或重新生成，已发生的费用仍会累计。',
   WEBSITE_DAILY_LIMIT: '已达到每账号每日 30 个建站任务 / 对话 / 识图的合计上限（不是模型调用次数），请明日再试。',
-  WEBSITE_SLUG_CONFLICT: '这个本地路径已被使用，请换一个路径后重新确认。',
+  WEBSITE_SLUG_CONFLICT: '这个网站路径已被使用，请换一个路径后重新确认。',
   WEBSITE_SLUG_IMMUTABLE: '已发布的网站路径不可修改，请刷新并核对发布状态。',
   PUBLICATION_REVISION_CONFLICT: '发布版本已在其他窗口变化，未自动重放。请重新读取当前发布状态，再确认发布或回滚。',
   AGENT_REVISION_CONFLICT: 'Agent 对话版本已变化，未自动重发需求。请核对最新对话后重新确认。',
@@ -372,10 +388,11 @@ const errorMessages: Record<string, string> = {
   REVISION_CONFLICT: '版本已变化，未自动重放操作。请刷新并核对后重新确认。',
   IDEMPOTENCY_CONFLICT: '同一请求内容与服务端记录不一致。请核对任务与版本，不要换键重复提交。',
   IDEMPOTENCY_KEY_CONFLICT: '同一请求内容与服务端记录不一致。请核对任务与版本，不要换键重复提交。',
-  SLUG_ALREADY_TAKEN: '这个本地路径已被使用，请换一个路径后重新确认。',
-  SLUG_CONFLICT: '这个本地路径已被使用，请换一个路径后重新确认。',
+  SLUG_ALREADY_TAKEN: '这个网站路径已被使用，请换一个路径后重新确认。',
+  SLUG_CONFLICT: '这个网站路径已被使用，请换一个路径后重新确认。',
   SLUG_IMMUTABLE: '已发布的网站路径不可修改，请刷新发布状态。',
-  DEPLOYMENT_NOT_CONFIGURED: '本地发布服务尚未配置，未执行发布。云端托管也未验收。',
+  DEPLOYMENT_NOT_CONFIGURED: '网站发布服务尚未配置，未执行发布。',
+  PUBLIC_DEPLOYMENT_UNCONFIGURED: '网站发布服务尚未配置，未执行发布。',
   ASSET_NOT_READY: '所选素材不可用，请刷新素材并重新选择真实上传文件。',
   ASSET_NOT_FOUND: '所选素材已删除或不属于当前餐厅，请刷新素材。',
   REQUEST_INVALID: '请核对填写长度、版本、素材数量、公开授权及所选图片的独立外发确认。',

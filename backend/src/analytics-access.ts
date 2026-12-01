@@ -66,11 +66,11 @@ export async function recordAnalyticsEvent(pool: Pool, context: AnalyticsContext
       WHERE restaurant_id=$1 AND role='owner' AND status='active'`, [context.restaurant_id])).rows[0];
     if (!candidate || !(await db.query('SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE', [candidate.user_id])).rowCount) return false;
     if (!(await db.query('SELECT id FROM restaurants WHERE id=$1 FOR UPDATE', [context.restaurant_id])).rowCount) return false;
-    if (!(await db.query('SELECT restaurant_id FROM website_publications WHERE restaurant_id=$1 FOR UPDATE',
-      [context.restaurant_id])).rowCount) return false;
     const member = (await db.query<{ id: string; user_id: string }>(`SELECT id,user_id FROM restaurant_members
       WHERE restaurant_id=$1 AND role='owner' AND status='active' FOR UPDATE`, [context.restaurant_id])).rows[0];
     if (!member || member.user_id !== candidate.user_id) return false;
+    if (!(await db.query('SELECT restaurant_id FROM website_publications WHERE restaurant_id=$1 FOR UPDATE',
+      [context.restaurant_id])).rowCount) return false;
     const current = await db.query(`SELECT p.restaurant_id FROM website_publications p
       JOIN restaurants r ON r.id=p.restaurant_id
       JOIN restaurant_members m ON m.restaurant_id=r.id AND m.role='owner' AND m.status='active'

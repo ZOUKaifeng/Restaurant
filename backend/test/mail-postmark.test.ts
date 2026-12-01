@@ -635,6 +635,22 @@ describe('Postmark 邮件队列真实 PostgreSQL 集成', { concurrency: false }
     assert.equal(fake.calls.length, 1);
   });
 
+  test('生产Mail未配置托管站点时，订位邮件不得含localhost或后台管理链接', async () => {
+    const fixture = await reservationFixture(), token = secret();
+    const initial = await reservationOutbox(fixture, 'reservation_received', token);
+    // Production with hosted publishing off: the default site origin is a loopback
+    // placeholder that must never reach a customer's inbox.
+    const unconfigured: Config = { ...config, nodeEnv: 'production', website: { ...config.website!, hosted: false } };
+    const fake = mockedFetch();
+    assert.equal(await runMailBatch(pool, unconfigured, fake.fetcher), 'accepted');
+    const body = assertRequest(fake, initial, 'We received your reservation request (MAIL2026)',
+      'We received your reservation request. It is a request only and is not confirmed until the restaurant responds.\nReference: MAIL2026\nDate/time: 2026-12-24 18:30\nParty size: 4\nUse the link in your confirmation email to view status.\nIf you did not make this request, please ignore this email.');
+    assert.equal(body.TextBody.includes(token), false);
+    assert.equal(/localhost|127\.0\.0\.1|\/r\//.test(body.TextBody), false);
+    assert.equal(body.TextBody.includes(config.appOrigin), false);
+    await assertAccepted(initial);
+  });
+
   test('空队列返回 idle，不调用 fetch', async () => {
     const fake = forbiddenFetch();
     assert.equal(await runMailBatch(pool, config, fake.fetcher), 'idle');

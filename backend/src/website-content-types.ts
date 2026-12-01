@@ -18,7 +18,7 @@ export interface WebsiteEditableContent {
 }
 export interface WebsiteWorkbenchReport {
   restaurant_id: string; generated_at: string;
-  publication: { revision: number; published_version_id: string | null; slug: string | null; url: string | null; deployment_mode: 'local' | 'unconfigured' };
+  publication: { revision: number; published_version_id: string | null; slug: string | null; url: string | null; deployment_mode: 'local' | 'hosted' | 'unconfigured' };
   published_version: WebsiteContentVersion | null; editing_version: WebsiteContentVersion | null;
   latest_version: WebsiteContentVersion | null;
   content: WebsiteEditableContent; current_public_content_hash: string;

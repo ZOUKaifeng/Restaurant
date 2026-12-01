@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ApiError, onSessionExpired } from './api';
-import { isWebsiteWriteUncertain, safeLocalPublicationUrl } from './website-api';
+import { isWebsiteWriteUncertain, safePublicationUrl } from './website-api';
 import { validateContentInput, websiteContentClient } from './website-content-client';
 import WebsiteContentPanel, { contentDraft } from './WebsiteContentPanel';
 import type { WebsiteContentDraft } from './WebsiteContentPanel';
@@ -226,12 +226,12 @@ export default function WebsiteWorkbench({ restaurantId, active, busy, restauran
     if (report) { const next = contentDraft(report.content); dirtyRef.current = false; draftRef.current = next; setBaseline(report); setDraft(next); }
     setError(null); setReadError(null); setReview(false); setReload(v => v + 1);
   }
-  const publicUrl = report ? safeLocalPublicationUrl(report.publication.url, report.publication.slug) : null;
+  const publicUrl = report ? safePublicationUrl(report.publication.url, report.publication.slug, report.publication.deployment_mode) : null;
   const shownVersion = previewVersion ?? null;
   if (expired) return <p role="alert">Session expired. Sign in again.</p>;
   return <section className="website-workbench" hidden={!active} aria-label="Website workbench">
-    <header className="wb-header"><div><p className="wb-label">Website</p><h2>{shownVersion ? `Preview · v${shownVersion.version_number}${shownVersion.id === report?.publication.published_version_id ? ' · Published' : ' · Saved, not published'}` : selectedId ? 'Loading saved preview' : 'Create your website'}</h2><p className="wb-small">{report?.published_version ? `Published · v${report.published_version.version_number}` : 'Not published'}{shownVersion && <span> · Preview ID: {shownVersion.id}</span>}</p></div>
-      <div className="wb-actions">{publicUrl && <a href={publicUrl} target="_blank" rel="noopener noreferrer">Local test ↗</a>}{report?.published_version && <button type="button" disabled={readPending || saving || !!attempt || dirty} onClick={() => callbacks.current.onPreview(report.published_version!)}>Published</button>}<button type="button" disabled={!active || historyPending} onClick={() => { if (history) setHistory(false); else void loadHistory(); }}>History</button><button type="button" disabled={readPending || saving} onClick={() => setReload(v => v + 1)}>Check result</button></div>
+    <header className="wb-header"><div><p className="wb-label">Website</p><h2>{shownVersion ? `Preview · v${shownVersion.version_number}${shownVersion.id === report?.publication.published_version_id ? ' · Published' : ' · Saved, not published'}` : selectedId ? 'Loading saved preview' : 'Create your website'}</h2><p className="wb-small">{report?.published_version ? `Published · v${report.published_version.version_number}` : 'Not published'}{publicUrl && report?.publication.deployment_mode === 'hosted' && <span> · Public link ready</span>}{shownVersion && <span> · Preview ID: {shownVersion.id}</span>}</p></div>
+      <div className="wb-actions">{publicUrl && <a href={publicUrl} target="_blank" rel="noopener noreferrer">{report?.publication.deployment_mode === 'local' ? 'Local test ↗' : 'Open website'}</a>}{report?.published_version && <button type="button" disabled={readPending || saving || !!attempt || dirty} onClick={() => callbacks.current.onPreview(report.published_version!)}>Published</button>}<button type="button" disabled={!active || historyPending} onClick={() => { if (history) setHistory(false); else void loadHistory(); }}>History</button><button type="button" disabled={readPending || saving} onClick={() => setReload(v => v + 1)}>Check result</button></div>
     </header>
     {history && <section className="wb-history" aria-label="Version history"><h3>Version history</h3><p className="wb-small">Previewing does not publish or restore restaurant data.</p>{versions.map(version => <button type="button" key={version.id} aria-pressed={selectedId === version.id} disabled={saving || !!attempt || dirty || readPending} onClick={() => callbacks.current.onPreview(version)}>v{version.version_number} · {version.summary} <span>{version.source_status === 'available' ? '' : ' · Preview only'}</span></button>)}{!!historyError && <p role="alert">{errorText(historyError)}</p>}{cursor && <button type="button" disabled={historyPending} onClick={() => void loadHistory(true)}>Load more</button>}{!!historyError && <button type="button" disabled={historyPending} onClick={() => void loadHistory(versions.length > 0)}>Retry history</button>}</section>}
     <div className="wb-mobile-nav" role="group" aria-label="Workbench view"><button type="button" aria-pressed={mobile === 'editor'} onClick={() => setMobile('editor')}>Editor</button><button type="button" aria-pressed={mobile === 'preview'} onClick={() => setMobile('preview')}>Preview</button></div>

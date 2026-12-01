@@ -1,14 +1,14 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
-import type { Config } from './config.js';
+import { websiteDeploymentMode, websitePublicOrigin, type Config } from './config.js';
 import { id, transaction } from './db.js';
 import { ApiError, invalid } from './errors.js';
 import { lockAuthenticated, requireSession, requireWrite, type Session } from './security.js';
 import { createAssetStore } from './asset-storage.js';
 import { requireMenuIdle, readConfirmedMenu, readMenuDraft, menuItemCount } from './menu-access.js';
 import {
-  localWebsiteOrigin, ownedWebsiteRestaurant, publicationView, readyWebsiteVersion, requireWebsiteAI,
+  ownedWebsiteRestaurant, publicationView, readyWebsiteVersion, requireWebsiteAI,
   requireWebsiteRestaurant, websiteAudit, websiteFingerprint, websiteJobColumns, websiteSettings,
   websiteSnapshot, websiteVersionColumns, websiteJobView, type WebsiteJobRecord, type WebsiteMessage,
   websiteUsageNumber, websiteUsageSummary, type WebsiteJob,
@@ -117,7 +117,7 @@ export function registerWebsites(app: FastifyInstance, pool: Pool, config: Confi
     const session = await requireSession(pool, config, request), { rid } = params(request);
     const result = await locked(pool, config, session, rid, async db => {
       const agent = (await db.query<Agent>('SELECT id,revision,messages,design_brief FROM website_agents WHERE restaurant_id=$1', [rid])).rows[0];
-      const publication = (await db.query('SELECT revision,published_version_id,slug FROM website_publications WHERE restaurant_id=$1', [rid])).rows[0];
+      const publication = (await db.query('SELECT revision,published_version_id,slug,deployment_mode FROM website_publications WHERE restaurant_id=$1', [rid])).rows[0];
       const versions = await db.query<WebsiteVersion>(`SELECT ${websiteVersionColumns} FROM website_versions WHERE restaurant_id=$1 ORDER BY version_number DESC LIMIT 20`, [rid]);
       const jobs = await db.query<WebsiteJobRecord>(`SELECT ${websiteJobColumns} FROM website_jobs WHERE restaurant_id=$1 ORDER BY created_at DESC,id DESC LIMIT 20`, [rid]);
       return { agent: agent ?? { id: null, revision: 0, messages: [], design_brief: '' },
@@ -238,7 +238,7 @@ export function registerWebsites(app: FastifyInstance, pool: Pool, config: Confi
     await ownedWebsiteRestaurant(pool, session.user.id, rid);
     const alreadyApplied = (await pool.query('SELECT id FROM website_publish_actions WHERE restaurant_id=$1 AND requesting_user_id=$2 AND idempotency_key=$3', [rid, session.user.id, key])).rowCount;
     if (!alreadyApplied) {
-      if (!localWebsiteOrigin(config)) throw new ApiError(503, 'PUBLIC_DEPLOYMENT_UNCONFIGURED');
+      if (!websitePublicOrigin(config)) throw new ApiError(503, 'PUBLIC_DEPLOYMENT_UNCONFIGURED');
       const version = await readyWebsiteVersion(pool, rid, input.version_id);
       for (const asset of version.snapshot.assets) {
         const stored = (await pool.query('SELECT storage_backend,storage_key,size_bytes,checksum FROM assets WHERE restaurant_id=$1 AND id=$2 AND status=$3', [rid, asset.id, 'ready'])).rows[0];
@@ -252,11 +252,11 @@ export function registerWebsites(app: FastifyInstance, pool: Pool, config: Confi
       if (existing && existing.request_fingerprint !== fingerprint) throw new ApiError(409, 'IDEMPOTENCY_CONFLICT');
       // 原请求已应用时先重放；当前内容、发布指针或部署配置变化不能覆盖已提交的结果。
       if (existing) return existing.result;
-      const origin = localWebsiteOrigin(config);
-      if (!origin) throw new ApiError(503, 'PUBLIC_DEPLOYMENT_UNCONFIGURED');
+      const mode = websiteDeploymentMode(config);
+      if (mode === 'unconfigured') throw new ApiError(503, 'PUBLIC_DEPLOYMENT_UNCONFIGURED');
       requireWebsiteRestaurant(row);
       await initialize(db, rid);
-      const current = (await db.query('SELECT revision,published_version_id,slug FROM website_publications WHERE restaurant_id=$1 FOR UPDATE', [rid])).rows[0]!;
+      const current = (await db.query('SELECT revision,published_version_id,slug,deployment_mode FROM website_publications WHERE restaurant_id=$1 FOR UPDATE', [rid])).rows[0]!;
       if (current.revision !== input.expected_revision) throw new ApiError(409, 'PUBLICATION_REVISION_CONFLICT');
       if (current.slug && input.slug !== undefined && current.slug !== input.slug) throw new ApiError(409, 'WEBSITE_SLUG_IMMUTABLE');
       const slug = current.slug ?? input.slug;
@@ -287,12 +287,12 @@ export function registerWebsites(app: FastifyInstance, pool: Pool, config: Confi
       // 唯一索引处理不同餐厅的并发注册；不以先查后写冒充全局唯一。
       try {
         await db.query(`UPDATE website_publications SET revision=revision+1,published_version_id=$2,slug=$3,
-          deployment_mode='local',updated_at=clock_timestamp() WHERE restaurant_id=$1`, [rid, input.version_id, slug]);
+          deployment_mode=$4,updated_at=clock_timestamp() WHERE restaurant_id=$1`, [rid, input.version_id, slug, mode]);
       } catch (error) {
         if ((error as { code?: string; constraint?: string }).code === '23505' && (error as { constraint?: string }).constraint === 'website_publications_slug_key') throw new ApiError(409, 'WEBSITE_SLUG_CONFLICT');
         throw error;
       }
-      const published = publicationView(config, { revision: current.revision + 1, published_version_id: input.version_id, slug });
+      const published = publicationView(config, { revision: current.revision + 1, published_version_id: input.version_id, slug, deployment_mode: mode });
       await db.query(`INSERT INTO website_publish_actions(id,restaurant_id,requesting_user_id,idempotency_key,request_fingerprint,version_id,result)
         VALUES($1,$2,$3,$4,$5,$6,$7)`, [id('wsp'), rid, session.user.id, key, fingerprint, input.version_id, JSON.stringify(published)]);
       await websiteAudit(db, session.user.id, rid, input.version_id, 'website_publish', request.id);

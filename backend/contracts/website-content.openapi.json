@@ -136,7 +136,8 @@
       "Differences": { "type": "array", "items": { "$ref": "#/components/schemas/WebsiteContentDifference" } },
       "Publication": {
         "type": "object", "additionalProperties": false, "required": ["revision", "published_version_id", "slug", "url", "deployment_mode"],
-        "properties": { "revision": { "$ref": "#/components/schemas/Revision" }, "published_version_id": { "$ref": "#/components/schemas/NullableId" }, "slug": { "type": ["string", "null"] }, "url": { "type": ["string", "null"], "format": "uri" }, "deployment_mode": { "type": "string", "enum": ["local", "unconfigured"] } }
+        "description": "local 仅用于回环地址本地测试；hosted 为共享站点的正式发布，使用后端受控配置中的独立 HTTPS 公共 DNS origin 与 /s/{slug}，与应用保持跨域隔离，不接受客户自定义主机名。只有发布记录模式与当前运行模式一致时才返回 URL；unconfigured 或模式不匹配时 URL 为 null，历史发布指针仍保留。返回链接不表示 DNS 或网络可达性已经验收。",
+        "properties": { "revision": { "$ref": "#/components/schemas/Revision" }, "published_version_id": { "$ref": "#/components/schemas/NullableId" }, "slug": { "type": ["string", "null"] }, "url": { "type": ["string", "null"], "format": "uri" }, "deployment_mode": { "type": "string", "enum": ["local", "hosted", "unconfigured"] } }
       },
       "WebsiteWorkbenchReport": {
         "type": "object", "additionalProperties": false,
