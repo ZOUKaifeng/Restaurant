@@ -378,7 +378,10 @@
                   "maxLength": 120,
                   "minLength": 1
                 },
-                "description": "强asset revision，不使用餐厅资料ETag"
+                "description": "源站返回强asset revision，不使用餐厅资料ETag；HTTP中间层在内容编码后可能将ETag弱化为W/。应用版本应优先使用X-Resource-ETag，禁止去除弱ETag的W/前缀来授权保存。"
+              },
+              "X-Resource-ETag": {
+                "$ref": "#/components/headers/ResourceETag"
               },
               "Idempotency-Replayed": {
                 "schema": {
@@ -764,7 +767,10 @@
                   "maxLength": 120,
                   "minLength": 1
                 },
-                "description": "强asset revision，不使用餐厅资料ETag"
+                "description": "源站返回强asset revision，不使用餐厅资料ETag；HTTP中间层在内容编码后可能将ETag弱化为W/。应用版本应优先使用X-Resource-ETag，禁止去除弱ETag的W/前缀来授权保存。"
+              },
+              "X-Resource-ETag": {
+                "$ref": "#/components/headers/ResourceETag"
               }
             },
             "content": {
@@ -1444,7 +1450,10 @@
                   "maxLength": 120,
                   "minLength": 1
                 },
-                "description": "强asset revision，不使用餐厅资料ETag"
+                "description": "源站返回强asset revision，不使用餐厅资料ETag；HTTP中间层在内容编码后可能将ETag弱化为W/。应用版本应优先使用X-Resource-ETag，禁止去除弱ETag的W/前缀来授权保存。"
+              },
+              "X-Resource-ETag": {
+                "$ref": "#/components/headers/ResourceETag"
               },
               "Content-Disposition": {
                 "schema": {
@@ -2076,7 +2085,8 @@
           "maxLength": 120,
           "minLength": 1,
           "pattern": "^\"asset-[A-Za-z0-9_-]{16,64}-v[1-9][0-9]*\"$"
-        }
+        },
+        "description": "源站强素材版本令牌：优先使用合法X-Resource-ETag，仅其缺失时兼容旧强ETag；原样发送，不得根据响应体派生或去除弱ETag的W/前缀。缺失428，格式错误400，版本过期412。"
       },
       "Limit": {
         "name": "limit",
@@ -2098,6 +2108,17 @@
           "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$"
         },
         "description": "签名游标绑定当前账号、餐厅和limit"
+      }
+    },
+    "headers": {
+      "ResourceETag": {
+        "schema": {
+          "type": "string",
+          "maxLength": 120,
+          "minLength": 1,
+          "pattern": "^\"asset-[A-Za-z0-9_-]{16,64}-v[1-9][0-9]*\"$"
+        },
+        "description": "源站将原ETag强令牌原样复制到X-Resource-ETag，含双引号，绑定asset id/revision而非餐厅版本，内容下载同样返回此头，不受HTTP内容编码弱化影响。客户端优先使用合法且匹配素材元数据id/revision的此头；此头无效或与HTTP ETag冲突则拒绝，仅当此头缺失时兼容旧强ETag。不得在客户端根据响应体派生令牌，或去除弱ETag的W/前缀来授权保存；删除时将合法强令牌原样发送为If-Match，缺失428、格式错误400、版本过期412保持不变。"
       }
     },
     "securitySchemes": {

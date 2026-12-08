@@ -74,6 +74,12 @@ async function request(method: HTTPMethods, path: string, actor?: Actor, payload
     remoteAddress: `127.2.${Math.floor(++sequence / 250)}.${sequence % 250 + 1}` });
   assert.equal(response.headers['cache-control'], 'no-store');
   assert.ok(response.headers['x-request-id']);
+  if (response.headers.etag && response.statusCode >= 200 && response.statusCode < 300) {
+    assert.equal(response.headers['x-resource-etag'], response.headers.etag);
+    assert.match(response.headers['x-resource-etag'] as string, /^"(?:restaurant|asset)-[A-Za-z0-9_-]{16,64}-v[1-9][0-9]*"$/);
+  } else {
+    assert.equal(response.headers['x-resource-etag'], undefined);
+  }
   if (response.statusCode >= 400) {
     const error = response.json();
     assert.equal(error.request_id, response.headers['x-request-id']);

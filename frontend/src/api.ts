@@ -120,10 +120,30 @@ export function refreshCsrf(): Promise<void> {
   return csrfFlight;
 }
 
+export function readResourceEtag(headers: Headers, resource: 'restaurant' | 'asset', id: string, revision: number): string {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(id) ||
+      typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) {
+    throw new ApiError(502, 'RESPONSE_INVALID');
+  }
+  const expected = `"${resource}-${id}-v${revision}"`;
+  const originTag = headers.get('X-Resource-ETag');
+  const httpTag = headers.get('ETag');
+  if (originTag !== null) {
+    // This is the server's strong precondition token, not a reconstructed weak ETag.
+    // A present but invalid/conflicting header must not silently fall back.
+    if (originTag !== expected || (httpTag !== null && httpTag !== expected && httpTag !== `W/${expected}`)) {
+      throw new ApiError(502, 'ETAG_INVALID');
+    }
+    return originTag;
+  }
+  // Compatibility with an older backend is limited to an actual strong HTTP ETag.
+  // A weak-only response cannot authorize a write, even when its text matches the body.
+  if (httpTag !== expected) throw new ApiError(502, 'ETAG_INVALID');
+  return httpTag;
+}
+
 function versioned<T>(response: { data: T; headers: Headers }, id: string, revision: number): Versioned<T> {
-  const etag = response.headers.get('ETag');
-  if (!etag || etag !== `"restaurant-${id}-v${revision}"`) throw new ApiError(502, 'ETAG_INVALID');
-  return { data: response.data, etag };
+  return { data: response.data, etag: readResourceEtag(response.headers, 'restaurant', id, revision) };
 }
 
 function restaurantPath(id: string) {

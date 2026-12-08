@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 const contractUrl = new URL('../contracts/merchant-core.openapi.json', import.meta.url);
 const api = JSON.parse(readFileSync(contractUrl, 'utf8'));
+const assetsApi = JSON.parse(readFileSync(new URL('../contracts/assets.openapi.json', import.meta.url), 'utf8'));
 let checks = 0;
 
 function check(condition, message) {
@@ -106,6 +107,34 @@ function expectInvalid(name, value) {
   check(true, `${name}: negative example`);
 }
 
+function checkStrongVersionSchema(schema, resource, name) {
+  check(schema?.type === 'string', `${name}必须为字符串`);
+  check(schema.pattern === `^"${resource}-[A-Za-z0-9_-]{16,64}-v[1-9][0-9]*"$`, `${name}必须使用含双引号的严格强版本格式`);
+  const token = `"${resource}-example_store_0001-v1"`;
+  for (const value of [token, `"${resource}-${'a'.repeat(16)}-v2"`, `"${resource}-${'Z_9-'.repeat(16)}-v123"`]) {
+    validate(schema, value);
+    check(true, `${name}接受合法强令牌：${value}`);
+  }
+  for (const value of [
+    `W/${token}`, token.slice(1, -1), token.slice(1), token.slice(0, -1),
+    token.replace('-v1', '-v0'), token.replace('-v1', '-v01'),
+    token.replace('-v1', '-v-1'), token.replace('-v1', '-v1.5'),
+    `"${resource}-${'a'.repeat(15)}-v1"`, `"${resource}-${'a'.repeat(65)}-v1"`,
+    `"${resource === 'restaurant' ? 'asset' : 'restaurant'}-example_store_0001-v1"`,
+    '*', `${token}, ${token}`,
+  ]) {
+    assert.throws(() => validate(schema, value));
+    check(true, `${name}拒绝弱令牌或无效格式：${value}`);
+  }
+}
+
+for (const [resource, contract] of [['restaurant', api], ['asset', assetsApi]]) {
+  checkStrongVersionSchema(contract.components.headers?.ResourceETag?.schema, resource, `${resource} X-Resource-ETag`);
+  const ifMatch = contract.components.parameters.IfMatch;
+  check(ifMatch.name === 'If-Match' && ifMatch.in === 'header' && ifMatch.required === true, `${resource}写入仍要求If-Match`);
+  checkStrongVersionSchema(ifMatch.schema, resource, `${resource} If-Match`);
+}
+
 for (const invalidDate of ['2026-11-14T00:00:00', '2026-02-30T00:00:00Z', '2026-13-01T00:00:00Z', '2026-11-14T24:00:00Z']) {
   assert.throws(() => validate({ type: 'string', format: 'date-time' }, invalidDate));
   check(true, `Reject invalid date-time: ${invalidDate}`);
@@ -122,6 +151,7 @@ const operationIds = new Set();
 const methods = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'head']);
 let operationCount = 0;
 let exampleCount = 0;
+let resourceETagResponseCount = 0;
 for (const [path, item] of Object.entries(api.paths)) {
   for (const [method, operation] of Object.entries(item)) {
     if (!methods.has(method)) continue;
@@ -144,6 +174,11 @@ for (const [path, item] of Object.entries(api.paths)) {
     for (const [status, responseRef] of Object.entries(operation.responses)) {
       const response = resolve(responseRef);
       check(Boolean(response.description), `${method} ${path} ${status}: response description`);
+      if (response.headers?.ETag) {
+        resourceETagResponseCount += 1;
+        check(response.headers['X-Resource-ETag']?.$ref === '#/components/headers/ResourceETag', `${method} ${path} ${status}: ETag响应必须引用ResourceETag`);
+        check(resolve(response.headers.ETag).schema.type === 'string', `${method} ${path} ${status}: 保留HTTP ETag字符串类型`);
+      }
       for (const media of Object.values(response.content ?? {})) {
         if (media.example !== undefined) { validate(media.schema, media.example); exampleCount += 1; check(true, `${method} ${path} ${status}: response example`); }
       }
@@ -154,7 +189,7 @@ for (const [path, item] of Object.entries(api.paths)) {
     }
     if (method === 'patch' || (method === 'put' && path.endsWith('/opening-hours'))) {
       check(parameters.some((x) => x.name === 'If-Match' && x.required), `${method} ${path}: precondition`);
-      check('412' in operation.responses && '428' in operation.responses, `${method} ${path}: concurrency errors`);
+      check('400' in operation.responses && '412' in operation.responses && '428' in operation.responses, `${method} ${path}: 并发校验仍保留400/412/428`);
     }
   }
 }
@@ -163,6 +198,30 @@ const schemaCount = Object.keys(api.components.schemas).length;
 check(operationCount === 17, '17 scoped operations');
 check(pathCount === 14, '14 scoped paths');
 check(schemaCount === 22, '22个限定schema');
+check(resourceETagResponseCount === 5, '5个商家ETag响应均声明X-Resource-ETag');
+
+let assetOperationCount = 0;
+let assetResourceETagResponseCount = 0;
+for (const [path, item] of Object.entries(assetsApi.paths)) {
+  for (const [method, operation] of Object.entries(item)) {
+    if (!methods.has(method)) continue;
+    assetOperationCount += 1;
+    for (const [status, response] of Object.entries(operation.responses)) {
+      if (!response.headers?.ETag) continue;
+      assetResourceETagResponseCount += 1;
+      check(response.headers['X-Resource-ETag']?.$ref === '#/components/headers/ResourceETag', `${method} ${path} ${status}: 素材ETag响应必须引用ResourceETag`);
+      check(response.headers.ETag.schema.type === 'string', `${method} ${path} ${status}: 保留素材HTTP ETag字符串类型`);
+    }
+    if (method === 'delete') {
+      check(operation.parameters.some((parameter) => parameter.$ref === '#/components/parameters/IfMatch'), `${method} ${path}: 素材删除仍要求If-Match`);
+      check('400' in operation.responses && '412' in operation.responses && '428' in operation.responses, `${method} ${path}: 素材并发校验仍保留400/412/428`);
+    }
+  }
+}
+check(assetResourceETagResponseCount === 3, '3个素材ETag响应（含内容下载）均声明X-Resource-ETag');
+check(assetOperationCount === 5, '素材仍为5个限定操作');
+check(Object.keys(assetsApi.paths).length === 3, '素材仍为3条限定路径');
+check(Object.keys(assetsApi.components.schemas).length === 3, '素材仍为3个响应体schema');
 
 const verifyInput = api.components.schemas.VerifyEmailInput;
 check(verifyInput.type === 'object' && verifyInput.additionalProperties === false, 'VerifyEmailInput仅接受精确对象');
@@ -252,4 +311,5 @@ for (const document of ['../../README.md', '../../TODO.md', '../../outputs/商�
 }
 
 console.log(`通过：${operationCount}个操作、${pathCount}条路径、${schemaCount}个schema，${exampleCount}个请求/响应示例，${checks}条静态契约检查。`);
+console.log(`版本头：${resourceETagResponseCount}个商家响应、${assetResourceETagResponseCount}个素材响应（含内容下载）声明X-Resource-ETag；两类If-Match仍仅接受强令牌。`);
 console.log('范围：仅引用、声明、schema子集和示例验证；未验证真实服务器、数据库事务、认证、邮件或部署。');

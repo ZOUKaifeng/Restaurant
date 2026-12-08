@@ -41,6 +41,17 @@ export function createApp({ pool, config }: { pool: Pool; config: Config }) {
     if (hasBody && !/^application\/json(?:\s*;|$)/i.test(request.headers['content-type'] ?? '')) throw new ApiError(415);
   });
   app.addHook('preHandler', async () => { await pool.query('SELECT 1'); });
+  app.addHook('onSend', async (_request, reply, payload) => {
+    const etag = reply.getHeader('ETag');
+    // HTTP intermediaries may weaken ETag when applying gzip. Preserve the origin's
+    // logical revision separately; the client sends this exact strong token in If-Match.
+    // Never copy request headers or construct a revision from a client's payload.
+    if (reply.statusCode >= 200 && reply.statusCode < 300 && typeof etag === 'string' &&
+        /^"(?:restaurant|asset)-[A-Za-z0-9_-]{16,64}-v[1-9][0-9]*"$/.test(etag)) {
+      reply.header('X-Resource-ETag', etag);
+    }
+    return payload;
+  });
   app.setErrorHandler<FastifyError>((error, request, reply) => {
     let status = 503;
     if (error instanceof ApiError) status = error.status;

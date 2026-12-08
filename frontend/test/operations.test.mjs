@@ -1553,3 +1553,81 @@ test('hooks stub 不污染正常 React SSR/模块缓存', () => {
   assert.match(html, /Waiting for requests/); assert.doesNotMatch(html, /Private Fixture Guest|fixture-hook/);
   assert.equal(calls.length, 0);
 });
+
+function resourceWorkspaceHarness() {
+  return hooksHarness('RestaurantWorkspace.tsx', {
+    id: RID, active: true, locales: ['en'], busy: false,
+    onBusyChange() {}, onDirtyChange() {}, onUpdated() {},
+  }, { reactModules: ['ui.tsx'], expandChildren: false });
+}
+
+test('RestaurantWorkspace：真实 GET 的强 X-Resource-ETag + 弱 HTTP 打开资料与营业时间，不显示 ErrorNotice', async () => {
+  const data = restaurant({ name: 'TOME Fixture', description: '仅用于本地测试的餐厅资料', timezone: 'UTC',
+    city: 'Fixture City', contact_email: 'restaurant@example.test', currency_code: 'USD' });
+  const strong = `"restaurant-${RID}-v7"`;
+  const headers = { 'X-Resource-ETag': strong, ETag: `W/${strong}` };
+  const hoursData = { restaurant_id: RID, restaurant_revision: 7, timezone: 'UTC', intervals: [] };
+  fakeFetch(call => {
+    assert.equal(call.options.method, 'GET');
+    if (call.url === `/api/v1/restaurants/${RID}`) return response(data, 200, headers);
+    if (call.url === `/api/v1/restaurants/${RID}/opening-hours`) return response(hoursData, 200, headers);
+    throw new Error(`未预期接口 ${call.url}`);
+  });
+  const h = resourceWorkspaceHarness();
+  assert.match(h.text(), /正在读取餐厅资料与周营业时间/);
+  await h.settle(); await h.settle();
+  assert.equal(h.rawElements(node => node.props.className?.includes('workspace-compact')).length, 1);
+  assert.match(h.text(), /TOME Fixture|基本信息/);
+  assert.doesNotMatch(h.text(), /正在读取餐厅资料与周营业时间/);
+  for (const [key, value] of Object.entries({ name: data.name, description: data.description,
+    timezone: 'UTC', city: data.city, contact_email: data.contact_email, currency_code: 'USD', primary_locale: 'en' })) {
+    const fields = h.rawElements(node => node.props.id === `profile-${key}`);
+    assert.equal(fields.length, 1); assert.equal(fields[0].props.value, value);
+  }
+  assert.equal(h.rawElements(node => node.type === 'fieldset')[0].props.disabled, false);
+  assert.equal(h.button('保存餐厅资料').props.disabled, true, '读取成功不能制造脏稿或自动提交');
+  const snapshot = h.slots.find(slot => slot.kind === 'state' && slot.value?.restaurant?.etag)?.value;
+  assert.deepEqual(snapshot, { restaurant: { data, etag: strong }, hours: { data: hoursData, etag: strong } });
+  assert.doesNotMatch(renderToStaticMarkup(h.tree), /error-notice|ETAG_INVALID|RESPONSE_INVALID|role="alert"/);
+  h.click('周营业时间');
+  assert.match(h.text(), /时区：UTC|尚未配置周营业时间/);
+  assert.equal(h.rawElements(node => node.type === 'fieldset')[0].props.disabled, false);
+  assert.equal(h.button('保存周营业时间').props.disabled, true);
+  assert.doesNotMatch(renderToStaticMarkup(h.tree), /error-notice|ETAG_INVALID|RESPONSE_INVALID|role="alert"/);
+  await h.settle();
+  assert.deepEqual(calls.map(call => [call.url, call.options.method]), [
+    [`/api/v1/restaurants/${RID}`, 'GET'], [`/api/v1/restaurants/${RID}/opening-hours`, 'GET'],
+  ]);
+  calls.forEach(call => checkTransport(call, 'GET'));
+  assert.equal(writes().length, 0); assert.equal(writes('PUT').length, 0); assert.equal(writes('PATCH').length, 0);
+});
+
+for (const invalidRead of ['restaurant', 'hours']) test(`RestaurantWorkspace：${invalidRead} GET 非法自定义不能回退强 HTTP，错误阻止编辑及 PUT`, async () => {
+  const strong = `"restaurant-${RID}-v7"`;
+  const validHeaders = { 'X-Resource-ETag': strong, ETag: `W/${strong}` };
+  const invalidHeaders = { 'X-Resource-ETag': `W/${strong}`, ETag: strong };
+  fakeFetch(call => {
+    assert.equal(call.options.method, 'GET', '非法读取后不得自动提交任何写操作');
+    if (call.url === `/api/v1/restaurants/${RID}`) return response(restaurant({ name: 'TOME Fixture', timezone: 'UTC' }), 200,
+      invalidRead === 'restaurant' ? invalidHeaders : validHeaders);
+    if (call.url === `/api/v1/restaurants/${RID}/opening-hours`) return response({ restaurant_id: RID, restaurant_revision: 7, timezone: 'UTC', intervals: [] }, 200, invalidHeaders);
+    throw new Error(`未预期接口 ${call.url}`);
+  });
+  const h = resourceWorkspaceHarness(); await h.settle(); await h.settle();
+  const notice = childComponent(h, 'ErrorNotice');
+  assert.ok(notice.props.error instanceof transport.ApiError);
+  assert.equal(notice.props.error.status, 502); assert.equal(notice.props.error.code, 'ETAG_INVALID');
+  const html = renderToStaticMarkup(h.tree);
+  assert.match(html, /error-notice/); assert.match(html, /role="alert"/); assert.match(html, /ETAG_INVALID.*HTTP 502/);
+  assert.equal(h.rawElements(node => node.type === 'form' || node.type === 'fieldset' || node.props.id?.startsWith('profile-')).length, 0);
+  assert.equal(h.rawElements(node => node.type === 'button' && h.content(node) === '保存周营业时间').length, 0);
+  assert.equal(h.rawElements(node => node.props.className?.includes('workspace-compact')).length, 0);
+  assert.equal(h.button('重新读取餐厅').props.disabled, false);
+  const before = calls.length; await h.settle(); await h.settle();
+  assert.equal(calls.length, before, '错误后保持阻断，必须等待用户明确刷新');
+  assert.deepEqual(calls.map(call => [call.url, call.options.method]), [
+    [`/api/v1/restaurants/${RID}`, 'GET'], ...(invalidRead === 'hours' ? [[`/api/v1/restaurants/${RID}/opening-hours`, 'GET']] : []),
+  ]);
+  calls.forEach(call => checkTransport(call, 'GET'));
+  assert.equal(writes().length, 0); assert.equal(writes('PUT').length, 0); assert.equal(writes('PATCH').length, 0);
+});

@@ -57,6 +57,12 @@ async function request(method: HTTPMethods, path: string, actor?: Actor, payload
   const response = await app.inject({ method, url: `/api/v1${path}`, headers, ...(payload === undefined ? {} : { payload: payload as object }), remoteAddress: `127.1.${Math.floor(++sequence / 250)}.${sequence % 250 + 1}` });
   assert.equal(response.headers['cache-control'], 'no-store');
   assert.ok(response.headers['x-request-id']);
+  if (response.headers.etag && response.statusCode >= 200 && response.statusCode < 300) {
+    assert.equal(response.headers['x-resource-etag'], response.headers.etag);
+    assert.match(response.headers['x-resource-etag'] as string, /^"restaurant-[A-Za-z0-9_-]{16,64}-v[1-9][0-9]*"$/);
+  } else {
+    assert.equal(response.headers['x-resource-etag'], undefined);
+  }
   if (response.statusCode >= 400) {
     const body = response.json();
     assert.ok(schemaValidator('Error')(body), JSON.stringify(body));
@@ -192,6 +198,20 @@ test('真实 PG 商家账户与餐厅完整闭环', async t => {
     const bobStore = await request('POST', '/restaurants', bob, { name: 'Bob餐厅', primary_locale: 'zh-CN' }, { 'idempotency-key': 'create-bob-2026-0001' });
     assert.equal(bobStore.statusCode, 201);
     assert.equal((await request('PATCH', `/restaurants/${bobStore.json().id}`, bob, { city: 'London' }, { 'if-match': bobStore.headers.etag as string })).statusCode, 200);
+  });
+  await t.test('源站版本头匹配详情与营业时间，伪造请求头不被回显且旧If-Match保持严格', async () => {
+    for (const path of [`/restaurants/${restaurant.id}`, `/restaurants/${restaurant.id}/opening-hours`]) {
+      const result = await request('GET', path, alice, undefined, { 'x-resource-etag': '"restaurant-forged-v999"' });
+      assert.equal(result.statusCode, 200, result.body);
+      const row = result.json();
+      const revision = path.endsWith('/opening-hours') ? row.restaurant_revision : row.revision;
+      assert.equal(result.headers['x-resource-etag'], `"restaurant-${restaurant.id}-v${revision}"`);
+      assert.equal(result.headers.etag, result.headers['x-resource-etag']);
+    }
+    const rejected = await request('PATCH', `/restaurants/${restaurant.id}`, alice, { name: '不接受弱版本' },
+      { 'if-match': `W/${etag}`, 'x-resource-etag': etag });
+    assert.equal(rejected.statusCode, 400);
+    assert.equal((await request('GET', `/restaurants/${restaurant.id}`, alice)).json().revision, restaurant.revision);
   });
   await t.test('事务helper在用户锁等待后拒绝撤销；陈旧快照不可授权', async () => {
     const actor = await login(await anonymous(alice.email));

@@ -1,4 +1,4 @@
-import { ApiError, getCsrfToken, notifySessionExpired, refreshCsrf } from './api';
+import { ApiError, getCsrfToken, notifySessionExpired, readResourceEtag, refreshCsrf } from './api';
 import type { Asset, AssetKind, AssetList, AssetMime, AssetUploadAttempt } from './assets-types';
 import type { ApiErrorBody, Versioned } from './types';
 
@@ -33,6 +33,8 @@ function itemPath(restaurantId: string, assetId: string) {
   return `${collectionPath(restaurantId)}/${encodeURIComponent(assetId)}`;
 }
 
+// Used only to check that an already validated token still belongs to this asset;
+// deletion sends the stored server token unchanged, never this derived string.
 function assetEtag(asset: Asset) { return `"asset-${asset.id}-v${asset.revision}"`; }
 
 function readAsset(value: unknown, restaurantId: string, assetId?: string): Asset {
@@ -128,9 +130,7 @@ async function readJson(response: Response): Promise<unknown> {
 
 function versionedAsset(response: { data: unknown; headers: Headers }, restaurantId: string, assetId?: string): Versioned<Asset> {
   const data = readAsset(response.data, restaurantId, assetId);
-  const etag = response.headers.get('ETag');
-  if (etag !== assetEtag(data)) throw new ApiError(502, 'ETAG_INVALID');
-  return { data, etag };
+  return { data, etag: readResourceEtag(response.headers, 'asset', data.id, data.revision) };
 }
 
 export const assetApi = {
