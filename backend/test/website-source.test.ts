@@ -19,7 +19,7 @@ import type { WebsiteContentVersionPage, WebsiteRawSource } from '../src/website
 
 let pool: Pool, owner: Pool, app: FastifyInstance, config: Config, ready = false;
 let catalogCounts: number[] = [];
-const tables = 'ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_model_calls,website_jobs,website_versions,website_agents,asset_upload_intents,asset_references,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
+const tables = 'conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_model_calls,website_jobs,website_versions,website_agents,asset_upload_intents,asset_references,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
 const catalogs = ['billing_plan_versions', 'billing_price_versions', 'billing_credit_pack_versions'];
 const raw: WebsiteRawSource = { html_body: '<main><h1>欢迎光临</h1><p>享受美好时刻</p></main>', css: 'main{padding:24px}', summary: '原稿测试' };
 function pureSnapshot(): WebsiteSnapshot {

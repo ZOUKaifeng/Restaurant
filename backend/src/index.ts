@@ -3,6 +3,7 @@ import { assertAppDatabase, createPool } from './db.js';
 import { createApp } from './app.js';
 import { runWebsiteJobs } from './website-worker.js';
 import { runMenuJobs } from './menu-worker.js';
+import { runConversationBatch } from './conversation-worker.js';
 import { closeInterruptedAiCalls } from './ai-metering.js';
 import { startupFailureLine, type StartupStage } from './startup-diagnostics.js';
 
@@ -17,17 +18,25 @@ async function main(): Promise<void> {
   let stopping = false;
   let timer: ReturnType<typeof setInterval> | undefined;
   let flight: Promise<void> | undefined;
+  let conversationFlight: Promise<void> | undefined;
   app.addHook('onClose', async () => {
     stopping = true;
     if (timer) clearInterval(timer);
-    if (flight) await flight;
+    await Promise.all([flight, conversationFlight]);
     await pool.end();
   });
   const work = () => {
-    if (stopping || flight) return;
-    flight = (async () => { await closeInterruptedAiCalls(pool); await runMenuJobs(pool, config); await runWebsiteJobs(pool, config); })().catch(() => {
-      process.stderr.write('网页任务处理异常；持久任务将按租约核查，不自动重复计费\n');
-    }).finally(() => { flight = undefined; });
+    if (stopping) return;
+    if (!conversationFlight) {
+      conversationFlight = runConversationBatch(pool, config).then(() => {}).catch(() => {
+        process.stderr.write('对话任务处理异常；持久回执保留，中断调用不自动重发\n');
+      }).finally(() => { conversationFlight = undefined; });
+    }
+    if (!flight) {
+      flight = (async () => { await closeInterruptedAiCalls(pool); await runMenuJobs(pool, config); await runWebsiteJobs(pool, config); })().catch(() => {
+        process.stderr.write('网页任务处理异常；持久任务将按租约核查，不自动重复计费\n');
+      }).finally(() => { flight = undefined; });
+    }
   };
   const shutdown = async () => {
     if (stopping) return;
@@ -47,6 +56,10 @@ async function main(): Promise<void> {
     await pool.query('SELECT id FROM billing_subscriptions LIMIT 0');
     await pool.query('SELECT version_id FROM website_version_sources LIMIT 0');
     await pool.query('SELECT id FROM website_content_actions LIMIT 0');
+    await pool.query('SELECT id FROM conversation_turns LIMIT 0');
+    await pool.query('SELECT id FROM conversation_actions LIMIT 0');
+    await pool.query('SELECT id FROM conversation_events LIMIT 0');
+    await pool.query('SELECT id FROM conversation_calls LIMIT 0');
     startupStage = 'LISTEN';
     await app.listen({ host: config.host, port: config.port });
     timer = setInterval(work, 1500);

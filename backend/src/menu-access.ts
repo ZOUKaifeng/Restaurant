@@ -7,6 +7,7 @@ import { ApiError, invalid } from './errors.js';
 import { normalizeMenuData, type ConfirmedMenuSnapshot, type MenuData, type MenuImageInput } from './menu-data.js';
 import type { StorageBackend } from './asset-storage.js';
 import { MAX_IMAGE_BYTES, MAX_UPLOAD_BYTES } from './asset-validation.js';
+import { requireGlobalAiTaskQuota } from './ai-usage.js';
 
 export interface MenuDraft {
   revision: number; status: 'empty' | 'draft' | 'confirmed'; data: MenuData;
@@ -87,11 +88,7 @@ export async function requireMenuRecognitionQuota(db: Database, userId: string, 
   if ((await db.query("SELECT id FROM website_jobs WHERE restaurant_id=$1 AND status IN ('queued','running') LIMIT 1", [rid])).rowCount) {
     throw new ApiError(409, 'WEBSITE_JOB_BUSY');
   }
-  const daily = (await db.query(`SELECT count(*)::int AS n FROM (
-    SELECT id FROM menu_jobs WHERE requesting_user_id=$1 AND created_at>clock_timestamp()-interval '24 hours'
-    UNION ALL SELECT id FROM website_jobs WHERE requesting_user_id=$1 AND created_at>clock_timestamp()-interval '24 hours'
-    LIMIT 30) jobs`, [userId])).rows[0]!;
-  if (daily.n >= 30) throw new ApiError(429, 'MENU_DAILY_LIMIT');
+  await requireGlobalAiTaskQuota(db, userId, 'MENU_DAILY_LIMIT');
   const total = (await db.query('SELECT count(*)::int AS n FROM (SELECT id FROM menu_jobs WHERE restaurant_id=$1 LIMIT 200) jobs', [rid])).rows[0]!;
   if (total.n >= 200) throw new ApiError(409, 'MENU_JOB_LIMIT');
 }

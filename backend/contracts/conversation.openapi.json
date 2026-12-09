@@ -1,0 +1,172 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "持久化餐厅对话 Agent",
+    "version": "1.0.0",
+    "description": "仅作用于已存在且当前已验证店主有权访问的餐厅；初始餐厅名称在用户明确要求建店后复用既有创建餐厅 API，不自动创建空餐厅。会话、租约、请求指纹、幂等键、内部输入快照与真实模型交换不进入公开状态。用量为真实逐调用观察，不正式计费，不虚构调用或 token。此契约不代表云端部署或数据库验收已完成。"
+  },
+  "security": [{ "SessionCookie": [] }],
+  "paths": {
+    "/api/v1/restaurants/{restaurantId}/conversation": {
+      "get": {
+        "operationId": "getConversationState",
+        "description": "只读餐厅对话状态及增量事件；只允许 after 查询参数。事件按数据库全局 sequence 升序返回，按当前餐厅过滤。after 和 next_cursor 均为十进制序号字符串，使用 sequence::text，不转为 JavaScript number，不由模型生成。无新增事件时 next_cursor 为 null；刷新可恢复历史 turn、action、待确认及取消状态。",
+        "parameters": [
+          { "$ref": "#/components/parameters/RestaurantId" },
+          { "name": "after", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/EventCursor" }, "description": "读取严格大于该序号的事件；缺省从开始读取，未知参数拒绝。" }
+        ],
+        "responses": {
+          "200": { "description": "公开对话状态，不含任何秘密字段或内部快照", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConversationState" } } } },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" }, "404": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/restaurants/{restaurantId}/conversation/turns": {
+      "post": {
+        "operationId": "createConversationTurn",
+        "description": "入队完整自然语言对话，不由客户端指定工具、租约、状态或快照。必须携带有效 SessionCookie、同源 Origin、X-CSRF-Token 与 Idempotency-Key。不接受查询参数或未知正文属性。同餐厅、用户及幂等键对应精确请求指纹：同请求返回原回执，不同请求 409。首次入队检验资料和菜单 revision，服务端持久化初始 revision 及版本上下文。一个餐厅仅允许 queued/running/waiting_confirmation 中的一个活动 turn；已有待确认 turn 时须先明确确认或取消，不能隐式删除历史。素材必须为当前餐厅可用素材；image_consent 表示向模型发送图片的明确许可，public_assets_confirmed 表示公开使用素材的明确许可，二者不得相互替代。",
+        "parameters": [
+          { "$ref": "#/components/parameters/RestaurantId" },
+          { "$ref": "#/components/parameters/IdempotencyKey" },
+          { "$ref": "#/components/parameters/CsrfToken" },
+          { "$ref": "#/components/parameters/Origin" }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConversationTurnInput" } } } },
+        "responses": {
+          "202": { "$ref": "#/components/responses/Accepted" },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "412": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" }, "415": { "$ref": "#/components/responses/Error" }, "422": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/restaurants/{restaurantId}/conversation/turns/{turnId}/confirm": {
+      "post": {
+        "operationId": "confirmConversationAction",
+        "description": "只确认同餐厅、同 turn 当前待确认的 action_id；重新校验有效会话、店主权限及当前业务 revision。拒绝查询参数及未知正文属性，不接受客户端重新传入工具参数。确认使 worker 继续执行，不直接承诺业务动作已成功。",
+        "parameters": [
+          { "$ref": "#/components/parameters/RestaurantId" }, { "$ref": "#/components/parameters/TurnId" },
+          { "$ref": "#/components/parameters/CsrfToken" }, { "$ref": "#/components/parameters/Origin" }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConversationConfirmInput" } } } },
+        "responses": {
+          "202": { "$ref": "#/components/responses/Accepted" },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "412": { "$ref": "#/components/responses/Error" },
+          "415": { "$ref": "#/components/responses/Error" }, "422": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/restaurants/{restaurantId}/conversation/turns/{turnId}/cancel": {
+      "post": {
+        "operationId": "cancelConversationTurn",
+        "description": "明确取消活动 turn 并保留 turn/action/event/call 历史，不删除记录；释放活动槽位并使旧租约不能继续提交。取消不回滚已经成功的业务动作。不接受查询参数；正文必须是空 JSON 对象。",
+        "parameters": [
+          { "$ref": "#/components/parameters/RestaurantId" }, { "$ref": "#/components/parameters/TurnId" },
+          { "$ref": "#/components/parameters/CsrfToken" }, { "$ref": "#/components/parameters/Origin" }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConversationCancelInput" } } } },
+        "responses": {
+          "204": { "description": "取消已记录；无响应正文，历史保留" },
+          "400": { "$ref": "#/components/responses/Error" }, "401": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" }, "415": { "$ref": "#/components/responses/Error" }, "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "SessionCookie": { "type": "apiKey", "in": "cookie", "name": "__Host-restaurant_session", "description": "已有安全 HttpOnly 会话 Cookie，服务端检验未撤销、未过期及已验证有效用户。" } },
+    "parameters": {
+      "RestaurantId": { "name": "restaurantId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/ObjectId" } },
+      "TurnId": { "name": "turnId", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/TurnId" } },
+      "IdempotencyKey": { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{16,128}$" } },
+      "CsrfToken": { "name": "X-CSRF-Token", "in": "header", "required": true, "schema": { "type": "string", "pattern": "^[0-9]{10}\\.[A-Za-z0-9_-]{43}$" }, "description": "既有绑定会话、具有期限的 CSRF token。" },
+      "Origin": { "name": "Origin", "in": "header", "required": true, "schema": { "type": "string", "minLength": 1 }, "description": "必须精确匹配受控应用 origin。" }
+    },
+    "responses": {
+      "Accepted": { "description": "已接受或原幂等回执；业务结果从 GET 对话状态读取", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConversationTurnAccepted" } } } },
+      "Error": { "description": "统一错误，不回显正文、工具参数、凭据或模型交换。401 会话无效；403 CSRF/Origin 不合法；404 不存在或非本店店主；409 活动 turn、幂等、确认状态或菜单 revision 冲突；412 餐厅 revision 冲突；422 输入/素材/许可不合法；503 模型不可用或后端暂不可用。", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+    },
+    "schemas": {
+      "ObjectId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{16,64}$" },
+      "TurnId": { "type": "string", "pattern": "^ctn_[A-Za-z0-9_-]{24}$" },
+      "ActionId": { "type": "string", "pattern": "^cac_[A-Za-z0-9_-]{24}$" },
+      "AssetId": { "type": "string", "pattern": "^ast_[A-Za-z0-9_-]{24}$" },
+      "AssetIds": { "type": "array", "maxItems": 8, "uniqueItems": true, "items": { "$ref": "#/components/schemas/AssetId" } },
+      "EventCursor": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$", "description": "十进制 PostgreSQL bigint 序号，服务端还需精确比较不超过 9223372036854775807。不可转为 JS number。" },
+      "Revision": { "type": "integer", "minimum": 0, "maximum": 2147483646 },
+      "RestaurantRevision": { "type": "integer", "minimum": 1, "maximum": 2147483646 },
+      "SafeCount": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+      "TurnStatus": { "type": "string", "enum": ["queued", "running", "waiting_confirmation", "succeeded", "failed", "cancelled"] },
+      "ActionStatus": { "type": "string", "enum": ["pending", "succeeded", "failed"] },
+      "EventType": { "type": "string", "enum": ["turn_started", "tool_started", "tool_succeeded", "confirmation_required", "turn_succeeded", "turn_failed", "turn_cancelled"] },
+      "ConversationTurnInput": {
+        "type": "object", "additionalProperties": false,
+        "required": ["message", "asset_ids", "image_consent", "public_assets_confirmed", "expected_restaurant_revision", "expected_menu_revision"],
+        "properties": {
+          "message": { "type": "string", "minLength": 1, "maxLength": 8000, "pattern": "\\S", "description": "完整自然语言内容；拒绝空白消息，不截断。" },
+          "asset_ids": { "$ref": "#/components/schemas/AssetIds" },
+          "image_consent": { "type": "boolean" }, "public_assets_confirmed": { "type": "boolean" },
+          "expected_restaurant_revision": { "$ref": "#/components/schemas/RestaurantRevision" },
+          "expected_menu_revision": { "$ref": "#/components/schemas/Revision" }
+        }
+      },
+      "ConversationConfirmInput": {
+        "type": "object", "additionalProperties": false, "required": ["action_id"],
+        "properties": { "action_id": { "$ref": "#/components/schemas/ActionId" } }
+      },
+      "ConversationCancelInput": { "type": "object", "additionalProperties": false, "maxProperties": 0, "properties": {} },
+      "ConversationTurnAccepted": {
+        "type": "object", "additionalProperties": false, "required": ["turn_id", "status"],
+        "properties": { "turn_id": { "$ref": "#/components/schemas/TurnId" }, "status": { "$ref": "#/components/schemas/TurnStatus" } }
+      },
+      "ConversationActionView": {
+        "type": "object", "additionalProperties": false, "required": ["id", "action_index", "tool_name", "arguments", "status", "result"],
+        "description": "arguments/result 仅返回业务工具公开参数和结果，JSON 可为 null；不得包含底层凭据、源代码或模型交换。",
+        "properties": {
+          "id": { "$ref": "#/components/schemas/ActionId" }, "action_index": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+          "tool_name": { "type": "string" }, "arguments": {}, "status": { "$ref": "#/components/schemas/ActionStatus" }, "result": {}
+        }
+      },
+      "ConversationTurnView": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "restaurant_id", "requesting_user_id", "message", "asset_ids", "image_consent", "public_assets_confirmed", "status", "error_code", "reply", "created_at", "updated_at", "actions"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/TurnId" }, "restaurant_id": { "$ref": "#/components/schemas/ObjectId" }, "requesting_user_id": { "$ref": "#/components/schemas/ObjectId" },
+          "message": { "type": "string", "minLength": 1, "maxLength": 8000 }, "asset_ids": { "$ref": "#/components/schemas/AssetIds" },
+          "image_consent": { "type": "boolean" }, "public_assets_confirmed": { "type": "boolean" }, "status": { "$ref": "#/components/schemas/TurnStatus" },
+          "error_code": { "type": ["string", "null"] }, "reply": { "type": ["string", "null"] },
+          "created_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" },
+          "actions": { "type": "array", "items": { "$ref": "#/components/schemas/ConversationActionView" } }
+        }
+      },
+      "ConversationEventView": {
+        "type": "object", "additionalProperties": false, "required": ["sequence", "type", "payload", "turn_id"],
+        "properties": { "sequence": { "$ref": "#/components/schemas/EventCursor" }, "type": { "$ref": "#/components/schemas/EventType" }, "payload": {}, "turn_id": { "$ref": "#/components/schemas/TurnId" } }
+      },
+      "ConversationUsage": {
+        "type": "object", "additionalProperties": false, "required": ["calls", "known_calls", "unknown_calls", "total_tokens"],
+        "description": "仅统计本餐厅 conversation_calls 的真实调用。known_calls 为已知真实用量；unknown_calls 为已结束且未知用量，进行中的 pending 调用只计入 calls。total_tokens 仅为已知用量之和，无已知用量或求和超出安全整数时为 null；未知不能伪造为 0，此状态不正式计费。",
+        "properties": { "calls": { "$ref": "#/components/schemas/SafeCount" }, "known_calls": { "$ref": "#/components/schemas/SafeCount" }, "unknown_calls": { "$ref": "#/components/schemas/SafeCount" }, "total_tokens": { "anyOf": [{ "$ref": "#/components/schemas/SafeCount" }, { "type": "null" }] } }
+      },
+      "ConversationState": {
+        "type": "object", "additionalProperties": false, "required": ["turns", "events", "next_cursor", "model_configured", "usage"],
+        "properties": {
+          "turns": { "type": "array", "items": { "$ref": "#/components/schemas/ConversationTurnView" } },
+          "events": { "type": "array", "items": { "$ref": "#/components/schemas/ConversationEventView" } },
+          "next_cursor": { "anyOf": [{ "$ref": "#/components/schemas/EventCursor" }, { "type": "null" }] },
+          "model_configured": { "type": "boolean" }, "usage": { "$ref": "#/components/schemas/ConversationUsage" }
+        }
+      },
+      "Error": {
+        "type": "object", "additionalProperties": false, "required": ["code", "message", "request_id", "details"],
+        "properties": {
+          "code": { "type": "string" }, "message": { "type": "string" }, "request_id": { "type": "string" },
+          "details": { "type": "array", "maxItems": 50, "items": { "type": "object", "additionalProperties": false, "required": ["field", "code"], "properties": { "field": { "type": "string", "maxLength": 128 }, "code": { "type": "string" } } } }
+        }
+      }
+    }
+  }
+}

@@ -6,6 +6,7 @@ import { id, transaction } from './db.js';
 import { ApiError, invalid } from './errors.js';
 import { lockAuthenticated, requireSession, requireWrite, type Session } from './security.js';
 import { createAssetStore } from './asset-storage.js';
+import { requireGlobalAiTaskQuota } from './ai-usage.js';
 import { requireMenuIdle, readConfirmedMenu, readMenuDraft, menuItemCount } from './menu-access.js';
 import {
   ownedWebsiteRestaurant, publicationView, readyWebsiteVersion, requireWebsiteAI,
@@ -75,11 +76,7 @@ async function replayJob(db: PoolClient, rid: string, userId: string, kind: stri
 async function quota(db: PoolClient, userId: string, rid: string): Promise<void> {
   if ((await db.query(`SELECT id FROM website_jobs WHERE restaurant_id=$1 AND status IN ('queued','running') LIMIT 1`, [rid])).rowCount) throw new ApiError(409, 'WEBSITE_JOB_BUSY');
   await requireMenuIdle(db, rid);
-  const daily = await db.query(`SELECT count(*)::int AS n FROM (
-    SELECT id FROM website_jobs WHERE requesting_user_id=$1 AND created_at>clock_timestamp()-interval '24 hours'
-    UNION ALL SELECT id FROM menu_jobs WHERE requesting_user_id=$1 AND created_at>clock_timestamp()-interval '24 hours'
-    LIMIT 30) jobs`, [userId]);
-  if (daily.rows[0].n >= 30) throw new ApiError(429, 'WEBSITE_DAILY_LIMIT');
+  await requireGlobalAiTaskQuota(db, userId, 'WEBSITE_DAILY_LIMIT');
 }
 function jobReply(reply: FastifyReply, job: WebsiteJobRecord) {
   return reply.code(202).send({ job_id: job.id, status: job.status });

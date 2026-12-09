@@ -16,6 +16,7 @@ import { registerAnalytics } from './analytics.js';
 import { registerAiUsage } from './ai-usage.js';
 import { registerBilling } from './billing.js';
 import { registerWebsiteContent } from './website-content.js';
+import { registerConversation } from './conversation.js';
 
 export function createApp({ pool, config }: { pool: Pool; config: Config }) {
   const app = Fastify({
@@ -83,6 +84,7 @@ export function createApp({ pool, config }: { pool: Pool; config: Config }) {
     registerWebsites(routes, pool, config);
     registerWebsiteContent(routes, pool, config);
     registerMenus(routes, pool, config);
+    registerConversation(routes, pool, config);
     registerReservations(routes, pool, config);
     registerAnalytics(routes, pool, config);
     registerAiUsage(routes, pool, config);

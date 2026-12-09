@@ -242,7 +242,7 @@ function waitForPoll(signal: AbortSignal): Promise<void> {
   });
 }
 
-export default function WebsitePanel({ restaurant, active, busy, restaurantDirty, onBusyChange, onJobsChange, onDirtyChange, onRestaurantConflict, onContentSaved, onContentDirtyChange }: {
+export default function WebsitePanel({ restaurant, active, busy, restaurantDirty, onBusyChange, onJobsChange, onDirtyChange, onRestaurantConflict, onContentSaved, onContentDirtyChange, compact = false, managedState, onRefreshState }: {
   restaurant: Restaurant;
   active: boolean;
   busy: boolean;
@@ -253,7 +253,16 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   onRestaurantConflict: () => void;
   onContentSaved?: (content: WebsiteEditableContent) => void | Promise<void>;
   onContentDirtyChange?: (value: boolean) => void;
+  compact?: boolean;
+  managedState?: WebsiteState;
+  onRefreshState?: () => void;
 }) {
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyVersions, setHistoryVersions] = useState<WebsiteContentVersion[]>([]);
+  const [historyCursor, setHistoryCursor] = useState<string | null>(null);
+  const [historyPending, setHistoryPending] = useState(false);
+  const [historyError, setHistoryError] = useState<unknown>(null);
+  const historyFlight = useRef<AbortController | null>(null);
   const [contentDirty, setContentDirty] = useState(false);
   const [contentBusy, setContentBusy] = useState(false);
   const [workbenchReport, setWorkbenchReport] = useState<WebsiteWorkbenchReport | null>(null);
@@ -268,7 +277,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   const sessionRef = useRef({ active, expired: false, selectedId: null as string | null });
   sessionRef.current.active = active;
   const [attempt, setAttempt] = useState<WebsiteAttempt | null>(() => restoreAttempt(restaurant.id));
-  const [state, setState] = useState<WebsiteState | null>(null);
+  const [state, setState] = useState<WebsiteState | null>(managedState ?? null);
   const [draft, setDraft] = useState<Draft>(() => ({
     brief: attempt?.kind === 'generate' ? attempt.body.brief : '',
     assetIds: attempt?.kind === 'generate' ? [...attempt.body.asset_ids] : [],
@@ -293,7 +302,9 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   const [acknowledged, setAcknowledged] = useState<Acknowledged | null>(null);
   const [reload, setReload] = useState(0);
   const [assetReload, setAssetReload] = useState(0);
-  const [selectedId, setSelectedId] = useState<string | null>(attempt?.kind === 'publish' ? attempt.body.version_id : null);
+  const [selectedId, setSelectedId] = useState<string | null>(attempt?.kind === 'publish' ? attempt.body.version_id
+    : managedState ? (compact ? [...managedState.versions].sort((a, b) => b.version_number - a.version_number)[0]?.id ?? managedState.publication.published_version_id
+      : managedState.publication.published_version_id ?? managedState.versions[0]?.id) ?? null : null);
   sessionRef.current.selectedId = selectedId;
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewPending, setPreviewPending] = useState(false);
@@ -422,7 +433,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     const ack = acknowledgedRef.current;
     const completed = next.jobs.filter(job => observedJobsRef.current.has(job.id) && job.status === 'succeeded' && job.result_version_id)
       .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at))[0];
-    if (first) setSelectedId(currentId => currentId ?? next.publication.published_version_id ?? next.versions[0]?.id ?? null);
+    if (first) setSelectedId(currentId => currentId ?? (compact ? [...next.versions].sort((a, b) => b.version_number - a.version_number)[0]?.id ?? next.publication.published_version_id : next.publication.published_version_id ?? next.versions[0]?.id) ?? null);
     if (selectGeneratedVersion && completed?.result_version_id) {
       setSelectedId(completed.result_version_id);
       setPublicationConfirmed(false);
@@ -449,10 +460,19 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     setChecking(false);
     setPublicationNeedsCheck(false);
     setCancelNeedsCheck(false);
-  }, [updateDraft, updateSaved]);
+  }, [updateDraft, updateSaved, compact]);
 
   useEffect(() => {
-    if (!active || expired) return;
+    if (!managedState || !active || expired) return;
+    if (stateRef.current && (managedState.publication.revision < stateRef.current.publication.revision || managedState.menu.revision < stateRef.current.menu.revision)) return;
+    applyState(managedState);
+  }, [managedState, active, expired, applyState]);
+  useEffect(() => {
+    if (!managedState || !active || expired || reload === 0) return;
+    onRefreshState?.();
+  }, [managedState !== undefined, reload, active, expired, onRefreshState]);
+  useEffect(() => {
+    if (!active || expired || managedState) return;
     const controller = new AbortController();
     pollFlightRef.current = controller;
     setChecking(true);
@@ -479,10 +499,10 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
       controller.abort();
       if (pollFlightRef.current === controller) pollFlightRef.current = null;
     };
-  }, [active, expired, restaurant.id, reload, applyState]);
+  }, [active, expired, restaurant.id, reload, applyState, managedState !== undefined]);
 
   useEffect(() => {
-    if (!active || expired) return;
+    if (!active || expired || compact) return;
     const controller = new AbortController();
     setAssetsLoading(true);
     setAssetsError(null);
@@ -523,7 +543,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     }
     void loadAssets();
     return () => controller.abort();
-  }, [active, expired, restaurant.id, assetReload, updateDraft]);
+  }, [active, expired, restaurant.id, assetReload, updateDraft, compact]);
 
   const selected = extraVersion?.id === selectedId ? extraVersion : state?.versions.find(version => version.id === selectedId) ?? null;
   const publishedNumber = workbenchReport?.published_version?.id === state?.publication.published_version_id
@@ -761,8 +781,11 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     } catch (caught) { if (!controller.signal.aborted) setError(caught); }
     finally { if (reviewFlightRef.current === controller) { reviewFlightRef.current = null; if (!controller.signal.aborted) setReviewPending(false); } }
   }
-  const publishStale = !!publishReview && !!workbenchReport && (workbenchReport.publication.revision !== publishReview.input.expected_revision
-    || workbenchReport.current_public_content_hash !== publishReview.report.current_public_content_hash);
+  const publishStale = !!publishReview && ((!!workbenchReport && (workbenchReport.publication.revision !== publishReview.input.expected_revision
+    || workbenchReport.current_public_content_hash !== publishReview.report.current_public_content_hash))
+    || (compact && (restaurant.revision !== publishReview.report.content.restaurant_revision
+      || state?.menu.revision !== publishReview.report.content.menu.revision
+      || state?.publication.revision !== publishReview.input.expected_revision)));
   function publish() {
     if (publishStale || !publishReview || !publishTarget || selectedId !== publishTarget.id || preview?.versionId !== publishTarget.id || !state || inputLocked || jobsActive || !publicationConfirmed || !['local', 'hosted'].includes(publishReview.report.publication.deployment_mode) || !['local', 'hosted'].includes(state.publication.deployment_mode)
       || publicationNeedsCheck || checking || loadError || restaurantDirty || contentDirty || !['draft', 'active'].includes(restaurant.status)
@@ -809,7 +832,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
         { type: 'text/html;charset=utf-8' },
       ));
       created.push(fullUrl);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !sessionRef.current.active || sessionRef.current.expired || sessionRef.current.selectedId !== version.id) return;
       urlsRef.current = created;
       setPreview({
         versionId: version.id, versionNumber: version.version_number, checksum: previewDoc.checksum, documentUrl, fullUrl, reducedImages,
@@ -864,9 +887,10 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   }, [active]);
   const selectVersion = useCallback((version: WebsiteContentVersion) => {
     if (contentReviewRef.current?.version_id !== version.id) contentReviewRef.current = null;
+    closePreview();
     setExtraVersion(version); setSelectedId(version.id); setPublicationConfirmed(false); setPublishTarget(null); setPublishReview(null);
     autoPreviewRef.current = null;
-  }, []);
+  }, [closePreview]);
   const reportChanged = useCallback((report: WebsiteWorkbenchReport | null) => {
     if (!report || report.publication.published_version_id === contentReviewRef.current?.version_id) contentReviewRef.current = null;
     setWorkbenchReport(report);
@@ -937,7 +961,34 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
       <button type="button" className="primary-button" disabled={publishStale || inputLocked || jobsActive || contentDirty || restaurantDirty || !publicationAvailable || !['local', 'hosted'].includes(publishReview.report.publication.deployment_mode) || ((publishReview.input.content_mode === "historical" || publishReview.version.origin === 'legacy') && !historicalConfirmed) || (publishReview.input.slug !== undefined && !websiteSlugPattern.test(publishReview.input.slug))} onClick={publish}>Confirm publish</button><button type="button" disabled={pending !== null} onClick={() => { setPublishTarget(null); setPublishReview(null); setPublicationConfirmed(false); }}>Cancel</button>
     </section>}
   </section>;
+  async function readHistory(more = false) {
+    if (!active || expired || historyFlight.current || (more && !historyCursor)) return;
+    const controller = new AbortController(); historyFlight.current = controller; setHistoryPending(true); setHistoryError(null);
+    try {
+      const page = await websiteContentClient.versions(restaurant.id, more ? historyCursor ?? undefined : undefined, controller.signal);
+      if (controller.signal.aborted || !mountedRef.current || !sessionRef.current.active || sessionRef.current.expired) return;
+      setHistoryVersions(previous => more ? [...previous.filter(version => !page.items.some(item => item.id === version.id)), ...page.items] : page.items);
+      setHistoryCursor(page.next_cursor);
+    } catch (caught) { if (!controller.signal.aborted && mountedRef.current) setHistoryError(caught); }
+    finally { if (historyFlight.current === controller) { historyFlight.current = null; if (mountedRef.current) setHistoryPending(false); } }
+  }
+  useEffect(() => {
+    if (!active || expired) { historyFlight.current?.abort(); historyFlight.current = null; setHistoryPending(false); }
+    return () => { historyFlight.current?.abort(); historyFlight.current = null; };
+  }, [active, expired, restaurant.id]);
   if (expired) return <p role="alert">Session expired. Sign in again; original requests will not be replayed.</p>;
+  if (compact) return <section className="agent-website" aria-label="Saved website preview">
+    <header className="agent-website-header"><button type="button" disabled={!active || historyPending} aria-expanded={historyOpen} onClick={() => { setHistoryOpen(value => !value); if (!historyOpen) void readHistory(); }}>History</button>
+      {publicUrl ? <a href={publicUrl} target="_blank" rel="noopener noreferrer">Open website</a> : preview && <a href={preview.fullUrl} target="_blank" rel="noopener noreferrer">Open website preview</a>}
+      <button type="button" disabled={!active || pending !== null || reviewPending || historyPending} onClick={() => { setReload(value => value + 1); if (selected && !previewFlightRef.current) void openPreview(selected); }}>Check result</button>
+    </header>
+    {historyOpen && <section aria-label="Website history"><ErrorMessage error={historyError} readOnly /><ul className="agent-website-history">{historyVersions.map(version => <li key={version.id}><button type="button" disabled={!active || inputLocked} aria-pressed={selectedId === version.id} onClick={() => { selectVersion(version); setHistoryOpen(false); }}>Preview v{version.version_number} · {version.summary}</button></li>)}</ul>{historyCursor && <button type="button" disabled={historyPending || !active} onClick={() => void readHistory(true)}>More versions</button>}</section>}
+    <ErrorMessage error={loadError} readOnly /><ErrorMessage error={error} submissionUnknown={!!attempt && isWebsiteWriteUncertain(error)} /><ErrorMessage error={cancelError} cancellation />
+    {note && <p role="status" className="agent-muted">{note}</p>}
+    {attempt && !pending && <div className="agent-notice"><p>Original publication request retained. Its target and review cannot be changed by selecting another preview.</p><button type="button" disabled={!active || busy} onClick={() => void run(attempt, true)}>Check / Retry original request</button><button type="button" disabled={discardDisabled} onClick={discardDraft}>Discard local request</button></div>}
+    {jobsActive && <details className="agent-tool-progress"><summary>Website generation is working</summary>{activeJobs.map(job => <p key={job.id}>{job.kind} · {job.status} · {job.id}</p>)}</details>}
+    {previewPanel}{publicationPanel}
+  </section>;
   return <WebsiteWorkbench restaurantId={restaurant.id} active={active} busy={busy || pending !== null || !!attempt || reviewPending} restaurantDirty={restaurantDirty} selectedId={selectedId} previewVersion={preview ? { id: preview.versionId, version_number: preview.versionNumber } : undefined}
     refreshToken={`${restaurant.revision}:${state?.menu.revision ?? 0}:${state?.publication.revision ?? 0}:${state?.publication.deployment_mode ?? 'unconfigured'}:${state?.publication.url ?? ''}:${jobsActive}:${reload}`} design={design} preview={previewPanel} status={status} publication={publicationPanel}
     onPreview={selectVersion} onReport={reportChanged} onSaved={onContentSaved} onContentReview={contentReviewChanged} onDirtyChange={contentChanged} onBusyChange={contentRequestChanged} />;

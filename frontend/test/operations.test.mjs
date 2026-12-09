@@ -1108,14 +1108,14 @@ test('餐厅独立标题使用紧凑可见字号，不再被CSS隐藏或挤进�
   assert.equal(hiddenTitle, false);
 });
 
-test('RestaurantWorkspace headerInTopbar true：真实子组件无可见餐厅名/h1，刷新及 Website 操作仍可用', async () => {
+test('LegacyRestaurantWorkspace headerInTopbar true：旧表单入口无可见餐厅名/h1，刷新及 Website 操作仍可用', async () => {
   const data = restaurant({ name: 'Chome' });
   fakeFetch(call => {
     if (call.url === `/api/v1/restaurants/${RID}`) return response(data, 200, { ETag: `"restaurant-${RID}-v7"` });
     if (call.url === `/api/v1/restaurants/${RID}/opening-hours`) return response({ restaurant_id: RID, restaurant_revision: 7, timezone: null, intervals: [] }, 200, { ETag: `"restaurant-${RID}-v7"` });
     throw new Error(`未预期接口 ${call.url}`);
   });
-  const h = hooksHarness('RestaurantWorkspace.tsx', { id: RID, headerInTopbar: true, active: true, locales: ['en'], busy: false,
+  const h = hooksHarness('LegacyRestaurantWorkspace.tsx', { id: RID, headerInTopbar: true, active: true, locales: ['en'], busy: false,
     onBusyChange() {}, onDirtyChange() {}, onUpdated() {},
   }, { reactModules: ['ui.tsx'], expandChildren: false });
   await h.settle(); await h.settle();
@@ -1178,7 +1178,7 @@ test('RestaurantWorkspace：顶部只留餐厅名与刷新，Website前不重复
     if (call.url === `/api/v1/restaurants/${RID}/opening-hours`) return response({ restaurant_id: RID, restaurant_revision: 7, timezone: null, intervals: [] }, 200, { ETag: `"restaurant-${RID}-v7"` });
     throw new Error(`未预期接口 ${call.url}`);
   });
-  const h = hooksHarness('RestaurantWorkspace.tsx', { id: RID, active: true, locales: ['en'], busy: false,
+  const h = hooksHarness('LegacyRestaurantWorkspace.tsx', { id: RID, active: true, locales: ['en'], busy: false,
     onBusyChange() {}, onDirtyChange() {}, onUpdated() {},
   }, { reactModules: ['ui.tsx'], expandChildren: false });
   await h.settle(); await h.settle();
@@ -1555,7 +1555,7 @@ test('hooks stub 不污染正常 React SSR/模块缓存', () => {
 });
 
 function resourceWorkspaceHarness() {
-  return hooksHarness('RestaurantWorkspace.tsx', {
+  return hooksHarness('LegacyRestaurantWorkspace.tsx', {
     id: RID, active: true, locales: ['en'], busy: false,
     onBusyChange() {}, onDirtyChange() {}, onUpdated() {},
   }, { reactModules: ['ui.tsx'], expandChildren: false });

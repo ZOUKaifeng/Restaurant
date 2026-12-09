@@ -8,6 +8,29 @@ import { transaction } from './db.js';
 import { ApiError } from './errors.js';
 import { lockOwnedRestaurant } from './reservation-access.js';
 import { lockAuthenticated, requireSession } from './security.js';
+import type { Database } from './db.js';
+import type { ConversationState } from './conversation-types.js';
+
+// 所有入队入口须在用户行锁内调用；会话本身和其派生业务任务分别计入真实任务数量。
+export async function requireGlobalAiTaskQuota(db: Database, userId: string, code = 'AI_DAILY_LIMIT'): Promise<void> {
+  const row = (await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM (
+    SELECT id FROM website_jobs WHERE requesting_user_id=$1 AND created_at>clock_timestamp()-interval '24 hours'
+    UNION ALL SELECT id FROM menu_jobs WHERE requesting_user_id=$1 AND created_at>clock_timestamp()-interval '24 hours'
+    UNION ALL SELECT id FROM conversation_turns WHERE requesting_user_id=$1 AND created_at>clock_timestamp()-interval '24 hours'
+    LIMIT 30) tasks`, [userId])).rows[0]!;
+  if (row.n >= 30) throw new ApiError(429, code);
+}
+
+export async function readConversationUsage(db: Database, rid: string): Promise<ConversationState['usage']> {
+  const row = (await db.query<{ calls: string; known_calls: string; unknown_calls: string; total_tokens: string | null }>(`
+    SELECT count(*)::text AS calls,(count(*) FILTER (WHERE usage_status='known'))::text AS known_calls,
+      (count(*) FILTER (WHERE usage_status='unknown'))::text AS unknown_calls,
+      (sum(total_tokens) FILTER (WHERE usage_status='known'))::text AS total_tokens
+    FROM conversation_calls WHERE restaurant_id=$1`, [rid])).rows[0]!;
+  const total = row.total_tokens === null ? null : BigInt(row.total_tokens);
+  return { calls: safeBigInt(row.calls), known_calls: safeBigInt(row.known_calls), unknown_calls: safeBigInt(row.unknown_calls),
+    total_tokens: total === null || total > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(total) };
+}
 
 const features = ['menu_recognition', 'website_chat', 'website_generate'] as const;
 const filterKeys = ['restaurant_id', 'feature', 'origin', 'from', 'to'] as const;

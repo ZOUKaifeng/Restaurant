@@ -24,6 +24,8 @@ export interface WebsiteJob extends WebsiteJobRecord {
   restaurant_id: string; requesting_user_id: string; input: {
     message?: string; messages?: WebsiteMessage[]; brief?: string; asset_ids?: string[];
     public_assets_confirmed?: true; image_vision_confirmed?: true; expected_revision?: number; expected_restaurant_revision?: number;
+    base_version_id?: string;
+    base_source?: { version_id: string; checksum: string; source_checksum: string; html_body: string; css: string };
   };
   snapshot: WebsiteSnapshot; agent_revision: number | null; lease_token: string | null;
   lease_expires_at: Date | null; usage?: unknown;

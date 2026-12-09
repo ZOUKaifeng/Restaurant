@@ -45,11 +45,14 @@ function formatTime(time: string) { return new Date(time).toLocaleString('zh-CN'
 type Pending = 'refresh' | 'more' | 'upload' | 'view' | 'download' | 'prepare-delete' | 'delete';
 type Preview = { asset: Asset; url: string };
 
-export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecognize }: {
+export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecognize, compact = false, onDirtyChange, active = true }: {
   restaurantId: string;
   busy: boolean;
   onBusyChange: (busy: boolean) => void;
   onRecognize?: () => void;
+  compact?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
+  active?: boolean;
 }) {
   const [list, setList] = useState<AssetList | null>(null);
   const [loading, setLoading] = useState(true);
@@ -69,6 +72,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
   const attemptRef = useRef<AssetUploadAttempt | null>(null);
   const flightRef = useRef<AbortController | null>(null);
+  const listFlightRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(false);
   const previewUrlRef = useRef<string | null>(null);
   const downloadUrlsRef = useRef(new Map<string, number>());
@@ -76,6 +80,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
   useEffect(() => {
     mountedRef.current = true;
     const controller = new AbortController();
+    listFlightRef.current = controller;
     void assetApi.list(restaurantId, undefined, controller.signal).then((data) => {
       if (controller.signal.aborted) return;
       setList(data);
@@ -105,6 +110,13 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
     };
   }, [restaurantId, onBusyChange]);
 
+  useEffect(() => {
+    if (active) return;
+    listFlightRef.current?.abort();
+    flightRef.current?.abort();
+    setLoading(false);
+  }, [active]);
+  useEffect(() => { onDirtyChange?.(hasAttempt || !!file || !!confirmation); }, [hasAttempt, file, confirmation, onDirtyChange]);
   useEffect(() => { if (confirmation && !busy && !pending) confirmButtonRef.current?.focus(); }, [confirmation, busy, pending]);
   useEffect(() => {
     if (!hasAttempt && !pending) return;
@@ -128,7 +140,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
   }
 
   async function run(operation: Pending, action: (signal: AbortSignal) => Promise<void>, assetId?: string) {
-    if (busy || loading || flightRef.current) return;
+    if (!active || busy || loading || flightRef.current) return;
     const controller = new AbortController();
     flightRef.current = controller;
     setPending(operation);
@@ -300,7 +312,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
     }, selected.data.id);
   }
 
-  const locked = busy || loading || pending !== null;
+  const locked = !active || busy || loading || pending !== null;
   const controlsLocked = locked || confirmation !== null;
   const prefix = `assets-${restaurantId}`;
   const pendingText = pending === 'upload' ? '正在上传原文件，请勿关闭或切换页面…'
@@ -308,6 +320,26 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
       : pending === 'view' ? '正在授权读取图片…' : pending === 'download' ? '正在授权读取文件，准备下载…'
         : pending === 'more' ? '正在读取更多素材…' : '正在刷新素材列表…';
 
+  if (compact) return <section className="assets-panel agent-assets" aria-label="Photos and files" aria-busy={loading || pending !== null}>
+    <button type="button" disabled={controlsLocked} onClick={() => readList()}>Refresh files</button>
+    <form onSubmit={upload}><fieldset disabled={controlsLocked}>
+      <label>File type<select value={kind} disabled={hasAttempt} onChange={event => { setKind(event.target.value as AssetKind); setError(null); }}><option value="menu_source">Menu image or PDF</option><option value="logo">Logo</option><option value="restaurant_photo">Restaurant photo</option><option value="dish_photo">Dish photo</option></select></label>
+      <label>Choose file<input ref={inputRef} type="file" accept={kind === 'menu_source' ? '.pdf,.jpg,.jpeg,.png' : '.jpg,.jpeg,.png'} required={!hasAttempt} disabled={hasAttempt} onChange={event => { setFile(event.target.files?.[0] ?? null); setRights(false); setError(null); }} /></label>
+      {file && <p>{file.name} · {formatSize(file.size)}</p>}
+      <label className="agent-check"><input type="checkbox" checked={rights} required={!hasAttempt} disabled={hasAttempt} onChange={event => setRights(event.target.checked)} />I own or have permission to use this file.</label>
+      <button type="submit" disabled={!hasAttempt && (!file || !rights)}>{pending === 'upload' ? 'Uploading…' : hasAttempt ? 'Retry original upload' : 'Upload file'}</button>
+      <p>Upload only. Images are not sent to AI or published automatically.</p>
+    </fieldset></form>
+    {pending && <p role="status">Reading or updating the selected file…</p>}
+    {Boolean(error || loadError) && <p role="alert">File operation could not be confirmed. Check the saved files before retrying. <code>{(error || loadError) instanceof ApiError && /^[A-Z0-9_]{1,150}$/.test(((error || loadError) as ApiError).code) ? ((error || loadError) as ApiError).code : 'REQUEST_UNCONFIRMED'}</code></p>}
+    {note && <p role="status">File operation finished or needs checking. The current list is shown below.</p>}
+    {hasAttempt && !pending && <div className="agent-notice"><p>Original file, permission and request key are retained. Refresh the list before manually retrying.</p><button type="button" disabled={controlsLocked} onClick={() => setConfirmAbandon(true)}>Discard upload retry…</button>{confirmAbandon && <div><p>This does not undo a file that may already be saved.</p><button type="button" disabled={controlsLocked} onClick={() => { resetUpload(); setError(null); }}>Confirm discard</button><button type="button" disabled={controlsLocked} onClick={() => setConfirmAbandon(false)}>Keep original request</button></div>}</div>}
+    {confirmation && <div className="agent-notice"><p>Delete only {confirmation.data.original_filename}? Referenced files cannot be deleted.</p><button ref={confirmButtonRef} type="button" disabled={locked} onClick={deleteSelected}>Confirm deletion</button><button type="button" disabled={locked} onClick={() => setConfirmation(null)}>Keep file</button></div>}
+    {preview && <div><img src={preview.url} alt={preview.asset.alt_text ?? preview.asset.original_filename} /><button type="button" disabled={locked} onClick={closePreview}>Close image</button></div>}
+    {loading && <p role="status">Reading files…</p>}
+    <ul className="agent-file-list">{list?.items.map(asset => <li key={asset.id}><span>{asset.original_filename} · {formatSize(asset.size_bytes)} · {asset.status}</span><div><button type="button" disabled={controlsLocked || asset.status !== 'ready'} onClick={() => openAsset(asset)}>{asset.mime_type === 'application/pdf' ? 'Download PDF' : 'View image'}</button><button type="button" disabled={controlsLocked || !asset.can_delete || asset.status !== 'ready'} onClick={() => prepareDelete(asset)}>Delete…</button></div></li>)}</ul>
+    {list?.has_more && <button type="button" disabled={controlsLocked} onClick={() => readList(true)}>More files</button>}
+  </section>;
   return <section className="assets-panel" aria-labelledby={`${prefix}-title`} aria-busy={loading || pending !== null}>
     <header className="assets-heading">
       <div><h3 id={`${prefix}-title`}>菜单与图片</h3><p className="micro">仅管理当前餐厅的素材。图片会清除EXIF等元数据后保存；上传不执行AI识别，也不会发布网页。</p></div>

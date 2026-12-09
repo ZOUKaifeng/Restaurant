@@ -385,7 +385,10 @@ test('内存类型检查：vision 为 optional true，runtime false/null 不合�
     type Optional = Assert<{} extends Pick<WebsiteGenerateInput, 'image_vision_confirmed'> ? true : false>;
     type Persisted = Assert<Equal<Extract<WebsiteAttempt, { kind: 'generate' }>['body'], WebsiteGenerateInput>>;
     type ThumbnailProps = Assert<Equal<keyof ComponentProps<typeof Thumbnail>, 'restaurantId' | 'asset' | 'selected' | 'active'>>;
-    type PanelProps = Assert<Equal<keyof ComponentProps<typeof WebsitePanel>, 'restaurant' | 'active' | 'busy' | 'restaurantDirty' | 'onBusyChange' | 'onJobsChange' | 'onDirtyChange' | 'onRestaurantConflict' | 'onContentSaved' | 'onContentDirtyChange'>>;
+    type PanelProps = Assert<Equal<keyof ComponentProps<typeof WebsitePanel>, 'restaurant' | 'active' | 'busy' | 'restaurantDirty' | 'onBusyChange' | 'onJobsChange' | 'onDirtyChange' | 'onRestaurantConflict' | 'onContentSaved' | 'onContentDirtyChange' | 'compact' | 'managedState' | 'onRefreshState'>>;
+    type Compact = Assert<Equal<ComponentProps<typeof WebsitePanel>['compact'], boolean | undefined>>;
+    type ManagedState = Assert<Equal<ComponentProps<typeof WebsitePanel>['managedState'], import('../src/website-types').WebsiteState | undefined>>;
+    type ReadRefresh = Assert<Equal<ComponentProps<typeof WebsitePanel>['onRefreshState'], (() => void) | undefined>>;
     const legacy: WebsiteGenerateInput = { brief: '真实图片网页', asset_ids: [], public_assets_confirmed: true, expected_restaurant_revision: 7 };
     const authorized: WebsiteGenerateInput = { ...legacy, image_vision_confirmed: true };
     // @ts-expect-error 独立授权不能为 false。

@@ -174,7 +174,7 @@ function componentWithReact(filename, stub) {
     isolated.require = name => {
       if (name === 'react') return stub;
       const dependency = localRequire.resolve(name);
-      return filename === 'RestaurantWorkspace.tsx' && dependency === resolve(root, 'src/ui.tsx') ? compile(dependency) : localRequire(name);
+      return filename === 'LegacyRestaurantWorkspace.tsx' && dependency === resolve(root, 'src/ui.tsx') ? compile(dependency) : localRequire(name);
     };
     isolated._compile(compiledSource(path), path);
     return isolated.exports;
@@ -879,7 +879,7 @@ test('分类summary默认折叠，80菜品不铺长页，菜单人工备注仍�
 
 function workspaceHarness() {
   const busy = [], dirty = [], updated = [];
-  const h = hooksHarness('RestaurantWorkspace.tsx', { id: RID, locales: ['en', 'zh-CN'], active: true, busy: false, onBusyChange: b => busy.push(b), onDirtyChange: d => dirty.push(d), onUpdated: r => updated.push(r) });
+  const h = hooksHarness('LegacyRestaurantWorkspace.tsx', { id: RID, locales: ['en', 'zh-CN'], active: true, busy: false, onBusyChange: b => busy.push(b), onDirtyChange: d => dirty.push(d), onUpdated: r => updated.push(r) });
   return Object.assign(h, { busy, dirty, updated });
 }
 function workspaceResponses({ read = restaurant({ timezone: 'UTC' }), hours = canonical().opening_hours, extra } = {}) {

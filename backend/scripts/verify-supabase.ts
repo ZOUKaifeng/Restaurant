@@ -13,7 +13,7 @@ export const API_ROLES = ['anon', 'authenticated', 'service_role'] as const;
 export const MIGRATION_VERSIONS = [
   '001_merchant_core', '002_assets', '003_asset_upload_intents', '004_websites',
   '005_menu_vision', '006_website_react', '007_website_usage', '008_reservations',
-  '009_analytics', '010_ai_metering', '011_billing_catalog', '012_website_content', '013_calendar_test_credits', '014_calendar_credit_guards', '015_hosted_sites',
+  '009_analytics', '010_ai_metering', '011_billing_catalog', '012_website_content', '013_calendar_test_credits', '014_calendar_credit_guards', '015_hosted_sites', '016_conversation_agent',
 ] as const;
 export const BACKEND_DIRECTORY = fileURLToPath(new URL(
   existsSync(new URL('../migrations/', import.meta.url)) ? '../' : '../../', import.meta.url,
@@ -128,11 +128,23 @@ export async function checkSchemas(client: pg.Client): Promise<void> {
 
 // 只审计 public 中的非扩展项目对象，不变更平台 schema 或扩展对象。
 export async function publicObjects(client: pg.Client): Promise<{
-  tables: { oid: number; name: string; owner: string; kind: string; force_rls: boolean }[];
+  tables: { oid: number; name: string; owner: string; kind: string; force_rls: boolean; identity_sequence: boolean }[];
   functions: { oid: number; name: string; owner: string; args: string }[];
   customTypes: number;
 }> {
-  const tables = await client.query(`SELECT c.oid,c.relname AS name,r.rolname AS owner,c.relkind AS kind,c.relforcerowsecurity AS force_rls
+  const tables = await client.query(`SELECT c.oid,c.relname AS name,r.rolname AS owner,c.relkind AS kind,c.relforcerowsecurity AS force_rls,
+    c.relkind='S' AND EXISTS (
+      SELECT 1 FROM pg_catalog.pg_depend d
+      JOIN pg_catalog.pg_class t ON t.oid=d.refobjid
+      JOIN pg_catalog.pg_namespace tn ON tn.oid=t.relnamespace
+      JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=d.refobjsubid
+      JOIN pg_catalog.pg_sequence s ON s.seqrelid=c.oid
+      WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=c.oid AND d.objsubid=0
+        AND d.refclassid='pg_catalog.pg_class'::regclass AND d.deptype='i'
+        AND tn.nspname='public' AND t.relname='conversation_events' AND t.relowner=c.relowner
+        AND a.attname='sequence' AND a.attidentity='a' AND NOT a.attisdropped
+        AND a.atttypid='pg_catalog.int8'::regtype AND s.seqtypid='pg_catalog.int8'::regtype
+    ) AS identity_sequence
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_roles r ON r.oid=c.relowner
     WHERE n.nspname='public' AND c.relkind IN ('r','p','S','v','m','f') AND NOT EXISTS
       (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::regclass AND d.objid=c.oid AND d.deptype='e')
@@ -226,14 +238,23 @@ export async function checkApiPrivileges(client: pg.Client): Promise<void> {
   requireCheck(!functions.rows[0].quota && functions.rows[0].valid_menu && !functions.rows[0].other_execute, 'APP_FUNCTION_PRIVILEGES');
 }
 
+export function verifyProjectRelations(relations: Awaited<ReturnType<typeof publicObjects>>['tables'], expectedTables: string[]): void {
+  const tables = relations.filter(row => row.kind === 'r');
+  const sequences = relations.filter(row => row.kind === 'S');
+  requireCheck(relations.every(row => ['r', 'S'].includes(row.kind) && row.owner === OWNER_ROLE && !row.force_rls) &&
+    JSON.stringify(tables.map(row => row.name).sort()) === JSON.stringify(expectedTables), 'PROJECT_TABLE_INVENTORY_OR_OWNER');
+  requireCheck(sequences.length === 1 && sequences[0].name === 'conversation_events_sequence_seq' &&
+    sequences[0].identity_sequence === true, 'PROJECT_SEQUENCE_INVENTORY_OR_OWNER');
+}
+
 export async function verifyDatabaseState(client: pg.Client, migrations: Migration[]): Promise<{ tables: number; businessRows: number }> {
   await checkSchemas(client);
   await checkRoles(client);
   const expectedTables = projectTables(migrations);
   const expectedFunctions = projectFunctions(migrations);
   const objects = await publicObjects(client);
-  requireCheck(objects.customTypes === 0 && objects.tables.every(row => row.kind === 'r' && row.owner === OWNER_ROLE && !row.force_rls) &&
-    JSON.stringify(objects.tables.map(row => row.name)) === JSON.stringify(expectedTables), 'PROJECT_TABLE_INVENTORY_OR_OWNER');
+  requireCheck(objects.customTypes === 0, 'PROJECT_TABLE_INVENTORY_OR_OWNER');
+  verifyProjectRelations(objects.tables, expectedTables);
   requireCheck(objects.functions.length === expectedFunctions.size && objects.functions.every(row =>
     row.owner === OWNER_ROLE && expectedFunctions.get(row.name) === row.args), 'PROJECT_FUNCTION_INVENTORY_OR_OWNER');
   const outside = await client.query(`SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace

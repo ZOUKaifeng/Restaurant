@@ -1,19 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { Config } from './config.js';
-import { id, transaction } from './db.js';
+import { id, transaction, type Database } from './db.js';
 import { ApiError } from './errors.js';
 import { callWebsiteAgent, generateWebsite, parseAiTokenUsage } from './deepseek.js';
 import { startAiCall, finishAiCall } from './ai-metering.js';
 import { renderWebsite } from './website-html.js';
-import { insertWebsiteSource } from './website-source.js';
+import { insertWebsiteSource, readWebsiteSource, websiteSourceChecksum, websiteSourceStatus } from './website-source.js';
 import type { WebsiteRawSource } from './website-content-types.js';
 import { runWebsiteAgent } from './website-react.js';
 import type { WebsiteAgentObservation, WebsiteVisionImage } from './website-agent-types.js';
 import { createAssetStore } from './asset-storage.js';
 import { prepareWebsiteImages, sourcesCurrent, websiteImageSourcesRequired, type WebsiteImageJob } from './website-image-source.js';
 import {
-  requireWebsiteAI, verifyWebsiteVersion, websiteAudit, websiteUsageNumber, websiteUsageSummary, type WebsiteJob, type WebsiteMessage,
+  readyWebsiteVersion, requireWebsiteAI, verifyWebsiteVersion, websiteAudit, websiteUsageNumber, websiteUsageSummary, type WebsiteJob, type WebsiteMessage,
   type WebsiteVersion,
 } from './website-access.js';
 
@@ -24,7 +24,8 @@ const safeErrors = new Set(['AI_NOT_CONFIGURED', 'AI_CONFIGURATION_INVALID', 'AI
   'WEBSITE_HTML_TOO_LARGE', 'WEBSITE_CHECKSUM_INVALID', 'WEBSITE_MANIFEST_INVALID',
   'WEBSITE_IMAGE_SOURCE_UNAVAILABLE', 'WEBSITE_VISION_LIMIT', 'WEBSITE_VISION_INVALID',
   'AGENT_REPAIR_LIMIT', 'AGENT_TOKEN_LIMIT', 'AGENT_TIME_LIMIT', 'AGENT_STEP_LIMIT',
-  'WEBSITE_CONTEXT_REVOKED', 'JOB_INTERRUPTED', 'AGENT_CANCELLED']);
+  'WEBSITE_CONTEXT_REVOKED', 'JOB_INTERRUPTED', 'AGENT_CANCELLED', 'WEBSITE_BASE_SOURCE_CONFLICT',
+  'WEBSITE_BASE_MIGRATION_REQUIRED', 'WEBSITE_SOURCE_MISSING', 'WEBSITE_SOURCE_INCOMPATIBLE', 'NOT_FOUND']);
 function errorCode(error: unknown): string {
   if (error && typeof error === 'object') {
     const value = error as { code?: unknown; status?: unknown; statusCode?: unknown };
@@ -304,6 +305,36 @@ async function singleModelCall<T extends { usage?: unknown }>(pool: Pool, config
     throw error;
   }
 }
+// 父任务追加迁移须使用此约束名，并移除 012 中 generation 强制 base_version_id=NULL 的旧约束。
+// 保留 origin='generation' 与真实 source_job_id，不把 AI 改版伪装成无 AI 的 content_refresh。
+export async function validateWebsiteGenerationBase(db: Database,
+  job: Pick<WebsiteJob, 'kind' | 'restaurant_id' | 'input'>): Promise<string | undefined> {
+  const vid = job.input.base_version_id, saved = job.input.base_source;
+  if (vid === undefined && saved === undefined) return undefined;
+  if (job.kind !== 'generate' || typeof vid !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(vid) || !saved ||
+      saved.version_id !== vid || typeof saved.html_body !== 'string' || typeof saved.css !== 'string' ||
+      typeof saved.checksum !== 'string' || !/^[a-f0-9]{64}$/.test(saved.checksum) ||
+      typeof saved.source_checksum !== 'string' || !/^[a-f0-9]{64}$/.test(saved.source_checksum) ||
+      websiteSourceChecksum(saved) !== saved.source_checksum) throw new ApiError(409, 'WEBSITE_BASE_SOURCE_CONFLICT');
+  const schema = (await db.query<{ configured: boolean }>(`SELECT EXISTS (SELECT 1 FROM pg_constraint
+    WHERE conrelid='website_version_sources'::regclass AND conname='website_version_sources_generation_base_check'
+    AND contype='c' AND convalidated) AS configured`)).rows[0];
+  if (!schema?.configured) throw new ApiError(503, 'WEBSITE_BASE_MIGRATION_REQUIRED');
+  const version = await readyWebsiteVersion(db, job.restaurant_id, vid);
+  const status = await websiteSourceStatus(db, version);
+  if (status !== 'available') throw new ApiError(409, status === 'missing' ? 'WEBSITE_SOURCE_MISSING' : 'WEBSITE_SOURCE_INCOMPATIBLE');
+  const source = (await readWebsiteSource(db, job.restaurant_id, vid))!;
+  if (saved.checksum !== version.checksum || saved.source_checksum !== source.source_checksum ||
+      saved.html_body !== source.html_body || saved.css !== source.css) throw new ApiError(409, 'WEBSITE_BASE_SOURCE_CONFLICT');
+  let context: { base_design?: WebsiteJob['input']['base_source'] };
+  try { context = JSON.parse(job.input.brief ?? ''); }
+  catch { throw new ApiError(409, 'WEBSITE_BASE_SOURCE_CONFLICT'); }
+  if (!context?.base_design || ['version_id', 'checksum', 'source_checksum', 'html_body', 'css'].some(field =>
+    context.base_design![field as keyof typeof saved] !== saved[field as keyof typeof saved])) {
+    throw new ApiError(409, 'WEBSITE_BASE_SOURCE_CONFLICT');
+  }
+  return vid;
+}
 async function perform(pool: Pool, config: Config, job: WebsiteJob, client: WebsiteJobClient, observe?: (obs: WebsiteAgentObservation) => Promise<void>): Promise<Result> {
   requireWebsiteAI(config);
   if (job.kind === 'chat') {
@@ -315,6 +346,19 @@ async function perform(pool: Pool, config: Config, job: WebsiteJob, client: Webs
   }
   if (client.react === runWebsiteAgent && (config.website?.baseUrl !== 'https://api.deepseek.com' || config.website.model !== 'deepseek-flash')) {
     throw new ApiError(503, 'AI_CONFIGURATION_INVALID');
+  }
+  if (job.input.base_version_id !== undefined || job.input.base_source !== undefined) {
+    await transaction(pool, async db => {
+      const valid = await lockWorkerContext(db, job);
+      const current = (await db.query<WebsiteJob & { remaining: number | null }>(`SELECT *,
+        extract(epoch FROM lease_expires_at-clock_timestamp())::float8 AS remaining FROM website_jobs
+        WHERE id=$1 AND restaurant_id=$2 FOR UPDATE`, [job.id, job.restaurant_id])).rows[0];
+      if (!valid) throw new ApiError(503, 'WEBSITE_CONTEXT_REVOKED');
+      if (!current || current.status !== 'running' || current.lease_token !== job.lease_token ||
+          current.remaining === null || current.remaining <= 0) throw new ApiError(503, 'JOB_INTERRUPTED');
+      if (JSON.stringify(current.input) !== JSON.stringify(job.input)) throw new ApiError(409, 'WEBSITE_BASE_SOURCE_CONFLICT');
+      await validateWebsiteGenerationBase(db, current);
+    });
   }
   if (websiteImageSourcesRequired(job) && !client.react) throw new ApiError(503, 'WEBSITE_IMAGE_SOURCE_UNAVAILABLE');
   const images = (job.input as WebsiteImageJob['input']).image_vision_confirmed === true
@@ -359,8 +403,11 @@ async function finishJob(pool: Pool, original: WebsiteJob, result?: Result, fail
       await failJob(db, job, !valid ? 'WEBSITE_CONTEXT_REVOKED' : job.expired ? 'JOB_INTERRUPTED' : failure!);
       return;
     }
-    try { await sourcesCurrent(db, job, original, valid, job.remaining); }
-    catch (error) {
+    let baseVersionId: string | undefined;
+    try {
+      await sourcesCurrent(db, job, original, valid, job.remaining);
+      baseVersionId = await validateWebsiteGenerationBase(db, job);
+    } catch (error) {
       if (!(error instanceof ApiError)) throw error;
       await failJob(db, job, errorCode(error));
       return;
@@ -386,6 +433,7 @@ async function finishJob(pool: Pool, original: WebsiteJob, result?: Result, fail
         version.html, version.checksum, JSON.stringify(version.snapshot), version.asset_ids, version.model,
         version.usage == null ? null : JSON.stringify(version.usage)]);
       await insertWebsiteSource(db, version, result.raw, { origin: 'generation', jobId: job.id,
+        ...(baseVersionId ? { baseVersionId } : {}),
         restaurantRevision: job.input.expected_restaurant_revision ?? 0, menuRevision: job.snapshot.menu?.revision ?? null });
       // 保留旧任务引用，另加永久版本引用；原稿与任务成功终态由 deferred guard 在提交时联合核验。
       versionId = version.id;
