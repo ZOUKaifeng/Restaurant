@@ -191,9 +191,10 @@ export function registerReservations(app: FastifyInstance, pool: Pool, config: C
     return locked(pool, config, session, rid, async db => {
       const settings = await lockOwnedRestaurant(db, session.user.id, rid);
       requireSettingsRevision(settings, expected);
-      if (value.enabled) {
+      // An unchanged switch can accompany a guest notice edit, including on a new store.
+      if (value.enabled && !settings.enabled) {
         if (!settings.timezone) throw new ApiError(422, 'TIMEZONE_REQUIRED');
-        if (!settings.intervals.some(interval => interval.accepts_requests)) throw new ApiError(422, 'NO_ACCEPTING_HOURS');
+        if (settings.intervals.length === 0) throw new ApiError(422, 'NO_ACCEPTING_HOURS');
       }
       const updated = await db.query(`UPDATE restaurants SET reservation_enabled=$1,reservation_notice=$2,
         revision=revision+1,updated_at=now() WHERE id=$3 AND revision=$4`,

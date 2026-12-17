@@ -250,7 +250,7 @@ export default function RestaurantWorkspace({ id, locales, active = true, busy, 
         setSyncError(error);
         return '营业时间已保存，但餐厅版本同步失败。请确认刷新后再继续编辑。';
       }
-      return '周营业时间已保存，餐厅资料版本已同步。申请规则不代表可预订座位。';
+      return '周营业时间已保存，餐厅资料版本已同步。';
     });
   }
 
@@ -332,7 +332,6 @@ export default function RestaurantWorkspace({ id, locales, active = true, busy, 
             <div className="field"><label htmlFor={`offset-${row.key}`}>结束日期</label><select id={`offset-${row.key}`} value={row.interval.closes_day_offset} onChange={(event) => changeRow(row.key, { closes_day_offset: Number(event.target.value) as 0 | 1 })}><option value={0}>当天</option><option value={1}>次日</option></select></div>
             <div className="field"><label htmlFor={`sort-${row.key}`}>排序</label><input id={`sort-${row.key}`} type="number" min={0} max={20} step={1} required value={row.interval.sort_order} onChange={(event) => changeRow(row.key, { sort_order: Number(event.target.value) })} /></div>
           </div>
-          <label className="check-field" htmlFor={`accepts-${row.key}`}><input id={`accepts-${row.key}`} type="checkbox" checked={row.interval.accepts_requests} onChange={(event) => changeRow(row.key, { accepts_requests: event.target.checked })} /><span>此段允许申请（仅保存规则，不开放预订）</span></label>
         </section>)}</div>
         <button type="button" disabled={rows.length >= 21} onClick={addRow}>添加营业时段</button>
         <p className="micro" aria-live="polite">{rows.length} / 21 段{resting.length ? ` · 休息：${resting.join('、')}` : ' · 每日均有时段'}</p>

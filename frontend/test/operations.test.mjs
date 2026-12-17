@@ -92,6 +92,11 @@ function detail(overrides = {}) { return { reservation: record(overrides), event
 function settings(overrides = {}) {
   return { restaurant_revision: 7, enabled: false, notice: null, privacy_notice_version: 'reservation-privacy-v1', timezone: null, intervals: [], ...overrides };
 }
+function savedHours() {
+  return Array.from({ length: 6 }, (_, index) => ({
+    weekday: index + 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: false,
+  }));
+}
 function pageItems() {
   return Array.from({ length: 20 }, (_, index) => record({
     id: `rsv_${String(99 - index).padStart(24, '0')}`,
@@ -781,6 +786,17 @@ function operationHarness() {
   });
   return Object.assign(h, { busy, dirty, saved });
 }
+function acceptanceToggle(h) {
+  const matches = h.elements(node => node.type === 'label' && h.content(node) === 'Accept guest reservation requests');
+  assert.equal(matches.length, 1);
+  return matches[0].props.children[0];
+}
+function toggleAcceptance(h, checked) {
+  const checkbox = acceptanceToggle(h);
+  assert.equal(checkbox.type, 'input'); assert.equal(checkbox.props.type, 'checkbox');
+  assert.equal(checkbox.props.disabled, false);
+  checkbox.props.onChange({ target: { checked } }); h.commit();
+}
 function operationResponses(writeResponse, { list = { items: [record()], next_cursor: null }, currentSettings = settings() } = {}) {
   fakeFetch(call => {
     if (call.options.method === 'POST' || call.options.method === 'PATCH') return writeResponse(call);
@@ -830,6 +846,7 @@ test('hooks：Confirm 单击直接 POST，无原因、review 或二次确认，�
   const refreshed = record({ status: 'confirmed', revision: 6, guest_name: 'Refreshed Fixture Guest' });
   fakeFetch(call => {
     if (call.options.method === 'POST') return pending.promise;
+    if (call.url === `${BASE}/settings`) return response(settings());
     if (call.url === `${BASE}/${ID}`) return response(acknowledged ? { reservation: refreshed, events: [event()] } : detail({ revision: 4 }));
     if (call.url.startsWith(`${BASE}?`)) return response({ items: [acknowledged ? refreshed : record()], next_cursor: null });
     throw new Error(`未预期接口 ${call.url}`);
@@ -923,11 +940,14 @@ for (const retryStatus of ['success', 409, 412, 429]) test(`hooks：Confirm 网�
   const uuid = t.mock.method(crypto, 'randomUUID', () => KEY);
   let round = 0;
   operationResponses(() => ++round === 1 ? Promise.reject(new TypeError('夹具未知网络结果'))
-    : retryStatus === 'success' ? response(record({ status: 'confirmed', revision: 2 })) : rejection(retryStatus, 'REQUEST_FAILED'));
+    : retryStatus === 'success' ? response(record({ status: 'confirmed', revision: 2 })) : rejection(retryStatus, 'REQUEST_FAILED'), {
+    currentSettings: settings({ timezone: 'UTC', intervals: savedHours() }),
+  });
   const h = operationHarness(); await selectReservation(h);
   h.click('Refresh settings'); await h.settle();
   const confirm = h.button('Confirm').props.onClick, decline = h.button('Decline').props.onClick;
-  const cancel = h.button('Cancel reservation').props.onClick, edit = h.button('Edit request settings').props.onClick;
+  const cancel = h.button('Cancel reservation').props.onClick, edit = h.button('Edit guest notice').props.onClick;
+  const toggle = acceptanceToggle(h).props.onChange;
   const select = h.elements(node => node.type === 'button' && node.props.className?.startsWith('rs-row'))[0].props.onClick;
   h.click('Confirm'); await h.settle();
   const original = frozenRequest(h);
@@ -936,9 +956,9 @@ for (const retryStatus of ['success', 409, 412, 429]) test(`hooks：Confirm 网�
   assert.deepEqual(original, { body: { expected_revision: 1, decision: 'confirm' }, key: KEY });
   assert.ok(Object.isFrozen(originalAttempt)); assert.ok(Object.isFrozen(originalAttempt.body));
   assert.match(h.text(), /original result is still unknown/); assertNoConfirmReview(h);
-  confirm(); decline(); cancel(); edit(); select(); h.commit(); await h.settle();
+  confirm(); decline(); cancel(); edit(); select(); toggle({ target: { checked: true } }); h.commit(); await h.settle();
   assert.equal(writes().length, 1); assert.equal(writes('PATCH').length, 0);
-  assert.equal(h.button('Edit request settings').props.disabled, true);
+  assert.equal(h.button('Edit guest notice').props.disabled, true); assert.equal(acceptanceToggle(h).props.disabled, true);
   h.click('Refresh to verify'); await h.settle();
   assert.equal(attemptRef.current, originalAttempt); assert.deepEqual(frozenRequest(h), original);
   confirm(); decline(); cancel(); edit(); h.commit(); await h.settle();
@@ -1037,8 +1057,9 @@ for (const late of ['success', 'failure']) test(`hooks：active 暂停后 POST �
 });
 
 test('hooks：active 暂停期间列表晚成功不 setState，恢复重新请求并保持真实 loading/empty', async () => {
-  const pending = deferred(); let round = 0;
+  const pending = deferred();   let round = 0;
   fakeFetch(call => {
+    if (call.url === `${BASE}/settings`) return response(settings());
     assert.ok(call.url.startsWith(`${BASE}?`));
     return ++round === 1 ? pending.promise : response({ items: [], next_cursor: null });
   });
@@ -1048,7 +1069,9 @@ test('hooks：active 暂停期间列表晚成功不 setState，恢复重新请�
   pending.resolve(response({ items: [record()], next_cursor: null })); await h.settle();
   assert.equal(h.updates.length, updates); assert.doesNotMatch(h.text(), /Private Fixture Guest/);
   h.setProps({ active: true }); await h.settle(); assert.match(h.text(), /No reservations found/);
-  assert.equal(calls.length, 2); assert.equal(writes().length, 0);
+  assert.equal(calls.filter(call => call.url.startsWith(`${BASE}?`)).length, 2);
+  assert.equal(calls.filter(call => call.url === `${BASE}/settings`).length, 2);
+  assert.equal(writes().length, 0);
 });
 
 test('hooks：旧请求 finally 不能释放暂停恢复后新 retry 的 busy 锁，卸载晚回包不 set', async () => {
@@ -1139,13 +1162,13 @@ test('hooks：settings 共享 revision 改变保留草稿，明确选新 revisio
   let revision = 7;
   operationResponses(() => Promise.reject(new TypeError('夹具 PATCH 未知')), { currentSettings: () => settings({ restaurant_revision: revision }) });
   const h = operationHarness(); await h.settle(); h.click('Refresh settings'); await h.settle();
-  h.click('Edit request settings'); h.change('-notice', '  Fixture updated notice  ');
-  revision = 8; h.click('Review settings save'); await h.settle();
+  h.click('Edit guest notice'); h.change('-notice', '  Fixture updated notice  ');
+  revision = 8; h.click('Review guest notice'); await h.settle();
   assert.match(h.text(), /shared restaurant revision changed/); assert.equal(writes('PATCH').length, 0);
   const notice = h.elements(node => node.type === 'textarea' && node.props.id?.endsWith('-notice'))[0];
   assert.equal(notice.props.value, '  Fixture updated notice  ');
-  h.click('Use refreshed revision, keep draft'); h.click('Review settings save'); await h.settle();
-  h.click('Yes, save request settings'); await h.settle();
+  h.click('Use refreshed revision, keep draft'); h.click('Review guest notice'); await h.settle();
+  h.click('Yes, save guest notice'); await h.settle();
   assert.equal(writes('PATCH').length, 1);
   const original = frozenRequest(h);
   assert.deepEqual(original.body, { enabled: false, notice: 'Fixture updated notice', expected_revision: 8 });
@@ -1158,58 +1181,119 @@ test('hooks：settings 共享 revision 改变保留草稿，明确选新 revisio
   assert.equal(writes('PATCH').length, 2); assert.equal(h.saved.length, 0);
 });
 
-for (const privacy_notice_version of ['reservation-privacy-v1', null, '']) test(`hooks：settings 隐私版本 ${JSON.stringify(privacy_notice_version)} 不展示、不入草稿、不阻止显式开启`, async () => {
-  const currentSettings = settings({ privacy_notice_version, timezone: 'UTC', intervals: [
-    { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
-  ] });
-  const saved = { ...currentSettings, enabled: true, notice: 'Fixture notice', restaurant_revision: 8 };
-  operationResponses(() => response(saved), { currentSettings });
-  const h = operationHarness(); await h.settle(); h.click('Refresh settings'); await h.settle();
-  assert.doesNotMatch(h.text(), /Privacy notice version|reservation-privacy-v1/);
-  for (const label of ['TimezoneUTC', 'Restaurant revision7', 'Accepts requests']) assert.ok(h.text().includes(label), label);
-  h.click('Edit request settings');
-  assert.equal(h.elements(node => node.props.id?.endsWith('-privacy')).length, 0);
-  assert.doesNotMatch(h.text(), /privacy|64 characters|existing version/i);
-  const draft = h.slots.find(slot => slot.kind === 'ref' && slot.value.current?.reviewed === false);
-  assert.deepEqual(Object.keys(draft.value.current).sort(), ['enabled', 'notice', 'reviewed', 'revision']);
-  const checkbox = h.elements(node => node.type === 'input' && node.props.type === 'checkbox')[0];
-  assert.equal(checkbox.props.checked, false);
-  checkbox.props.onChange({ target: { checked: true } }); h.commit();
-  h.change('-notice', '  Fixture notice  ');
-  assert.equal(h.dirty.at(-1), true); assert.equal(writes('PATCH').length, 0);
-  h.click('Review settings save'); await h.settle();
-  assert.match(h.text(), /Save these settings\?/); assert.equal(writes('PATCH').length, 0);
-  h.click('Yes, save request settings'); await h.settle();
-  assert.equal(writes('PATCH').length, 1);
+for (const privacy_notice_version of ['reservation-privacy-v1', null, '']) test(`hooks：六段兼容值全为 false 时单击即可开关，保留说明且不发送隐私版本 ${JSON.stringify(privacy_notice_version)}`, async () => {
+  const currentSettings = settings({ privacy_notice_version, timezone: 'UTC', intervals: savedHours(), notice: '  Saved notice  ' });
+  const saved = { ...currentSettings, enabled: true, restaurant_revision: 8 };
+  const disabled = { ...saved, enabled: false, restaurant_revision: 9 };
+  const pending = deferred();
+  operationResponses(() => writes('PATCH').length === 1 ? pending.promise : response(disabled), { currentSettings });
+  const h = operationHarness(); await h.settle();
+  assert.doesNotMatch(h.text(), /privacy|Does not accept requests|Accepts requests|Review guest notice|Yes, save guest notice/i);
+  assert.equal(calls.filter(call => call.url === `${BASE}/settings`).length, 1);
+  assert.equal(acceptanceToggle(h).props.checked, false);
+  const click = acceptanceToggle(h).props.onChange;
+  click({ target: { checked: true } }); click({ target: { checked: true } }); h.commit(); await h.settle();
+  assert.equal(writes('PATCH').length, 1); assert.equal(acceptanceToggle(h).props.disabled, true);
+  assert.equal(acceptanceToggle(h).props.checked, false); assert.deepEqual(h.saved, []);
   const write = writes('PATCH')[0];
-  checkTransport(write, 'PATCH', { enabled: true, notice: 'Fixture notice', expected_revision: 7 }, write.options.headers.get('Idempotency-Key'));
-  assert.deepEqual(h.saved, [saved]); assert.deepEqual(h.busy, [true, false]);
-  assert.equal(h.dirty.at(-1), false); assert.match(h.text(), /Reservation settings saved/);
+  assert.equal(write.url, `${BASE}/settings`);
+  checkTransport(write, 'PATCH', { enabled: true, notice: '  Saved notice  ', expected_revision: 7 }, write.options.headers.get('Idempotency-Key'));
+  pending.resolve(response(saved)); await h.settle();
+  assert.equal(acceptanceToggle(h).props.checked, true); assert.match(h.text(), /Guest reservation requests are enabled/);
+  toggleAcceptance(h, false); await h.settle();
+  assert.equal(writes('PATCH').length, 2); assert.equal(acceptanceToggle(h).props.checked, false);
+  assert.deepEqual(JSON.parse(writes('PATCH')[1].options.body), { enabled: false, notice: '  Saved notice  ', expected_revision: 8 });
+  assert.equal(calls.filter(call => call.url === `${BASE}/settings` && call.options.method === 'GET').length, 1);
+  assert.deepEqual(h.saved, [saved, disabled]); assert.deepEqual(h.busy, [true, false, true, false]);
+  assert.deepEqual(h.dirty, [true, false, true, false]); assert.match(h.text(), /Guest reservation requests are disabled/);
 });
 
 for (const [label, overrides, message] of [
   ['缺时区', { timezone: null }, /Set a timezone/],
-  ['无允许申请营业段', { intervals: [{ weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: false }] }, /At least one opening-hours interval must accept requests/],
-]) test(`hooks：settings 移除隐私检查后仍阻止${label}时开启，但允许显式停订`, async () => {
-  const currentSettings = settings({ timezone: 'UTC', intervals: [
-    { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
-  ], ...overrides });
-  operationResponses(() => response({ ...currentSettings, restaurant_revision: 8 }), { currentSettings });
-  const h = operationHarness(); await h.settle(); h.click('Refresh settings'); await h.settle(); h.click('Edit request settings');
-  const checkbox = () => h.elements(node => node.type === 'input' && node.props.type === 'checkbox')[0];
-  checkbox().props.onChange({ target: { checked: true } }); h.commit();
-  h.click('Review settings save'); await h.settle();
-  assert.match(h.text(), message); assert.doesNotMatch(h.text(), /Save these settings\?/); assert.equal(writes('PATCH').length, 0);
-  checkbox().props.onChange({ target: { checked: false } }); h.commit();
-  h.click('Review settings save'); await h.settle(); h.click('Yes, save request settings'); await h.settle();
+  ['无营业时段', { intervals: [] }, /Save at least one opening-hours interval/],
+]) test(`hooks：${label}时禁止开启但仍可单击停订`, async () => {
+  let currentSettings = settings({ timezone: 'UTC', intervals: savedHours(), ...overrides });
+  operationResponses(() => response({ ...currentSettings, enabled: false, restaurant_revision: 9 }), { currentSettings: () => currentSettings });
+  const h = operationHarness(); await h.settle();
+  assert.equal(acceptanceToggle(h).props.disabled, true); assert.match(h.text(), message);
+  acceptanceToggle(h).props.onChange({ target: { checked: true } }); h.commit(); await h.settle();
+  assert.equal(writes('PATCH').length, 0);
+  currentSettings = { ...currentSettings, enabled: true, restaurant_revision: 8 };
+  h.click('Refresh settings'); await h.settle();
+  assert.equal(acceptanceToggle(h).props.checked, true);
+  toggleAcceptance(h, false); await h.settle();
   assert.equal(writes('PATCH').length, 1); assert.equal(h.dirty.at(-1), false);
-  assert.deepEqual(JSON.parse(writes('PATCH')[0].options.body), { enabled: false, notice: null, expected_revision: 7 });
+  assert.deepEqual(JSON.parse(writes('PATCH')[0].options.body), { enabled: false, notice: null, expected_revision: 8 });
+  assert.equal(acceptanceToggle(h).props.disabled, true); assert.match(h.text(), message);
+});
+
+test('hooks：已核对的说明草稿不随开关写入；旧版本确认被阻止，可显式按新版本只保存说明', async () => {
+  let currentSettings = settings({ timezone: 'UTC', intervals: savedHours(), notice: 'Saved notice' });
+  operationResponses(call => {
+    const { enabled, notice, expected_revision } = JSON.parse(call.options.body);
+    currentSettings = { ...currentSettings, enabled, notice, restaurant_revision: expected_revision + 1 };
+    return response(currentSettings);
+  }, { currentSettings: () => currentSettings });
+  const h = operationHarness(); await h.settle();
+  h.click('Edit guest notice'); h.change('-notice', '  Unsaved notice  ');
+  h.click('Review guest notice'); await h.settle();
+  const staleSave = h.button('Yes, save guest notice').props.onClick;
+  toggleAcceptance(h, true); await h.settle();
+  assert.deepEqual(JSON.parse(writes('PATCH')[0].options.body), { enabled: true, notice: 'Saved notice', expected_revision: 7 });
+  assert.equal(h.elements(node => node.type === 'textarea')[0].props.value, '  Unsaved notice  ');
+  assert.equal(h.dirty.at(-1), true); assert.match(h.text(), /Your draft uses restaurant revision 7; refreshed settings use 8/);
+  staleSave(); h.commit(); await h.settle(); assert.equal(writes('PATCH').length, 1);
+  h.click('Use refreshed revision, keep draft'); h.click('Review guest notice'); await h.settle();
+  h.click('Yes, save guest notice'); await h.settle();
+  assert.deepEqual(writes('PATCH').map(call => JSON.parse(call.options.body)), [
+    { enabled: true, notice: 'Saved notice', expected_revision: 7 },
+    { enabled: true, notice: 'Unsaved notice', expected_revision: 8 },
+  ]);
+  assert.equal(h.dirty.at(-1), false); assert.match(h.text(), /Guest notice saved/);
+});
+
+test('hooks：开关 412 后需刷新权威版本，刷新不会自动写入或提交说明草稿', async () => {
+  let currentSettings = settings({ timezone: 'UTC', intervals: savedHours(), notice: 'Old notice' });
+  operationResponses(() => writes('PATCH').length === 1 ? rejection(412, 'REVISION_CONFLICT')
+    : response({ ...currentSettings, enabled: true, restaurant_revision: 12 }), { currentSettings: () => currentSettings });
+  const h = operationHarness(); await h.settle(); h.click('Edit guest notice'); h.change('-notice', 'My draft');
+  const staleToggle = acceptanceToggle(h).props.onChange;
+  toggleAcceptance(h, true); await h.settle();
+  assert.match(h.text(), /Restaurant settings changed elsewhere/);
+  assert.equal(acceptanceToggle(h).props.checked, false); assert.equal(acceptanceToggle(h).props.disabled, true);
+  assert.equal(h.elements(node => node.props.className === 'rs-attempt').length, 0); assert.deepEqual(h.saved, []);
+  staleToggle({ target: { checked: true } }); h.commit(); await h.settle(); assert.equal(writes('PATCH').length, 1);
+  currentSettings = { ...currentSettings, restaurant_revision: 11, notice: 'Latest saved notice' };
+  h.click('Refresh settings'); await h.settle(); assert.equal(writes('PATCH').length, 1);
+  toggleAcceptance(h, true); await h.settle();
+  assert.deepEqual(JSON.parse(writes('PATCH')[1].options.body), { enabled: true, notice: 'Latest saved notice', expected_revision: 11 });
+  assert.equal(h.elements(node => node.type === 'textarea')[0].props.value, 'My draft');
+});
+
+test('hooks：开关结果未知时不自动重试，必须显式核查；放弃追踪保留说明草稿并要求刷新', async () => {
+  let currentSettings = settings({ timezone: 'UTC', intervals: savedHours(), notice: 'Saved notice' });
+  operationResponses(() => Promise.reject(new TypeError('夹具 PATCH 未知')), { currentSettings: () => currentSettings });
+  const h = operationHarness(); await h.settle(); h.click('Edit guest notice'); h.change('-notice', 'My draft');
+  toggleAcceptance(h, true); await h.settle();
+  const original = frozenRequest(h);
+  assert.deepEqual(original.body, { enabled: true, notice: 'Saved notice', expected_revision: 7 });
+  assert.equal(acceptanceToggle(h).props.checked, false); assert.equal(acceptanceToggle(h).props.disabled, true);
+  assert.deepEqual(h.saved, []);
+  h.setProps({ active: false }); h.setProps({ active: true }); await h.settle();
+  assert.equal(writes('PATCH').length, 1); assert.equal(calls.filter(call => call.url === `${BASE}/settings` && call.options.method === 'GET').length, 1);
+  currentSettings = { ...currentSettings, enabled: true, restaurant_revision: 8 };
+  h.click('Refresh to verify'); await h.settle();
+  assert.match(h.text(), /Guest requests are currently enabled.*tracking is still retained/);
+  assert.deepEqual(frozenRequest(h), original); assert.equal(writes('PATCH').length, 1); assert.deepEqual(h.saved, []);
+  h.click('Abandon tracking…'); h.click('Abandon request tracking');
+  assert.equal(acceptanceToggle(h).props.disabled, true);
+  assert.equal(h.elements(node => node.type === 'textarea')[0].props.value, 'My draft');
+  h.click('Refresh settings'); await h.settle(); assert.equal(acceptanceToggle(h).props.disabled, false);
+  assert.equal(writes('PATCH').length, 1);
 });
 
 for (const privacy_notice_version of ['reservation-privacy-v1', null, '']) test(`hooks：ReservationSettingsPanel 隐私版本 ${JSON.stringify(privacy_notice_version)} 无输入、可开启且 PATCH 不发送版本`, async () => {
-  const currentSettings = settings({ privacy_notice_version, timezone: 'UTC', intervals: [
-    { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
-  ] });
+  const currentSettings = settings({ privacy_notice_version, timezone: 'UTC', intervals: savedHours() });
   operationResponses(() => response({ ...currentSettings, enabled: true, notice: 'Fixture notice', restaurant_revision: 8 }), { currentSettings });
   const h = hooksHarness('ReservationSettingsPanel.tsx', { restaurantId: RID, active: true }, { select: exports => exports.ReservationSettingsPanel });
   await h.settle();
@@ -1232,11 +1316,9 @@ for (const privacy_notice_version of ['reservation-privacy-v1', null, '']) test(
 
 for (const [label, overrides, message] of [
   ['缺时区', { timezone: null }, /时区/],
-  ['无允许申请营业段', { intervals: [{ weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: false }] }, /至少一个“允许申请”的营业段/],
+  ['缺营业时段', { intervals: [] }, /至少一个已保存的营业时段/],
 ]) test(`hooks：ReservationSettingsPanel ${label}仍阻止开启，但不阻止停订`, async () => {
-  const currentSettings = settings({ timezone: 'UTC', intervals: [
-    { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
-  ], ...overrides });
+  const currentSettings = settings({ timezone: 'UTC', intervals: savedHours(), ...overrides });
   operationResponses(() => response({ ...currentSettings, restaurant_revision: 8 }), { currentSettings });
   const h = hooksHarness('ReservationSettingsPanel.tsx', { restaurantId: RID, active: true }, { select: exports => exports.ReservationSettingsPanel });
   await h.settle();
@@ -1599,24 +1681,19 @@ test('Dashboard：真实 settings PATCH 成功经 onSettingsSaved 更新所选�
   onlyResponse(restaurantList()); const h = dashboardHarness({ mode: 'reservations', routePath: '/app/reservations' });
   await h.settle(); openRestaurant(h);
   const page = childComponent(h, 'ReservationsPage'), untouched = cachedRestaurants(h).items[1];
-  const currentSettings = settings({ timezone: 'UTC', intervals: [
-    { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
-  ] });
+  const currentSettings = settings({ timezone: 'UTC', intervals: savedHours() });
   const saved = { ...currentSettings, restaurant_revision: 8, enabled: true };
   operationResponses(() => response(saved), { currentSettings });
   const child = hooksHarness('ReservationsPage.tsx', page.props); await child.settle();
-  child.click('Refresh settings'); await child.settle(); child.click('Edit request settings');
-  const checkbox = child.elements(node => node.type === 'input' && node.props.type === 'checkbox');
-  assert.equal(checkbox.length, 1); assert.equal(checkbox[0].props.checked, false);
-  checkbox[0].props.onChange({ target: { checked: true } }); child.commit(); h.commit();
+  assert.equal(acceptanceToggle(child).props.checked, false);
+  toggleAcceptance(child, true); h.commit();
   assert.equal(h.dirtyChanges.at(-1), true);
-  child.click('Review settings save'); await child.settle();
-  child.click('Yes, save request settings'); await child.settle(); h.commit();
+  await child.settle(); h.commit();
   assert.equal(writes('PATCH').length, 1); assert.deepEqual(h.busyChanges, [true, false]);
   const write = writes('PATCH')[0];
   assert.equal(write.url, `${BASE}/settings`);
   checkTransport(write, 'PATCH', { enabled: true, notice: null, expected_revision: 7 }, write.options.headers.get('Idempotency-Key'));
-  assert.match(child.text(), /Reservation settings saved/);
+  assert.match(child.text(), /Guest reservation requests are enabled/);
   assert.equal(cachedRestaurants(h).items[0].revision, 8);
   assert.equal(cachedRestaurants(h).items[0].reservation_enabled, true);
   assert.equal(cachedRestaurants(h).items[1], untouched);
@@ -1895,6 +1972,34 @@ test('RestaurantWorkspace：真实 GET 的强 X-Resource-ETag + 弱 HTTP 打开�
   ]);
   calls.forEach(call => checkTransport(call, 'GET'));
   assert.equal(writes().length, 0); assert.equal(writes('PUT').length, 0); assert.equal(writes('PATCH').length, 0);
+});
+
+test('旧版营业时间不显示逐段预约开关，编辑保留原值且新增行发送 false', async () => {
+  const old = { ...savedHours()[0], accepts_requests: true, sort_order: 4 };
+  const next = [{ ...old, opens_at_local: '11:00' }, { ...old, opens_at_local: '08:00', closes_at_local: '10:00', accepts_requests: false, sort_order: 1 }];
+  const url = `/api/v1/restaurants/${RID}`, tag = value => `"restaurant-${RID}-v${value}"`;
+  let revision = 7;
+  const hours = () => ({ restaurant_id: RID, restaurant_revision: revision, timezone: 'UTC', intervals: revision === 7 ? [old] : next });
+  const headers = () => ({ 'X-Resource-ETag': tag(revision) });
+  fakeFetch(call => {
+    if (call.url === url && call.options.method === 'GET') return response(restaurant({ timezone: 'UTC', revision }), 200, headers());
+    assert.equal(call.url, `${url}/opening-hours`);
+    if (call.options.method === 'PUT') {
+      assert.equal(call.options.headers.get('If-Match'), tag(7));
+      assert.deepEqual(JSON.parse(call.options.body), { intervals: next }); revision = 8;
+    } else assert.equal(call.options.method, 'GET');
+    return response(hours(), 200, headers());
+  });
+  const h = resourceWorkspaceHarness(); await h.settle(); h.click('周营业时间');
+  assert.equal(h.elements(node => node.type === 'input' && node.props.type === 'checkbox').length, 0);
+  const setTime = (index, value) => { h.elements(node => node.type === 'input' && node.props.type === 'time')[index].props.onChange({ target: { value } }); h.commit(); };
+  setTime(0, '11:00'); h.click('添加营业时段'); setTime(2, '08:00'); setTime(3, '10:00');
+  assert.equal(h.button('保存周营业时间').props.disabled, false);
+  h.submit(); await h.settle();
+  assert.equal(writes('PUT').length, 1);
+  assert.equal(h.button('保存周营业时间').props.disabled, true);
+  const snapshot = h.slots.find(slot => slot.kind === 'state' && slot.value?.restaurant?.etag).value;
+  assert.equal(snapshot.restaurant.etag, tag(8)); assert.deepEqual(snapshot.hours.data.intervals, next);
 });
 
 for (const invalidRead of ['restaurant', 'hours']) test(`RestaurantWorkspace：${invalidRead} GET 非法自定义不能回退强 HTTP，错误阻止编辑及 PUT`, async () => {

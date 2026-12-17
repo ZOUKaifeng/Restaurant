@@ -246,6 +246,24 @@ for (const block of ['hours', 'menu']) test(`Info人工${block}编辑立即报�
   assert.ok(h.elements(n => n.type === 'input' && n.props.value === (block === 'hours' ? '11:00' : 'Local dish')).length);
   assert.ok(h.elements(n => n.type === 'fieldset').every(n => n.props.disabled)); assert.equal(writes().length, 0);
 });
+test('Info 保存营业时间时保留原兼容值，新时段使用 false，界面不展示逐段预约开关', async () => {
+  const old = { weekday: 1, opens_at_local: '10:00', closes_at_local: '20:00', closes_day_offset: 0, accepts_requests: true, sort_order: 0 };
+  const initial = snapshot({ intervals: [old] }), h = info(initial);
+  assert.doesNotMatch(h.text(), /Accept reservation requests/);
+  const setTime = (index, value) => { h.elements(n => n.type === 'input' && n.props.type === 'time')[index].props.onChange({ target: { value } }); h.commit(); };
+  setTime(0, '11:00'); h.click('Add interval'); setTime(2, '08:00'); setTime(3, '10:00');
+  const intervals = [{ ...old, opens_at_local: '11:00' }, { ...old, opens_at_local: '08:00', closes_at_local: '10:00', accepts_requests: false, sort_order: 1 }];
+  responder = (url, options) => {
+    assert.equal(url, `${BASE}/opening-hours`); assert.equal(options.method, 'PUT');
+    assert.equal(options.headers.get('If-Match'), initial.hours.etag);
+    assert.deepEqual(JSON.parse(options.body), { intervals });
+    const saved = snapshot({ profile: { revision: 8 }, intervals }).hours;
+    return json(saved.data, 200, { 'X-Resource-ETag': saved.etag });
+  };
+  assert.equal(h.button('Save hours').props.disabled, false);
+  h.elements(n => n.type === 'form')[1].props.onSubmit({ preventDefault() {} }); h.commit(); await h.settle();
+  assert.equal(writes().length, 1); assert.deepEqual(h.conflicts, []);
+});
 test('Info干净采用后首次人工保存提交新强ETag和用户修改，而非旧资料', async () => {
   const h = info(); const fresh = snapshot({ profile: { name: 'Maple', revision: 8 } }); h.setProps({ snapshot: fresh });
   h.change('agent-description', 'Local description');

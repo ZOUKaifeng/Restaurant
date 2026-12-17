@@ -789,7 +789,9 @@ test('真实 Publish review→Confirm：发送 current hash/checksum，回执后
 test('人工核对菜单与营业段添加删除边界：不丢原备注警告，稳定分配sort_order', () => {
   const data = load('WebsiteContentPanel.tsx').contentDraft(canonical()), edits = [];
   const h = hooksHarness('WebsiteContentPanel.tsx', { draft: data, disabled: false, menuReview: false, menuNeedsReview: false, onChange: d => edits.push(d), onMenuReview() {}, onSave() {}, onDiscard() {}, dirty: false, saving: false });
-  h.click('Add hours'); let next = edits.at(-1); assert.equal(next.opening_hours[1].sort_order, 0); assert.equal(next.opening_hours[0].sort_order, 4); assert.equal(next.opening_hours[0].accepts_requests, true);
+  assert.doesNotMatch(h.text(), /Reservation rules are preserved/);
+  h.click('Add hours'); let next = edits.at(-1); assert.equal(next.opening_hours[1].sort_order, 0); assert.equal(next.opening_hours[0].sort_order, 4);
+  assert.deepEqual(next.opening_hours.map(hour => hour.accepts_requests), [true, false]);
   h.setProps({ draft: next }); h.click('Add item'); next = edits.at(-1); assert.equal(next.menu.categories[0].items[0].review_note, '核对过敏原'); assert.deepEqual(next.menu.warnings, ['原菜单价格须核对']);
   const bounded = structuredClone(next); bounded.menu.categories[0].items = Array.from({ length: 80 }, () => ({ name: 'Item', description: null, price_text: '$1', review_note: null }));
   h.setProps({ draft: bounded }); assert.equal(h.button('Add item').props.disabled, true); assert.equal(h.button('Add category').props.disabled, true);

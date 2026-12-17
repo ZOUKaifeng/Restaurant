@@ -208,7 +208,6 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
         <label>Opens<input type="time" required value={row.opens_at_local} onChange={e => changeRows(rows.map((r, i) => i === index ? { ...r, opens_at_local: e.target.value } : r))} /></label>
         <label>Closes<input type="time" required value={row.closes_at_local} onChange={e => changeRows(rows.map((r, i) => i === index ? { ...r, closes_at_local: e.target.value } : r))} /></label>
         <label>Ends<select value={row.closes_day_offset} onChange={e => changeRows(rows.map((r, i) => i === index ? { ...r, closes_day_offset: Number(e.target.value) as 0 | 1 } : r))}><option value={0}>Same day</option><option value={1}>Next day</option></select></label>
-        <label><input type="checkbox" checked={row.accepts_requests} onChange={e => changeRows(rows.map((r, i) => i === index ? { ...r, accepts_requests: e.target.checked } : r))} />Accept reservation requests (rule only)</label>
         <button type="button" onClick={() => changeRows(rows.filter((_, i) => i !== index))}>Remove interval</button>
       </div>)}
       <button type="button" disabled={rows.length >= 21} onClick={() => changeRows([...rows, { weekday: 1, opens_at_local: '', closes_at_local: '', closes_day_offset: 0, accepts_requests: false, sort_order: rows.length }])}>Add interval</button>

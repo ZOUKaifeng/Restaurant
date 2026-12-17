@@ -18,9 +18,7 @@ type FilterDraft = { status: ReservationStatus | ''; from: string; to: string };
 type ActionDraft = {
   action: Action; targetId: string; reference: string; revision: number; reason: string; reviewed: boolean;
 };
-type SettingsDraft = {
-  enabled: boolean; notice: string; revision: number; reviewed: boolean;
-};
+type SettingsDraft = { notice: string; revision: number; reviewed: boolean };
 type Attempt = Readonly<{
   kind: 'decision'; restaurantId: string; targetId: string; reference: string;
   key: string; body: Readonly<ReservationDecisionInput>;
@@ -28,7 +26,7 @@ type Attempt = Readonly<{
   kind: 'cancel'; restaurantId: string; targetId: string; reference: string;
   key: string; body: Readonly<ReservationCancelInput>;
 }> | Readonly<{
-  kind: 'settings'; restaurantId: string; key: string; body: Readonly<ReservationSettingsInput>;
+  kind: 'settings'; source: 'toggle' | 'notice'; restaurantId: string; key: string; body: Readonly<ReservationSettingsInput>;
 }>;
 type Flight = { controller: AbortController; epoch: number };
 type ReadSlot = 'list' | 'detail' | 'settings';
@@ -50,10 +48,13 @@ function reasonError(draft: ActionDraft): string | null {
   if (Array.from(draft.reason.trim()).length > 500) return 'Use no more than 500 characters for the reason.';
   return null;
 }
-function settingsDraftError(draft: SettingsDraft, settings: ReservationSettings): string | null {
-  if (Array.from(draft.notice.trim()).length > 2000) return 'Use no more than 2,000 characters for the notice.';
-  if (draft.enabled && !settings.timezone) return 'Set a timezone in restaurant details before enabling requests.';
-  if (draft.enabled && !settings.intervals.some(interval => interval.accepts_requests)) return 'At least one opening-hours interval must accept requests.';
+function noticeError(draft: SettingsDraft): string | null {
+  return Array.from(draft.notice.trim()).length > 2000 ? 'Use no more than 2,000 characters for the notice.' : null;
+}
+function enableBlock(settings: ReservationSettings): string | null {
+  if (settings.enabled) return null;
+  if (!settings.timezone) return 'Set a timezone in restaurant details before enabling requests.';
+  if (!settings.intervals.length) return 'Save at least one opening-hours interval before enabling requests.';
   return null;
 }
 
@@ -207,6 +208,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     }
   }
   async function loadSettings(): Promise<ReservationSettings | null> {
+    if (writeFlight.current) return null;
     const flight = startRead('settings');
     if (!flight) return null;
     settingsFresh.current = false; setSettingsStale(true); setSettingsLoading(true); setSettingsError(null);
@@ -255,10 +257,12 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
-    if (active) { epoch.current += 1; resetPages(); void loadList(); reportDirty(); }
-    else pause();
+    if (active) {
+      epoch.current += 1; resetPages(); void loadList(); reportDirty();
+      if (!attemptRef.current) void loadSettings();
+    } else pause();
     return () => { pause(); };
-    // 恢复只重读列表，不覆盖未保存草稿，也不自动重放写请求。
+    // 未知写入结果需要手动核查；重新激活页面不会重放写请求。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, restaurantId]);
 
@@ -329,11 +333,21 @@ export default function ReservationsPage(props: ReservationsPageProps) {
       : Object.freeze({ ...common, kind: 'decision', body: Object.freeze({ ...body, decision: draft.action }) });
     putAttempt(next); void sendAttempt(next);
   }
+  function saveSettings(source: 'toggle' | 'notice', input: ReservationSettingsInput) {
+    const next: Attempt = Object.freeze({ kind: 'settings', source, restaurantId: propsRef.current.restaurantId, key: crypto.randomUUID(), body: Object.freeze(input) });
+    putAttempt(next); void sendAttempt(next);
+  }
+  function toggleRequests(enabled: boolean) {
+    const current = settingsRef.current;
+    if (!canRead() || propsRef.current.busy || writeFlight.current || attemptRef.current || !settingsFresh.current ||
+        !current || current.enabled === enabled || enableBlock(current)) return;
+    saveSettings('toggle', { enabled, notice: current.notice, expected_revision: current.restaurant_revision });
+  }
   function editSettings() {
     const current = settingsRef.current;
     if (!canRead() || propsRef.current.busy || writeFlight.current || attemptRef.current || settingsDraftRef.current || !settingsFresh.current || !current) return;
     setWriteError(null); setMessage(null);
-    putSettingsDraft({ enabled: current.enabled, notice: current.notice ?? '', revision: current.restaurant_revision, reviewed: false });
+    putSettingsDraft({ notice: current.notice ?? '', revision: current.restaurant_revision, reviewed: false });
   }
   async function reviewSettings() {
     const draft = settingsDraftRef.current;
@@ -341,7 +355,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     setWriteError(null);
     const current = await loadSettings();
     if (!canRead() || settingsDraftRef.current !== draft || !current || attemptRef.current || writeFlight.current) return;
-    const invalid = settingsDraftError(draft, current);
+    const invalid = noticeError(draft);
     if (invalid) { setWriteError(invalid); return; }
     if (draft.revision !== current.restaurant_revision) {
       setWriteError('The shared restaurant revision changed. Review the refreshed settings and explicitly use that revision before saving.'); return;
@@ -357,10 +371,8 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   function confirmSettings() {
     const draft = settingsDraftRef.current, current = settingsRef.current;
     if (!canRead() || propsRef.current.busy || !draft?.reviewed || !current || !settingsFresh.current || attemptRef.current || writeFlight.current ||
-        draft.revision !== current.restaurant_revision || settingsDraftError(draft, current)) return;
-    const body = Object.freeze({ enabled: draft.enabled, notice: draft.notice.trim() || null, expected_revision: draft.revision });
-    const next: Attempt = Object.freeze({ kind: 'settings', restaurantId: propsRef.current.restaurantId, key: crypto.randomUUID(), body });
-    putAttempt(next); void sendAttempt(next);
+        draft.revision !== current.restaurant_revision || noticeError(draft)) return;
+    saveSettings('notice', { enabled: current.enabled, notice: draft.notice.trim() || null, expected_revision: current.restaurant_revision });
   }
   async function sendAttempt(target: Attempt) {
     if (!canRead() || propsRef.current.busy || writeFlight.current || attemptRef.current !== target || target.restaurantId !== propsRef.current.restaurantId) return;
@@ -376,7 +388,9 @@ export default function ReservationsPage(props: ReservationsPageProps) {
         if (!isCurrent()) return;
         settingsRef.current = result; settingsFresh.current = true; setSettings(result); setSettingsStale(false);
         propsRef.current.onSettingsSaved?.(result);
-        putSettingsDraft(null); setMessage('Reservation settings saved.');
+        if (target.source === 'notice') putSettingsDraft(null);
+        else if (settingsDraftRef.current?.reviewed) putSettingsDraft({ ...settingsDraftRef.current, reviewed: false });
+        setMessage(target.source === 'notice' ? 'Guest notice saved.' : `Guest reservation requests are ${result.enabled ? 'enabled' : 'disabled'}.`);
       } else {
         if (target.kind === 'decision') await reservationsClient.decide(target.restaurantId, target.targetId, target.body, target.key, flight.controller.signal);
         else await reservationsClient.cancel(target.restaurantId, target.targetId, target.body, target.key, flight.controller.signal);
@@ -388,8 +402,9 @@ export default function ReservationsPage(props: ReservationsPageProps) {
       resetPages(); void loadList();
     } catch (error) {
       if (!isCurrent()) return;
-      const explanation = reservationErrorMessage(error);
-      setWriteError(explanation);
+      setWriteError(target.kind === 'settings' && target.source === 'toggle' && error instanceof ApiError && error.status === 412
+        ? 'Restaurant settings changed elsewhere. Refresh settings before changing whether you accept requests.'
+        : reservationErrorMessage(error));
       if (error instanceof ApiError && error.status >= 400 && error.status < 500 && !uncertainAttempts.current.has(target)) {
         putAttempt(null); setAttemptMessage(null);
         if (target.kind === 'settings') {
@@ -415,7 +430,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     if (target.kind === 'settings') {
       const result = await loadSettings();
       if (!result || !canRead() || epoch.current !== verificationEpoch || attemptRef.current !== target) return;
-      setAttemptMessage(`Current shared restaurant revision: ${result.restaurant_revision}. Compare it with request revision ${target.body.expected_revision}. A matching value does not prove which request changed it; tracking is still retained.`);
+      setAttemptMessage(`Guest requests are currently ${result.enabled ? 'enabled' : 'disabled'}. Current shared restaurant revision: ${result.restaurant_revision}. Compare it with request revision ${target.body.expected_revision}. A matching value does not prove which request changed it; tracking is still retained.`);
     } else {
       const result = await loadDetail(target.targetId);
       if (!result || !canRead() || epoch.current !== verificationEpoch || attemptRef.current !== target) return;
@@ -426,8 +441,12 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   function abandonAttempt() {
     const target = attemptRef.current;
     if (!canRead() || !target || writeFlight.current || !abandonReview) return;
-    if (target.kind === 'settings') { putSettingsDraft(null); settingsFresh.current = false; setSettingsStale(true); }
-    else { putAction(null); detailFresh.current = false; setDetailStale(true); }
+    if (target.kind === 'settings') {
+      if (target.source === 'notice') putSettingsDraft(null);
+      else if (settingsDraftRef.current?.reviewed) putSettingsDraft({ ...settingsDraftRef.current, reviewed: false });
+      reads.current.settings?.controller.abort(); delete reads.current.settings; setSettingsLoading(false);
+      settingsFresh.current = false; setSettingsStale(true);
+    } else { putAction(null); detailFresh.current = false; setDetailStale(true); }
     putAttempt(null); setAttemptMessage(null); setAbandonReview(false); setWriteError(null);
     setMessage('Request tracking discarded. This does not undo a server-side change. Refresh before starting another operation.');
   }
@@ -436,6 +455,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   const selectionDisabled = readDisabled || !!attempt || !!actionDraft;
   const actionMismatch = !!(actionDraft && detail && (actionDraft.targetId !== detail.reservation.id || actionDraft.revision !== detail.reservation.revision || !actionAllowed(detail.reservation.status, actionDraft.action)));
   const settingsMismatch = !!(settingsDraft && settings && settingsDraft.revision !== settings.restaurant_revision);
+  const enableBlocked = settings && !settingsStale ? enableBlock(settings) : null;
   const filterChanged = filters.status !== (applied.status ?? '') || filters.from !== (applied.from ?? '') || filters.to !== (applied.to ?? '');
 
   return <section className="ops-page rs-page" aria-label="Reservations">
@@ -443,7 +463,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
       <p>Review requests, stay in touch, and make every decision deliberately.</p></div>
       <button className="rs-button" type="button" disabled={readDisabled || listLoading} onClick={refreshList}>Refresh requests</button>
     </header>
-    {!active && <div className="rs-notice" role="status">This page is paused. Drafts and unverified requests remain in memory; no writes will be replayed. Once your session is active, only the request list refreshes automatically.</div>}
+    {!active && <div className="rs-notice" role="status">This page is paused. Drafts and unverified requests remain in memory; no writes will be replayed. Unverified requests must be checked manually.</div>}
     {message && <p className="rs-notice" role="status">{message}</p>}
     {writeError && <p className="rs-error" role="alert">{writeError}</p>}
     {attempt && <section className="rs-attempt" aria-labelledby={`${fieldId}-attempt`}>
@@ -460,6 +480,14 @@ export default function ReservationsPage(props: ReservationsPageProps) {
         <div className="rs-buttons"><button className="rs-button rs-button-primary" type="button" disabled={readDisabled} onClick={abandonAttempt}>Abandon request tracking</button>
           <button className="rs-button" type="button" disabled={readDisabled} onClick={() => setAbandonReview(false)}>Keep tracking</button></div></div>}
     </section>}
+    <section className="rs-availability" aria-label="Reservation request availability" aria-busy={settingsLoading}>
+      <div className="rs-section-heading"><label className="rs-checkbox"><input type="checkbox" checked={settings?.enabled ?? false}
+        disabled={editDisabled || settingsLoading || settingsStale || !settings || !!enableBlocked} aria-describedby={`${fieldId}-availability`}
+        onChange={event => toggleRequests(event.target.checked)} />Accept guest reservation requests</label>
+        <button className="rs-button" type="button" disabled={readDisabled || settingsLoading || !!attempt} onClick={() => { if (!attemptRef.current) void loadSettings(); }}>Refresh settings</button></div>
+      <p id={`${fieldId}-availability`} className="rs-muted" role="status">{settingsLoading ? 'Loading current settings…' : settingsStale ? 'Refresh settings before making a change.' : enableBlocked || (settings?.enabled ? 'Requests are enabled.' : 'Requests are disabled.')}</p>
+      {settingsError && <p className="rs-error" role="alert">{settingsError}</p>}
+    </section>
     <form className="rs-filters" onSubmit={event => { event.preventDefault(); applyFilters(); }}>
       <label htmlFor={`${fieldId}-status`}>Status<select id={`${fieldId}-status`} value={filters.status} disabled={readDisabled}
         onChange={event => setFilters({ ...filters, status: event.target.value as FilterDraft['status'] })}>
@@ -511,33 +539,27 @@ export default function ReservationsPage(props: ReservationsPageProps) {
         </section>}
       </section>
     </div>
-    <details className="rs-settings" onToggle={event => {
-      if (event.currentTarget.open && !settingsRef.current && !reads.current.settings && canRead() && !writeFlight.current) void loadSettings();
-    }}><summary><span>Reservation request settings</span><span className="rs-muted">Availability & guest notice</span></summary>
-      <div className="rs-settings-body"><div className="rs-section-heading"><h2>Request settings</h2><button className="rs-button" type="button" disabled={readDisabled || settingsLoading} onClick={() => void loadSettings()}>Refresh settings</button></div>
-        <p className="rs-muted">These settings share the restaurant revision with restaurant details and opening hours. Timezone and hours are managed on those pages.</p>
-        {settingsLoading && <p className="rs-loading" role="status">Loading current settings…</p>}
-        {settingsError && <p className="rs-error" role="alert">{settingsError}</p>}
-        {settings && <><dl className="rs-settings-meta"><div><dt>Guest requests</dt><dd>{settings.enabled ? 'Enabled' : 'Disabled'}</dd></div><div><dt>Timezone</dt><dd>{settings.timezone ?? 'Not configured'}</dd></div>
+    <details className="rs-settings"><summary><span>Guest notice (optional)</span></summary>
+      <div className="rs-settings-body">
+        {settings && <><dl className="rs-settings-meta"><div><dt>Timezone</dt><dd>{settings.timezone ?? 'Not configured'}</dd></div>
           <div><dt>Restaurant revision</dt><dd>{settings.restaurant_revision}</dd></div></dl>
-          <section className="rs-note"><h4>Guest notice</h4><p>{settings.notice || 'No notice configured.'}</p></section>
-          <details className="rs-hours"><summary>Opening-hours request availability</summary>
-            {settings.intervals.length ? <ul>{settings.intervals.map((interval, index) => <li key={index}><span>{weekdays[interval.weekday - 1]} · {interval.opens_at_local}–{interval.closes_at_local}{interval.closes_day_offset ? ' (next day)' : ''}</span><span>{interval.accepts_requests ? 'Accepts requests' : 'Does not accept requests'}</span></li>)}</ul> : <p>No opening hours configured.</p>}
+          <section className="rs-note"><h4>Saved guest notice</h4><p>{settings.notice || 'No notice configured.'}</p></section>
+          <details className="rs-hours"><summary>Saved opening hours</summary>
+            {settings.intervals.length ? <ul>{settings.intervals.map((interval, index) => <li key={index}>{weekdays[interval.weekday - 1]} · {interval.opens_at_local}–{interval.closes_at_local}{interval.closes_day_offset ? ' (next day)' : ''}</li>)}</ul> : <p>No opening hours configured.</p>}
           </details>
           {settingsStale && <p className="rs-notice">Refresh settings before editing or reviewing a save.</p>}
-          {!settingsDraft && <button className="rs-button" type="button" disabled={editDisabled || settingsLoading || settingsStale} onClick={editSettings}>Edit request settings</button>}
+          {!settingsDraft && <button className="rs-button" type="button" disabled={editDisabled || settingsLoading || settingsStale} onClick={editSettings}>Edit guest notice</button>}
         </>}
-        {settingsDraft && <section className="rs-editor"><h3>Edit request settings</h3>
-          <label className="rs-checkbox"><input type="checkbox" checked={settingsDraft.enabled} disabled={editDisabled || settingsLoading || settingsDraft.reviewed} onChange={event => putSettingsDraft({ ...settingsDraft, enabled: event.target.checked, reviewed: false })} />Accept guest reservation requests</label>
+        {settingsDraft && <section className="rs-editor"><h3>Edit guest notice</h3>
           <label htmlFor={`${fieldId}-notice`}>Guest notice<textarea id={`${fieldId}-notice`} rows={4} value={settingsDraft.notice} disabled={editDisabled || settingsLoading || settingsDraft.reviewed} onChange={event => putSettingsDraft({ ...settingsDraft, notice: event.target.value, reviewed: false })} /></label>
-          <p className="rs-muted">Up to 2,000 characters. Saving an empty notice removes it.</p>
+          <p className="rs-muted">Up to 2,000 characters. Saving an empty notice removes it. Changing request acceptance does not save this draft.</p>
           {settingsMismatch && <div className="rs-notice"><p>Your draft uses restaurant revision {settingsDraft.revision}; refreshed settings use {settings?.restaurant_revision}. Your edits have been kept.</p>
             <button className="rs-button" type="button" disabled={editDisabled || settingsLoading || settingsStale} onClick={useSettingsRevision}>Use refreshed revision, keep draft</button></div>}
-          {settingsDraft.reviewed && <div className="rs-confirmation"><h4>Save these settings?</h4><p>Requests will be {settingsDraft.enabled ? 'enabled' : 'disabled'}. Restaurant revision {settingsDraft.revision} will be used.</p>
-            <div className="rs-buttons"><button className="rs-button rs-button-primary" type="button" disabled={editDisabled || settingsLoading || settingsStale || settingsMismatch} onClick={confirmSettings}>Yes, save request settings</button>
+          {settingsDraft.reviewed && <div className="rs-confirmation"><h4>Save this guest notice?</h4><p>Request acceptance will not change. Restaurant revision {settingsDraft.revision} will be used.</p>
+            <div className="rs-buttons"><button className="rs-button rs-button-primary" type="button" disabled={editDisabled || settingsLoading || settingsStale || settingsMismatch} onClick={confirmSettings}>Yes, save guest notice</button>
               <button className="rs-button" type="button" disabled={editDisabled || settingsLoading} onClick={() => putSettingsDraft({ ...settingsDraft, reviewed: false })}>Back to editing</button></div></div>}
-          <div className="rs-buttons">{!settingsDraft.reviewed && <button className="rs-button rs-button-primary" type="button" disabled={editDisabled || settingsLoading || settingsMismatch} onClick={() => void reviewSettings()}>Review settings save</button>}
-            <button className="rs-button rs-button-text" type="button" disabled={editDisabled || settingsLoading} onClick={() => { putSettingsDraft(null); setWriteError(null); }}>Discard settings draft</button></div>
+          <div className="rs-buttons">{!settingsDraft.reviewed && <button className="rs-button rs-button-primary" type="button" disabled={editDisabled || settingsLoading || settingsMismatch} onClick={() => void reviewSettings()}>Review guest notice</button>}
+            <button className="rs-button rs-button-text" type="button" disabled={editDisabled || settingsLoading} onClick={() => { putSettingsDraft(null); setWriteError(null); }}>Discard guest notice draft</button></div>
         </section>}
       </div>
     </details>

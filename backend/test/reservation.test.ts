@@ -88,11 +88,11 @@ async function publishFixture(rid: string, slug: string): Promise<void> {
   await owner.query(`INSERT INTO website_publications(restaurant_id,revision,published_version_id,slug,deployment_mode)
     VALUES($1,1,$2,$3,'local')`, [rid, vid, slug]);
 }
-async function addHours(rid: string, opens = '10:00', closes = '22:00', accepts = true): Promise<void> {
+async function addHours(rid: string, opens = '10:00', closes = '22:00', accepts = true, sortOrder = 0): Promise<void> {
   for (let weekday = 1; weekday <= 7; weekday += 1) {
     await owner.query(`INSERT INTO opening_hours(id,restaurant_id,weekday,opens_at_local,closes_at_local,
-      closes_day_offset,accepts_requests,sort_order) VALUES($1,$2,$3,$4,$5,0,$6,0)`,
-    [id('hours'), rid, weekday, opens, closes, accepts]);
+      closes_day_offset,accepts_requests,sort_order) VALUES($1,$2,$3,$4,$5,0,$6,$7)`,
+    [id('hours'), rid, weekday, opens, closes, accepts, sortOrder]);
   }
 }
 async function shop(actorValue: Actor, name: string): Promise<Shop> {
@@ -120,7 +120,7 @@ async function submit(slug: string, payload: Record<string, unknown>, key = id('
   return { response, key };
 }
 
-test('新店默认开启不自动发布，无营业段或无接受段仍拒绝预约', async () => {
+test('新店默认开启不自动发布，只按已保存的营业时段接收待确认请求', async () => {
   const operator = await actor(`enabled-default-${randomUUID()}@example.com`);
   const rid = await createRestaurant(operator, 'Enabled Defaults Shop');
   const restaurant = await request('GET', `/restaurants/${rid}`, operator);
@@ -135,44 +135,77 @@ test('新店默认开启不自动发布，无营业段或无接受段仍拒绝�
   assert.deepEqual(settings.intervals, []);
   assert.equal((await owner.query('SELECT privacy_notice_version FROM restaurants WHERE id=$1', [rid])).rows[0].privacy_notice_version, null);
   assert.equal((await owner.query('SELECT count(*)::int AS n FROM website_publications WHERE restaurant_id=$1', [rid])).rows[0].n, 0);
+  const notice = 'Please call for large parties.';
+  const noticeSaved = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
+    { enabled: true, expected_revision: 1, notice });
+  assert.equal(noticeSaved.statusCode, 200, noticeSaved.body);
+  assert.equal(noticeSaved.json().notice, notice);
+  assert.equal(noticeSaved.json().enabled, true);
   const slug = `enabled-default-${randomUUID().replaceAll('-', '').slice(0, 20)}`;
   await owner.query("UPDATE restaurants SET timezone='America/New_York' WHERE id=$1", [rid]);
   const unpublished = await submit(slug, booking(slug));
   assert.equal(unpublished.response.statusCode, 404, unpublished.response.body);
   await publishFixture(rid, slug);
-  const noHours = await submit(slug, booking(slug));
+  const values = booking(slug);
+  const noHours = await submit(slug, values);
   assert.equal(noHours.response.statusCode, 422, noHours.response.body);
   assert.equal(noHours.response.json().code, 'RESERVATION_CLOSED');
-  await addHours(rid, '10:00', '22:00', false);
-  const noAcceptingHours = await submit(slug, booking(slug));
-  assert.equal(noAcceptingHours.response.statusCode, 422, noAcceptingHours.response.body);
-  assert.equal(noAcceptingHours.response.json().code, 'RESERVATION_CLOSED');
+  await addHours(rid, '10:00', '12:00', false);
+  await addHours(rid, '17:00', '22:00', false, 1);
+  for (const local_time of ['12:00', '15:00', '22:00']) {
+    const closed = await submit(slug, { ...values, local_time });
+    assert.equal(closed.response.statusCode, 422, closed.response.body);
+    assert.equal(closed.response.json().code, 'RESERVATION_CLOSED');
+  }
   assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservations WHERE restaurant_id=$1', [rid])).rows[0].n, 0);
+  for (const local_time of ['10:00', '17:00']) {
+    const created = await submit(slug, { ...values, local_time });
+    assert.equal(created.response.statusCode, 201, created.response.body);
+    assert.equal(created.response.json().reservation.status, 'pending');
+  }
 });
 
-test('订位设置：未开启、无接受段、revision冲突与跨店读取', async () => {
+test('订位总开关：须有营业时段，关闭不接受新请求且保留既有请求、精确重放和权限', async () => {
   const operator = await actor(`settings-${randomUUID()}@example.com`);
   const rid = await createRestaurant(operator, 'Settings Shop');
   await owner.query(`UPDATE restaurants SET reservation_enabled=false,timezone='America/New_York' WHERE id=$1`, [rid]);
   await owner.query(`UPDATE restaurants SET privacy_notice_version='privacy-v1' WHERE id=$1`, [rid]);
   const slug = `settings-${Date.now().toString(36)}`;
   await publishFixture(rid, slug);
-  const off = await submit(slug, booking(slug));
-  assert.equal(off.response.statusCode, 422);
-  assert.equal(off.response.json().code, 'RESERVATION_NOT_CONFIGURED');
   const noHours = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
     { enabled: true, privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION, expected_revision: 1 });
   assert.equal(noHours.statusCode, 422);
   assert.equal(noHours.json().code, 'NO_ACCEPTING_HOURS');
-  await addHours(rid);
+  await addHours(rid, '10:00', '22:00', false);
+  const values = booking(slug);
+  const off = await submit(slug, values);
+  assert.equal(off.response.statusCode, 422, off.response.body);
+  assert.equal(off.response.json().code, 'RESERVATION_NOT_CONFIGURED');
   const enabled = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
     { enabled: true, privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION, expected_revision: 1 });
   assert.equal(enabled.statusCode, 200, enabled.body);
   assert.equal(enabled.json().enabled, true);
   assert.equal(enabled.json().restaurant_revision, 2);
+  assert.deepEqual(enabled.json().intervals.map((interval: { accepts_requests: boolean }) => interval.accepts_requests), Array(7).fill(false));
+  const created = await submit(slug, values);
+  assert.equal(created.response.statusCode, 201, created.response.body);
+  assert.equal(created.response.json().reservation.status, 'pending');
   const stale = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
     { enabled: false, expected_revision: 1 });
   assert.equal(stale.statusCode, 412);
+  const disabled = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
+    { enabled: false, expected_revision: 2 });
+  assert.equal(disabled.statusCode, 200, disabled.body);
+  assert.equal(disabled.json().enabled, false);
+  const rejected = await submit(slug, values);
+  assert.equal(rejected.response.statusCode, 422, rejected.response.body);
+  assert.equal(rejected.response.json().code, 'RESERVATION_NOT_CONFIGURED');
+  const replay = await submit(slug, values, created.key);
+  assert.equal(replay.response.statusCode, 200, replay.response.body);
+  assert.equal(replay.response.headers['idempotency-replayed'], 'true');
+  assert.deepEqual(replay.response.json(), { reservation: created.response.json().reservation });
+  assert.deepEqual((await owner.query('SELECT status,revision FROM reservations WHERE restaurant_id=$1', [rid])).rows,
+    [{ status: 'pending', revision: 1 }]);
   const unauthenticated = await app.inject({ method: 'GET', url: `/api/v1/restaurants/${rid}/reservations/settings` });
   assert.equal(unauthenticated.statusCode, 401);
   const other = await actor(`settings-other-${randomUUID()}@example.com`);
@@ -194,12 +227,12 @@ test('平台隐私默认值：空旧列可开启，旧客户端字段仍校验�
   const read = await request('GET', `/restaurants/${rid}/reservations/settings`, operator);
   assert.equal(read.statusCode, 200, read.body);
   assert.equal(read.json().privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+  await addHours(rid);
   const noTimezone = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
     { enabled: true, expected_revision: 1 });
   assert.equal(noTimezone.statusCode, 422);
   assert.equal(noTimezone.json().code, 'TIMEZONE_REQUIRED');
   await owner.query("UPDATE restaurants SET timezone='America/New_York' WHERE id=$1", [rid]);
-  await addHours(rid);
   const enabled = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
     { enabled: true, expected_revision: 1 });
   assert.equal(enabled.statusCode, 200, enabled.body);

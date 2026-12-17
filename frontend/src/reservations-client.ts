@@ -294,7 +294,8 @@ export function reservationErrorMessage(error: unknown): string {
     REQUEST_TIMEOUT: 'The request timed out. A write may have completed; refresh to verify.',
     TIMEZONE_REQUIRED: 'Set a restaurant timezone in restaurant details before enabling requests.',
     PRIVACY_NOTICE_REQUIRED: 'Enter a privacy notice version before enabling requests.',
-    NO_ACCEPTING_HOURS: 'Mark at least one opening-hours interval as accepting requests before enabling.',
+    NO_ACCEPTING_HOURS: 'Requests could not be enabled. Check your saved opening hours.',
+    NO_OPENING_HOURS: 'Save at least one opening-hours interval before enabling requests.',
     RESTAURANT_UNAVAILABLE: 'This restaurant is not currently available for changes.',
   };
   if (error.status === 403) return 'This request was not authorized. Check your session and permissions; no automatic retry was made.';

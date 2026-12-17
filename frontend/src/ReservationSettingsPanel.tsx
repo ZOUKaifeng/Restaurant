@@ -58,10 +58,9 @@ export function ReservationSettingsPanel({ restaurantId, active }: { restaurantI
     }
   }
 
-  const accepts = settings?.intervals.some(interval => interval.accepts_requests) ?? false;
   const missing = enabled && settings ? [
     !settings.timezone ? '时区' : '',
-    !accepts ? '至少一个“允许申请”的营业段' : '',
+    !settings.intervals.length ? '至少一个已保存的营业时段' : '',
   ].filter(Boolean) : [];
   const heading = `reservation-settings-${restaurantId}`;
   return <section className="website-section" aria-labelledby={heading}>

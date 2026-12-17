@@ -291,16 +291,17 @@ Restaurant/
 
 ## 订位后端
 
+预约可用性只由一个商家开关控制：在 **Reservations** 点击 **Accept guest reservation requests** 直接保存。开启后使用已保存的餐厅时区和营业时间，不再逐段勾选。已有开启的餐厅也使用全部营业时段，停订的餐厅保持关闭。须已发布且有时区及营业时段才能在营业时间内接收新申请；不改历史申请或数据库结构。
+
 订位按“申请待商家确认”实现：**提交不等于有位**，不做自动容量、桌位或拼桌分配。008迁移新增 `reservations`、`reservation_events`、`reservation_access_tokens`，并扩展邮件队列、审计枚举与餐厅订位字段权限。
 
-- 商家：`GET/PATCH /api/v1/restaurants/:id/reservations/settings` 开启或停订、设置隐私说明版本；`GET /api/v1/restaurants/:id/reservations` 列表与详情；`POST .../:reservationId/decision` 确认或拒绝；`POST .../:reservationId/cancel` 取消。均需登录、CSRF与revision校验。
+- 商家：`GET/PATCH /api/v1/restaurants/:id/reservations/settings` 开启或停订、编辑可选访客说明；隐私说明版本由平台统一管理。`GET /api/v1/restaurants/:id/reservations` 列表与详情；`POST .../:reservationId/decision` 确认或拒绝；`POST .../:reservationId/cancel` 取消。均需登录、CSRF与revision校验。
 - 顾客：`POST /api/v1/public/restaurants/:slug/reservations` 提交申请，返回一次性的高熵管理令牌；凭令牌 `GET /api/v1/public/reservations/:token` 查看，`POST .../cancel` 取消。游客无需注册，不能凭邮箱或编号查询。
-- 校验餐厅时区与营业段（含跨午夜）、`accepts_requests`、90天窗口、夏令时不存在或重复时间；人数1–20；不声称实时有位。
+- 校验餐厅时区与已保存营业段（含跨午夜）、90天窗口、夏令时不存在或重复时间；人数1–20；不声称实时有位。逐段 `accepts_requests` 字段仅为历史数据及接口兼容保留，不决定可用性。
 - 状态机 `pending → confirmed / declined / cancelled`，`confirmed → cancelled`；终态不可改；每次变更递增revision并写不可变事件。
 - 通知邮件只在同一事务排队；SMTP未配置时不发送、不伪造成功。状态通知复用原管理链接，不轮换令牌，避免顾客失去查看入口。
 - 生成网页新增固定 `<restaurant-reservation>` 组件：模型提示词与能力契约要求开启订位时必须显式写入且仅写一次；服务端在漏写时兜底补全。未开启订位时服务端不渲染该块，即使模型误写也不会出现“暂未开放”占位。生成页只放平台入口，不运行表单或脚本。
 - 订位入口指向平台固定页面 `/s/<slug>/reserve`，使用同源表单提交；成功页给出 `/r/<token>` 管理链接，可查看状态和取消。只有该页面允许 `form-action 'self'`，生成网页仍保持沙箱与禁表单。
-- 网页生成页新增“在线订位设置”：开关、给顾客的说明、隐私说明版本；保存会递增餐厅revision，需要重新核对网页生成确认。营业时间中至少要有一段勾选“此段允许申请”。
 - 商家预订管理入口为 `/app/reservations`：选择餐厅后查看列表/详情、筛选分页、确认/拒绝/取消及英文订位设置。状态操作固定UUID/body，未知结果不会自动新建请求；设置PATCH仍使用共享revision并发保护，不假称支持后端幂等重放。真实发信和公网部署仍未完成。
 
 详见[订位后端交付说明](outputs/订位后端-数据库与接口交付说明.html)。

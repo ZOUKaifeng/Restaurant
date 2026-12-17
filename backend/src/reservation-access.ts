@@ -133,7 +133,6 @@ export function withinBusinessHours(intervals: ReservationInterval[], date: stri
   const weekday = isoWeekday(date);
   const previous = weekday === 1 ? 7 : weekday - 1;
   return intervals.some(interval => {
-    if (!interval.accepts_requests) return false;
     if (interval.weekday === weekday && interval.closes_day_offset === 0)
       return time >= interval.opens_at_local && time < interval.closes_at_local;
     if (interval.weekday === weekday && interval.closes_day_offset === 1) return time >= interval.opens_at_local;

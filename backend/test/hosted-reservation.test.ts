@@ -261,8 +261,10 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     assert.equal(expired.headers['referrer-policy'], 'no-referrer');
   });
 
-  test('网页表单与 JSON 创建 pending，记录当前合法发布版本且只排队通知', async () => {
+  test('营业段的历史标记全为 false 时，表单与 JSON 仍创建 pending 并记录当前发布版本', async () => {
     const runtime = runtimes.get(mode)!, fixture = await seed(mode);
+    const changed = await owner.query('UPDATE opening_hours SET accepts_requests=false WHERE restaurant_id=$1', [fixture.rid]);
+    assert.equal(changed.rowCount, 7);
     const publication = await siteGet(runtime, `/s/${fixture.slug}`);
     assert.equal(publication.statusCode, 200, publication.body);
     assertReferrerPolicy(publication, 'no-referrer');
@@ -440,8 +442,8 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
       change: (db, f) => db.query("UPDATE restaurants SET privacy_notice_version='privacy-v2' WHERE id=$1", [f.rid]) },
     { name: 'timezone removed', lock: 'restaurant', status: 422, code: 'RESERVATION_NOT_CONFIGURED',
       change: (db, f) => db.query('UPDATE restaurants SET timezone=NULL WHERE id=$1', [f.rid]) },
-    { name: 'accepting intervals closed', lock: 'restaurant', status: 422, code: 'RESERVATION_CLOSED',
-      change: (db, f) => db.query('UPDATE opening_hours SET accepts_requests=false WHERE restaurant_id=$1', [f.rid]) },
+    { name: 'opening intervals shortened', lock: 'restaurant', status: 422, code: 'RESERVATION_CLOSED',
+      change: (db, f) => db.query("UPDATE opening_hours SET closes_at_local='17:00' WHERE restaurant_id=$1", [f.rid]) },
   ];
   for (const race of races) test(`读后竞态：等待 ${race.lock} 锁期间 ${race.name}，表单和 JSON ${race.status === 201 ? '均使用平台隐私版本成功' : '均不得写入'}`, async () => {
     const runtime = runtimes.get(mode)!, fixture = await seed(mode), blocker = await owner.connect();
