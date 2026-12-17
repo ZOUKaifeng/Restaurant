@@ -185,23 +185,23 @@ export function registerReservations(app: FastifyInstance, pool: Pool, config: C
     if (typeof value.enabled !== 'boolean') invalid('enabled');
     const expected = revision(value.expected_revision as number);
     const notice = text(value.notice, 'notice', 2000, false);
+    // Deprecated client field: validate for wire compatibility, but the platform owns
+    // the effective version. Never save a merchant-supplied policy identifier.
+    if (Object.hasOwn(value, 'privacy_notice_version')) text(value.privacy_notice_version, 'privacy_notice_version', 64);
     return locked(pool, config, session, rid, async db => {
       const settings = await lockOwnedRestaurant(db, session.user.id, rid);
       requireSettingsRevision(settings, expected);
-      const privacy = Object.hasOwn(value, 'privacy_notice_version')
-        ? text(value.privacy_notice_version, 'privacy_notice_version', 64) : settings.privacy_notice_version;
       if (value.enabled) {
         if (!settings.timezone) throw new ApiError(422, 'TIMEZONE_REQUIRED');
-        if (!privacy) throw new ApiError(422, 'PRIVACY_NOTICE_REQUIRED');
         if (!settings.intervals.some(interval => interval.accepts_requests)) throw new ApiError(422, 'NO_ACCEPTING_HOURS');
       }
       const updated = await db.query(`UPDATE restaurants SET reservation_enabled=$1,reservation_notice=$2,
-        privacy_notice_version=$3,revision=revision+1,updated_at=now() WHERE id=$4 AND revision=$5`,
-      [value.enabled, notice, privacy, rid, expected]);
+        revision=revision+1,updated_at=now() WHERE id=$3 AND revision=$4`,
+      [value.enabled, notice, rid, expected]);
       if (updated.rowCount !== 1) throw new ApiError(412, 'REVISION_CONFLICT');
       await db.query(`INSERT INTO audit_logs(id,restaurant_id,actor_type,actor_user_id,action,entity_type,entity_id,
         request_id,outcome,changed_fields) VALUES($1,$2,'merchant',$3,'reservation_settings_updated','restaurant',$2,$4,'success',
-        ARRAY['reservation_enabled','reservation_notice','privacy_notice_version'])`, [id('aud'), rid, session.user.id, request.id]);
+        ARRAY['reservation_enabled','reservation_notice'])`, [id('aud'), rid, session.user.id, request.id]);
       return readSettings(db, rid);
     });
   });

@@ -6,6 +6,7 @@ import { id, transaction } from './db.js';
 import { ApiError } from './errors.js';
 import { digest, encryptAction, normalizeEmail, secret } from './security.js';
 import { readPublicWebsite, type PublicWebsite } from './website-access.js';
+import { PLATFORM_RESERVATION_PRIVACY_VERSION } from './reservation-privacy.js';
 
 export type ReservationStatus = 'pending' | 'confirmed' | 'declined' | 'cancelled';
 export type ReservationActor = 'guest' | 'merchant' | 'system';
@@ -110,7 +111,7 @@ export async function readSettings(db: Database, rid: string): Promise<Reservati
         ORDER BY h.weekday,h.sort_order,h.id) FROM opening_hours h WHERE h.restaurant_id=r.id),'[]'::jsonb) AS intervals
     FROM restaurants r WHERE r.id=$1`, [rid])).rows[0];
   if (!row) throw new ApiError(404);
-  return row;
+  return { ...row, privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION };
 }
 export async function lockOwnedRestaurant(db: PoolClient, userId: string, rid: string): Promise<ReservationSettings> {
   const restaurant = (await db.query<{ status: string }>('SELECT status FROM restaurants WHERE id=$1 FOR UPDATE', [rid])).rows[0];

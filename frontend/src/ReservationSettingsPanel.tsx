@@ -5,7 +5,6 @@ export function ReservationSettingsPanel({ restaurantId, active }: { restaurantI
   const [settings, setSettings] = useState<ReservationSettingsView | null>(null);
   const [enabled, setEnabled] = useState(false);
   const [notice, setNotice] = useState('');
-  const [privacy, setPrivacy] = useState('');
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -30,7 +29,6 @@ export function ReservationSettingsPanel({ restaurantId, active }: { restaurantI
       setSettings(value);
       setEnabled(value.enabled);
       setNotice(value.notice ?? '');
-      setPrivacy(value.privacy_notice_version ?? '');
     }).catch(caught => {
       if (mounted.current && !controller.signal.aborted) setError(caught);
     }).finally(() => {
@@ -47,7 +45,6 @@ export function ReservationSettingsPanel({ restaurantId, active }: { restaurantI
     try {
       const next = await reservationApi.updateSettings(restaurantId, {
         enabled, notice: notice.trim() || null,
-        ...(privacy.trim() ? { privacy_notice_version: privacy.trim() } : {}),
         expected_revision: settings.restaurant_revision,
       });
       if (!mounted.current) return;
@@ -64,7 +61,6 @@ export function ReservationSettingsPanel({ restaurantId, active }: { restaurantI
   const accepts = settings?.intervals.some(interval => interval.accepts_requests) ?? false;
   const missing = enabled && settings ? [
     !settings.timezone ? '时区' : '',
-    !privacy.trim() ? '隐私说明版本' : '',
     !accepts ? '至少一个“允许申请”的营业段' : '',
   ].filter(Boolean) : [];
   const heading = `reservation-settings-${restaurantId}`;
@@ -76,7 +72,6 @@ export function ReservationSettingsPanel({ restaurantId, active }: { restaurantI
     {settings && <>
       <label className="check-field"><input type="checkbox" checked={enabled} disabled={saving} onChange={event => { setEnabled(event.target.checked); setSaved(false); }} /><span>允许顾客在线提交订位申请</span></label>
       <div className="field"><label htmlFor={`${heading}-notice`}>给顾客的说明（可选，最多 2000 字）</label><textarea id={`${heading}-notice`} rows={3} maxLength={2000} value={notice} disabled={saving} onChange={event => { setNotice(event.target.value); setSaved(false); }} placeholder="例如：提交后餐厅会电话或邮件确认；节假日可能无法接受。" /><span className="micro">{notice.length} / 2000</span></div>
-      <div className="field"><label htmlFor={`${heading}-privacy`}>隐私说明版本</label><input id={`${heading}-privacy`} value={privacy} maxLength={64} disabled={saving} onChange={event => { setPrivacy(event.target.value); setSaved(false); }} placeholder="例如 privacy-v1" /><span className="micro">必须与网站展示的隐私说明一致，否则公开提交会被拒绝。</span></div>
       {missing.length > 0 && <p className="notice" role="status">开启前还需要：{missing.join('、')}。请先在餐厅资料和营业时间中补齐。</p>}
       <div className="save-row"><button type="button" disabled={saving || loading || missing.length > 0} onClick={() => void save()}>{saving ? '保存中…' : '保存订位设置'}</button></div>
       {error !== null && <p className="notice" role="alert">{reservationSettingsError(error)}</p>}

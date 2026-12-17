@@ -40,11 +40,13 @@ function executionState(messages: WebsiteToolMessage[]) {
 function toolResults(messages: WebsiteToolMessage[]): Array<{ id: string; name: string; value: Record<string, any> }> {
   const assistant = messages[3];
   assert.ok(assistant?.role === 'assistant');
-  assert.equal(messages.length, 4 + assistant.tool_calls.length);
+  const toolCalls = assistant.tool_calls;
+  assert.ok(Array.isArray(toolCalls));
+  assert.equal(messages.length, 4 + toolCalls.length);
   assert.equal(messages.at(-1)!.role, 'tool');
   return messages.slice(4).map((message, index) => {
     assert.ok(message.role === 'tool');
-    const call = assistant.tool_calls[index]!;
+    const call = toolCalls[index]!;
     assert.equal(message.tool_call_id, call.id);
     return { id: message.tool_call_id, name: call.function.name, value: JSON.parse(message.content) };
   });
@@ -508,6 +510,7 @@ test('仅保留最近完整 native pair，状态去重当前稿和事实，不�
     assert.equal(state.current_draft, undefined);
     const assistant = messages[3];
     assert.ok(assistant?.role === 'assistant');
+    assert.ok(Array.isArray(assistant.tool_calls));
     const write = assistant.tool_calls.find(item => item.function.name === 'write_draft')!;
     assert.deepEqual(JSON.parse(write.function.arguments), revisions[index - 1]);
     assert.equal(state.draft_revision, index);
@@ -622,6 +625,7 @@ test('超过旧60k字节的最近完整native pair不预扣token，保留原参�
     assert.deepEqual(toolResults(messages).map(item => item.id), first.map(item => item.id));
     const assistant = messages[3];
     assert.ok(assistant?.role === 'assistant');
+    assert.ok(Array.isArray(assistant.tool_calls));
     assert.equal(assistant.tool_calls[2]!.function.arguments, first[2]!.function.arguments);
     assert.equal(executionState(messages).current_draft, undefined);
   }));

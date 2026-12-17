@@ -12,7 +12,7 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 function text(value: unknown, max = 8000): string {
-  if (typeof value !== 'string' || value.length > max || value.includes('\0')) throw invalid();
+  if (typeof value !== 'string' || Array.from(value).length > max || value.includes('\0')) throw invalid();
   return value;
 }
 function identifier(value: unknown, prefix?: 'ctn' | 'cac' | 'ast'): string {
@@ -120,7 +120,88 @@ async function request<T>(url: string, read: (value: unknown) => T, status: numb
     throw new ApiError(0, controller.signal.aborted ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR');
   } finally { window.clearTimeout(timer); options.signal?.removeEventListener('abort', abort); }
 }
+export interface ConversationStreamUpdate {
+  turn_id: string;
+  status: ConversationTurnStatus;
+  preview: string | null;
+  reply: string | null;
+}
+function streamUpdate(value: unknown, turnId: string, terminal: boolean): ConversationStreamUpdate {
+  const d = object(value), keys = ['turn_id', 'status', 'preview', 'reply'];
+  if (Object.keys(d).length !== keys.length || Object.keys(d).some(key => !keys.includes(key)) || d.turn_id !== turnId) throw invalid();
+  const status = enumeration(d.status, turnStatuses), preview = nullableText(d.preview), reply = nullableText(d.reply);
+  if ((status !== 'running' && preview !== null) || (terminal && isConversationActive(status))) throw invalid();
+  return { turn_id: turnId, status, preview, reply };
+}
+async function stream(rid: string, tid: string, onUpdate: (update: ConversationStreamUpdate) => void, signal?: AbortSignal): Promise<void> {
+  const url = `${path(rid, tid)}/stream`;
+  if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const abort = () => { void reader?.cancel().catch(() => undefined); };
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    const response = await fetch(url, { method: 'GET', headers: new Headers({ Accept: 'text/event-stream' }),
+      credentials: 'same-origin', cache: 'no-store', redirect: 'error', referrerPolicy: 'same-origin', signal });
+    if (!response.ok) {
+      if (response.status === 401) notifySessionExpired();
+      const value: unknown = await response.json().catch(() => undefined), d = value && typeof value === 'object' && !Array.isArray(value) ? object(value) : {};
+      throw new ApiError(response.status, typeof d.code === 'string' && /^[A-Z0-9_]{1,150}$/.test(d.code) ? d.code : 'REQUEST_FAILED');
+    }
+    if (response.body) reader = response.body.getReader();
+    if (response.status !== 200 || response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream' || !reader) throw invalid();
+    if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const limit = 128000;
+    let buffer = '', event = '', data: string[] = [], size = 0;
+    function dispatch() {
+      if (!data.length) { event = ''; return false; }
+      let value: unknown;
+      try { value = JSON.parse(data.join('\n')); } catch { throw invalid(); }
+      if (event === 'error') {
+        const d = object(value);
+        if (Object.keys(d).length !== 1 || typeof d.code !== 'string' || !/^[A-Z0-9_]{1,150}$/.test(d.code)) throw invalid();
+        throw new ApiError(502, d.code);
+      }
+      if (event !== 'reply' && event !== 'terminal') throw invalid();
+      const update = streamUpdate(value, tid, event === 'terminal');
+      onUpdate(update);
+      if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
+      const terminal = event === 'terminal';
+      event = ''; data = []; size = 0;
+      return terminal;
+    }
+    while (true) {
+      const chunk = await reader.read();
+      if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
+      try { buffer += decoder.decode(chunk.value, { stream: !chunk.done }); } catch { throw invalid(); }
+      let position: number;
+      while ((position = buffer.search(/[\r\n]/)) !== -1) {
+        if (!chunk.done && buffer[position] === '\r' && position === buffer.length - 1) break;
+        const line = buffer.slice(0, position);
+        buffer = buffer.slice(position + (buffer[position] === '\r' && buffer[position + 1] === '\n' ? 2 : 1));
+        if (line.length > limit) throw invalid();
+        if (!line) { if (dispatch()) return; continue; }
+        if (line.startsWith(':')) continue;
+        const colon = line.indexOf(':'), field = colon === -1 ? line : line.slice(0, colon);
+        let value = colon === -1 ? '' : line.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') event = value;
+        else if (field === 'data') { size += value.length + 1; if (size > limit) throw invalid(); data.push(value); }
+      }
+      if (buffer.length > limit) throw invalid();
+      if (chunk.done) return;
+    }
+  } catch (error) {
+    if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(0, 'NETWORK_ERROR');
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    if (reader) { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
+  }
+}
 export const conversationClient = {
+  stream,
   get: (rid: string, after = '0', signal?: AbortSignal) => { sequence(after); return request(`${path(rid)}?after=${after}`, value => readConversationState(value, rid, after), 200, { signal }); },
   turn: (rid: string, body: ConversationTurnInput, key: string, signal?: AbortSignal) => request(`${path(rid)}/turns`, value => accepted(value), 202, { body: validateConversationInput(body), key, signal }),
   confirm: (rid: string, tid: string, body: { action_id: string }, signal?: AbortSignal) => {

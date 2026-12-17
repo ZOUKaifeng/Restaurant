@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
+import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -73,8 +75,9 @@ async function readState(db: PoolClient, config: Config, rid: string, after: str
     WHERE restaurant_id=$1 ORDER BY created_at DESC,id DESC LIMIT 50`, [rid])).rows;
   const actions = (await db.query<ConversationActionRecord>(`SELECT id,turn_id,action_index,tool_name,arguments,status,result
     FROM conversation_actions WHERE restaurant_id=$1 AND turn_id=ANY($2::text[]) ORDER BY action_index`, [rid, turns.map(turn => turn.id)])).rows;
-  const events = (await db.query<ConversationEventRecord>(`SELECT turn_id,sequence::text,event_type,payload FROM conversation_events
-    WHERE restaurant_id=$1 AND sequence>$2::bigint ORDER BY sequence LIMIT 200`, [rid, after])).rows;
+  // The wire cursor is text, but filtering and ordering must both use the underlying bigint.
+  const events = (await db.query<ConversationEventRecord>(`SELECT e.turn_id,e.sequence::text AS sequence,e.event_type,e.payload
+    FROM conversation_events e WHERE e.restaurant_id=$1 AND e.sequence>$2::bigint ORDER BY e.sequence LIMIT 200`, [rid, after])).rows;
   return { turns: turns.map(turn => turnView(turn, actions)),
     events: events.map(event => ({ sequence: event.sequence, type: event.event_type, payload: event.payload, turn_id: event.turn_id })),
     next_cursor: events.at(-1)?.sequence ?? null, model_configured: Boolean(config.website?.apiKey?.trim()),
@@ -129,6 +132,59 @@ export function registerConversation(app: FastifyInstance, pool: Pool, config: C
       throw error;
     }
   });
+  app.get(`${base}/turns/:turnId/stream`, async (request, reply) => {
+    privateHeaders(reply);
+    const { rid, tid } = params(request);
+    const read = async () => {
+      const session = await requireSession(pool, config, request);
+      return locked(pool, config, session, rid, async db => {
+        const turn = (await db.query<{ id: string; status: ConversationTurnRecord['status']; preview: string | null; reply: string | null }>(`
+          SELECT t.id,t.status,CASE WHEN t.status='running' AND t.lease_expires_at>clock_timestamp()
+            AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp() THEN t.reply_preview ELSE NULL END AS preview,
+            CASE WHEN t.status IN ('succeeded','waiting_confirmation') THEN t.reply ELSE NULL END AS reply
+          FROM conversation_turns t JOIN auth_sessions s ON s.id=t.session_id AND s.user_id=t.requesting_user_id
+          WHERE t.restaurant_id=$1 AND t.id=$2 AND t.requesting_user_id=$3`, [rid, tid, session.user.id])).rows[0];
+        if (!turn) throw new ApiError(404);
+        return { turn_id: turn.id, status: turn.status, preview: turn.preview, reply: turn.reply };
+      });
+    };
+    let current = await read(); // Authenticate before switching to streaming headers.
+    const raw = reply.raw, abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 16_000); // Includes blocked writes to slow readers.
+    const close = () => abort.abort();
+    raw.on('close', close);
+    reply.hijack();
+    raw.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Accel-Buffering': 'no' });
+    raw.flushHeaders();
+    const send = async (event: string, value: unknown) => {
+      if (abort.signal.aborted || raw.destroyed) return;
+      if (!raw.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`)) {
+        await once(raw, 'drain', { signal: abort.signal });
+      }
+    };
+    const deadline = Date.now() + 15_000;
+    let previous = '', heartbeat = Date.now();
+    try {
+      while (!abort.signal.aborted) {
+        const terminal = !['queued', 'running'].includes(current.status);
+        const encoded = JSON.stringify(current);
+        if (terminal || encoded !== previous) { await send(terminal ? 'terminal' : 'reply', current); previous = encoded; }
+        if (terminal || Date.now() >= deadline) break;
+        if (Date.now() - heartbeat >= 4000) { raw.write(': keepalive\n\n'); heartbeat = Date.now(); }
+        await pause(250, undefined, { signal: abort.signal });
+        current = await read(); // Recheck current membership/session; no transaction spans the network wait.
+      }
+    } catch (error) {
+      if (!abort.signal.aborted) {
+        const code = error instanceof ApiError && typeof error.code === 'string' && /^[A-Z0-9_]{1,150}$/.test(error.code) ? error.code : 'STREAM_UNAVAILABLE';
+        try { await send('error', { code }); } catch { /* Disconnected readers do not cancel the model task. */ }
+      }
+    } finally {
+      clearTimeout(timeout); raw.off('close', close);
+      if (!raw.destroyed) raw.end();
+    }
+  });
   app.post(`${base}/turns/:turnId/confirm`, async (request, reply) => {
     privateHeaders(reply);
     const session = (await requireWrite(pool, config, request))!, { rid, tid } = params(request);
@@ -151,7 +207,7 @@ export function registerConversation(app: FastifyInstance, pool: Pool, config: C
       if (!turn || turn.requesting_user_id !== session.user.id) throw new ApiError(404);
       if (turn.status === 'cancelled') return;
       if (!['queued', 'running', 'waiting_confirmation'].includes(turn.status)) throw new ApiError(409, 'CONVERSATION_ALREADY_FINISHED');
-      await db.query(`UPDATE conversation_turns SET status='cancelled',error_code=NULL,lease_token=NULL,lease_expires_at=NULL,
+      await db.query(`UPDATE conversation_turns SET status='cancelled',error_code=NULL,lease_token=NULL,lease_expires_at=NULL,reply_preview=NULL,
         updated_at=clock_timestamp() WHERE id=$1`, [turn.id]);
       await conversationEvent(db, turn, 'turn_cancelled', {});
     });

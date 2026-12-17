@@ -9,15 +9,111 @@ import { verifyRecoverySequences } from './recovery-all.js';
 
 test('Supabase empty initializer catalogue contains the exact current migrations, including calendar schema but no grants', () => {
   const migrations = loadMigrations();
-  assert.equal(migrations.length, 16);
+  assert.equal(migrations.length, 19);
   assert.equal(migrations[15].version, '016_conversation_agent');
+  assert.equal(migrations[16].version, '017_conversation_menu_sources');
+  assert.equal(migrations[17].version, '018_conversation_menu_source_guard');
+  assert.equal(migrations[18].version, '019_conversation_reply_preview');
   const tables = projectTables(migrations);
   assert.equal(tables.length, 42);
   assert.equal(new Set(tables).size, tables.length);
   assert.ok(tables.includes('ai_calendar_credit_grants'));
   assert.ok(!tables.includes('conversation_events_sequence_seq'));
+  assert.equal(migrations[4].checksum, 'a6dbb19ec846fc95bfbea90b7d0d2ca4cb3684d06cf1738689eb8e762a84d57c');
   assert.equal(migrations[9].checksum, '73461c93420bf4cc1af48013b647c27a6ad226fdf396be9a283acac263ae895e');
+  assert.equal(migrations[15].checksum, '472e22793bef2c923a4367e54da9d22a3b569e042dec967ebfc8cd57f5f1bc93');
+  const runner = readFileSync(new URL('../scripts/migrate.ts', import.meta.url), 'utf8');
+  assert.deepEqual([...runner.matchAll(/'(\d{3}_[a-z_]+)'/g)].map(match => match[1]), migrations.map(migration => migration.version));
 });
+
+test('018仅修正JSON提取优先级，保留017所有身份和来源守卫', () => {
+  const migrations = loadMigrations();
+  const original = migrations[16].sql.slice(migrations[16].sql.indexOf('CREATE OR REPLACE FUNCTION'));
+  const corrected = migrations[17].sql.slice(migrations[17].sql.indexOf('CREATE OR REPLACE FUNCTION'));
+  assert.equal(corrected, original.replace("to_jsonb(t.asset_ids) @> NEW.input->'asset_ids'", "to_jsonb(t.asset_ids) @> (NEW.input->'asset_ids')"));
+  assert.doesNotMatch(corrected, /ALTER TABLE|UPDATE public\.|INSERT INTO|DELETE FROM|SECURITY DEFINER|GRANT /);
+});
+
+test('017仅接受经典三字段或显式对话四字段，未知键、JSON null及布尔来源没有宽松路径', () => {
+  const migrations = loadMigrations(), sql = migrations[16].sql;
+  const check = sql.split('CREATE OR REPLACE FUNCTION')[0]!;
+  for (const required of [
+    'ALTER TABLE public.menu_jobs DROP CONSTRAINT menu_jobs_input_check;',
+    'ALTER TABLE public.menu_jobs ADD CONSTRAINT menu_jobs_input_check CHECK ((',
+    "CASE WHEN jsonb_typeof(input)='object' THEN",
+    "input ?& ARRAY['asset_ids','consent_to_ai_processing','expected_revision']",
+    "input->'consent_to_ai_processing'='true'::jsonb", "jsonb_typeof(input->'asset_ids')='array'",
+    "input-ARRAY['asset_ids','consent_to_ai_processing','expected_revision']='{}'::jsonb OR",
+    "input ? 'conversation_source'",
+    "input-ARRAY['asset_ids','consent_to_ai_processing','expected_revision','conversation_source']='{}'::jsonb",
+    "CASE WHEN jsonb_typeof(input->'conversation_source')='object' THEN",
+    "(input->'conversation_source') ?& ARRAY['turn_id','action_id']",
+    "(input->'conversation_source')-ARRAY['turn_id','action_id']='{}'::jsonb",
+    "jsonb_typeof(input->'conversation_source'->'turn_id')='string'",
+    "jsonb_typeof(input->'conversation_source'->'action_id')='string'",
+    "input->'conversation_source'->>'turn_id' ~ '^ctn_[A-Za-z0-9_-]{24}$'",
+    "input->'conversation_source'->>'action_id' ~ '^cac_[A-Za-z0-9_-]{24}$'", ') IS TRUE);',
+  ]) assert.ok(check.includes(required), required);
+  assert.equal((check.match(/ELSE false END/g) ?? []).length, 2);
+  assert.doesNotMatch(check, /jsonb_strip_nulls|\|\||@>|IS NULL|IS NOT FALSE/i);
+  assert.ok(migrations[4].sql.includes("CHECK (input->'expected_revision'=to_jsonb(expected_revision))"));
+  assert.deepEqual([...sql.matchAll(/DROP CONSTRAINT ([a-z_]+)/g)].map(match => match[1]), ['menu_jobs_input_check']);
+});
+
+test('017插入对话任务只认同店同用户真实授权、有效租约和pending action，冻结实际素材角色', () => {
+  const sql = loadMigrations()[16].sql;
+  const insert = sql.split("  IF TG_OP='INSERT' THEN")[1]!.split('  IF (NEW.id,')[0]!;
+  for (const required of [
+    "IF NEW.input ? 'conversation_source' THEN", "jsonb_typeof(conversation_source) IS DISTINCT FROM 'object'",
+    "conversation_source-ARRAY['turn_id','action_id']<>'{}'::jsonb",
+    "jsonb_typeof(conversation_source->'turn_id') IS DISTINCT FROM 'string'",
+    "jsonb_typeof(conversation_source->'action_id') IS DISTINCT FROM 'string'",
+    "(conversation_source->>'turn_id' ~ '^ctn_[A-Za-z0-9_-]{24}$') IS DISTINCT FROM true",
+    "(conversation_source->>'action_id' ~ '^cac_[A-Za-z0-9_-]{24}$') IS DISTINCT FROM true",
+    'FROM public.conversation_turns t', 'JOIN public.conversation_actions ca',
+    "ca.id=conversation_source->>'action_id' AND ca.turn_id=t.id AND ca.restaurant_id=t.restaurant_id",
+    "t.id=conversation_source->>'turn_id' AND t.restaurant_id=NEW.restaurant_id AND t.requesting_user_id=NEW.requesting_user_id",
+    "t.image_consent=true AND t.status='running' AND t.lease_token IS NOT NULL AND t.lease_expires_at>clock_timestamp()",
+    "ca.tool_name='recognize_menu' AND ca.status='pending' AND ca.result IS NULL",
+    "ca.arguments=jsonb_build_object('asset_ids',NEW.input->'asset_ids')",
+    "ca.arguments->'asset_ids'=NEW.input->'asset_ids' AND to_jsonb(t.asset_ids) @> NEW.input->'asset_ids'",
+    'FOR SHARE OF t,ca;', "IF NOT FOUND THEN", "USING ERRCODE='23514'",
+    "a.id=source->>'id' AND a.restaurant_id=NEW.restaurant_id",
+    "a.kind IN ('menu_source','restaurant_photo','dish_photo','logo') AND a.status='ready'",
+    "a.safety_status='approved' AND a.rights_confirmed_at IS NOT NULL AND a.origin='upload'",
+    "a.mime_type IN ('image/jpeg','image/png') AND a.size_bytes<=10485760",
+    "source=jsonb_build_object('id',a.id,'mime_type',a.mime_type,'checksum',a.checksum,'size_bytes',a.size_bytes,",
+    "'storage_key',a.storage_key,'storage_backend',a.storage_backend,'source_kind',a.kind)",
+    "jsonb_agg(source->'id' ORDER BY ordinal)", "ids IS DISTINCT FROM NEW.input->'asset_ids'", 'total_size>20971520',
+    "count(DISTINCT source->>'id')", 'count_sources<>jsonb_array_length(NEW.sources)',
+  ]) assert.ok(insert.includes(required), required);
+  assert.doesNotMatch(insert, /public_assets_confirmed|source->>'source_kind'\s+IN|SECURITY DEFINER/i);
+});
+
+test('017保持经典快照、不可变输入、状态与删除守卫及权限，表和函数清单不增加', () => {
+  const migrations = loadMigrations(), sql = migrations[16].sql;
+  const oldGuard = migrations[4].sql.split('CREATE FUNCTION guard_menu_job()')[1]!.split('CREATE TRIGGER menu_job_guard')[0]!;
+  const guard = sql.split('CREATE OR REPLACE FUNCTION public.guard_menu_job()')[1]!.split('REVOKE ALL')[0]!;
+  const classic = guard.match(/    ELSE\n([\s\S]*?)\n    END IF;\n    IF count_sources/)![1]!;
+  const oldClassic = oldGuard.slice(oldGuard.indexOf('    SELECT jsonb_agg'), oldGuard.indexOf('    IF count_sources'));
+  assert.equal(classic.replace(/\s+/g, ' ').trim(), oldClassic.replace(/\s+/g, ' ').trim());
+  assert.equal(guard.slice(guard.indexOf('  IF (NEW.id,')), oldGuard.slice(oldGuard.indexOf('  IF (NEW.id,')));
+  assert.equal(guard.match(/  IF TG_OP='DELETE'.+/)![0], oldGuard.match(/  IF TG_OP='DELETE'.+/)![0]);
+  assert.equal(guard.slice(guard.indexOf('    IF count_sources'), guard.indexOf('  IF (NEW.id,')),
+    oldGuard.slice(oldGuard.indexOf('    IF count_sources'), oldGuard.indexOf('  IF (NEW.id,')));
+  assert.ok(sql.includes('REVOKE ALL ON FUNCTION public.guard_menu_job() FROM PUBLIC;'));
+  assert.doesNotMatch(sql, /^\s*(?:CREATE TABLE|CREATE TYPE|CREATE DOMAIN|GRANT|UPDATE|INSERT|DELETE|BEGIN;|COMMIT;)|\bADD COLUMN\b/gmi);
+  assert.deepEqual([...sql.matchAll(/^CREATE (?:OR REPLACE )?FUNCTION ([a-z_.]+)\(/gm)].map(match => match[1]), ['public.guard_menu_job']);
+  const functions = (entries: typeof migrations) => [...new Set(entries.flatMap(({ sql: source }) =>
+    [...source.matchAll(/^CREATE (?:OR REPLACE )?FUNCTION (?:public\.)?([a-z_]+)\(/gm)].map(match => match[1])))].sort();
+  assert.deepEqual(functions(migrations), functions(migrations.slice(0, 16)));
+  assert.deepEqual(projectTables(migrations), projectTables(migrations.slice(0, 16)));
+  const api = readFileSync(new URL('../src/menu.ts', import.meta.url), 'utf8');
+  assert.ok(api.includes("const value = body(request, ['asset_ids', 'consent_to_ai_processing'], ['expected_revision']);"));
+  assert.ok(api.includes("Object.keys(result).some(key => !required.includes(key) && !optional.includes(key))"));
+  assert.ok(api.indexOf("const value = body(request, ['asset_ids'") < api.indexOf('const job = await locked'));
+});
+
 test('身份序列仅接受指定 owner 的唯一 bigint ALWAYS IDENTITY，业务表仍为42张', () => {
   const expected = projectTables(loadMigrations());
   const tables = expected.map((name, oid) => ({ oid, name, owner: OWNER_ROLE, kind: 'r', force_rls: false, identity_sequence: false }));

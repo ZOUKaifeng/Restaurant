@@ -90,10 +90,18 @@ export function AgentConfirmationReview({ action }: { action: ConversationAction
     const change = record(value);
     if (!change || typeof change.field !== 'string') return null;
     const field = change.field;
-    if (field === 'opening_hours' && Array.isArray(change.after)) return <div key={index}><strong>Opening hours</strong>{change.after.map((value, index) => {
-      const row = record(value); return row && typeof row.weekday === 'number' && typeof row.opens_at_local === 'string' && typeof row.closes_at_local === 'string'
-        ? <p key={index}>{weekdays[row.weekday - 1]} · {row.opens_at_local}–{row.closes_at_local}{row.closes_day_offset === 1 ? ' (+1 day)' : ''}</p> : null;
-    })}</div>;
+    if (field === 'opening_hours' && Array.isArray(change.after)) {
+      const after = change.after;
+      const removed = (Array.isArray(change.before) ? change.before : []).flatMap(value => {
+        const day = record(value)?.weekday;
+        return typeof day === 'number' && !after.some(row => record(row)?.weekday === day) ? [day] : [];
+      });
+      return <div key={index}><strong>Opening hours</strong>{after.map((value, index) => {
+        const row = record(value); return row && typeof row.weekday === 'number' && typeof row.opens_at_local === 'string' && typeof row.closes_at_local === 'string'
+          ? <p key={index}>{weekdays[row.weekday - 1]} · {row.opens_at_local}–{row.closes_at_local}{row.closes_day_offset === 1 ? ' (+1 day)' : ''}</p> : null;
+      })}{[...new Set(removed)].map(day => <p key={`closed-${day}`}>{weekdays[day - 1]} · Closed</p>)}
+        {after.length === 0 && removed.length === 0 && <p>No opening hours</p>}</div>;
+    }
     if (!Object.hasOwn(agentFieldLabels, field) || ![change.before, change.after].every(v => v === null || typeof v === 'string')) return null;
     return <p key={index}><strong>{agentFieldLabels[field as keyof RestaurantProfile]}</strong>: {change.before === null ? 'Not set' : String(change.before)} → {change.after === null ? 'Clear' : String(change.after)}</p>;
   })}</>;

@@ -36,6 +36,13 @@ test('订位组件使用平台固定入口，开启时自动补全，未开启�
   assert.ok(!/class="site-reservation/.test(disabled));
   assert.ok(!disabled.includes('site-reservation-unavailable'));
 });
+test('确认清单里的图片只在模型明确写出组件时出现，不自动塞入网页', () => {
+  const aid = 'ast_' + 'e'.repeat(24);
+  const media = { ...snapshot, assets: [{ id: aid, kind: 'restaurant_photo', mime_type: 'image/png', checksum: 'e'.repeat(64), width_px: 640, height_px: 480 }] };
+  const html = renderWebsite(output, media).html;
+  assert.ok(!html.includes(`__SITE_ASSET_${aid}__`));
+  assert.ok(!html.includes('site-required-image') && !html.includes('<img'));
+});
 test('素材仅限确认清单，图片与菜单占位符可替换但不带私有地址', () => {
   const aid = 'ast_' + 'a'.repeat(24), unknown = 'ast_' + 'b'.repeat(24);
   const media = { ...snapshot, assets: [{ id: aid, kind: 'menu_source', mime_type: 'image/png', checksum: 'a'.repeat(64), width_px: 10, height_px: 10 }] };

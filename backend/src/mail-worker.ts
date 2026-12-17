@@ -7,7 +7,7 @@ import { loadConfig, websitePublicOrigin, type Config } from './config.js';
 import { assertAppDatabase, createPool, transaction } from './db.js';
 import { secret } from './security.js';
 import { sendPostmarkMail, PostmarkMailError } from './postmark-mail.js';
-import { renderAccountMail } from './mail-templates.js';
+import { renderAccountMail, renderReservationConfirmedMail } from './mail-templates.js';
 import { startupFailureLine, type StartupStage } from './startup-diagnostics.js';
 
 function decrypt(config: Config, outboxId: string, value: string): string {
@@ -73,6 +73,11 @@ export async function runMailBatch(pool: Pool, config: Config, postmarkFetch?: t
       };
       subject = `${intro[task.template_key]!.split('.')[0]} (${reference})`;
       text = `${intro[task.template_key]!}\nReference: ${reference}\nDate/time: ${when}\nParty size: ${party}\n${url ? `View status or cancel: ${url.href}` : 'Use the link in your confirmation email to view status.'}\nIf you did not make this request, please ignore this email.`;
+      if (task.template_key === 'reservation_confirmed') {
+        ({ subject, text, html } = renderReservationConfirmedMail({ reference,
+          local_date: payload.local_date as string, local_time: payload.local_time as string,
+          party_size: payload.party_size as number, restaurant_name: payload.restaurant_name as string }, url));
+      }
     } else {
       if (!token) throw new Error('邮件动作材料缺失');
       if (!['verify_email', 'reset_password'].includes(task.template_key)) throw new Error('不支持的邮件模板');

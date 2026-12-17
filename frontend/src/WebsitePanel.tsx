@@ -826,9 +826,10 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
         inlineUrls.set(asset.id, url);
         images.push({ id: asset.id, length: url.length });
       }
-      const { documentUrl, reducedImages } = buildPreviewDocument(previewDoc.html, inlineUrls, images);
+      const bookingPublication = restaurant.reservation_enabled ? stateRef.current?.publication : null;
+      const { documentUrl, reducedImages } = buildPreviewDocument(previewDoc.html, inlineUrls, images, bookingPublication);
       const fullUrl = URL.createObjectURL(new Blob(
-        [rewriteWebsitePreview(previewDoc.html, downloadUrls)],
+        [rewriteWebsitePreview(previewDoc.html, downloadUrls, bookingPublication)],
         { type: 'text/html;charset=utf-8' },
       ));
       created.push(fullUrl);

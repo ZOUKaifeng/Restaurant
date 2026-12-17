@@ -4,7 +4,7 @@ import { createDecipheriv, createHash, randomBytes, randomUUID } from 'node:cryp
 import { mkdtemp, readFile, readdir, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FastifyInstance, HTTPMethods } from 'fastify';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import sharp from 'sharp';
 import { PDFDocument } from 'pdf-lib';
 import { createApp } from '../src/app.js';
@@ -239,7 +239,8 @@ test('真实 PostgreSQL 菜单视觉识别、人工编辑、确认与来源保�
   await t.test('严格字段、1..4图片、明确同意、CSRF、幂等键与revision校验', async () => {
     const normal = { asset_ids: [first.id], consent_to_ai_processing: true, expected_revision: 0 };
     for (const input of [{ ...normal, unknown: true }, { ...normal, consent_to_ai_processing: false }, { ...normal, consent_to_ai_processing: 'true' },
-      { ...normal, accepted_terms: true }, { ...normal, expected_revision: -1 }, { ...normal, expected_revision: null }, { ...normal, expected_revision: '0' },
+      { ...normal, accepted_terms: true }, { ...normal, conversation_source: { turn_id: id('ctn'), action_id: id('cac') } },
+      { ...normal, source_kind: 'restaurant_photo' }, { ...normal, expected_revision: -1 }, { ...normal, expected_revision: null }, { ...normal, expected_revision: '0' },
       { ...normal, asset_ids: [] }, { ...normal, asset_ids: Array.from({ length: 5 }, () => id('ast')) }, { ...normal, asset_ids: [first.id, first.id] }]) {
       assert.equal((await request('POST', path(rid, '/recognitions'), alice, input, { 'idempotency-key': id('test') })).statusCode, 422);
     }
@@ -250,12 +251,56 @@ test('真实 PostgreSQL 菜单视觉识别、人工编辑、确认与来源保�
     assert.equal((await recognize(otherRid, bob, [first.id])).statusCode, 404);
     assert.equal((await recognize(rid, alice, [id('ast')])).statusCode, 404);
     const photo = await upload(rid, alice, 'image/png', 'restaurant_photo');
-    assert.equal((await recognize(rid, alice, [photo.id])).statusCode, 422);
+    const rejectedPhoto = await recognize(rid, alice, [photo.id]);
+    assert.equal(rejectedPhoto.statusCode, 422); assert.equal(rejectedPhoto.json().code, 'VALIDATION_FAILED');
+    assert.deepEqual(rejectedPhoto.json().details, [{ field: 'asset_ids', code: 'MENU_SOURCE_ONLY' }]);
+    assert.equal((await owner.query('SELECT kind FROM assets WHERE id=$1', [photo.id])).rows[0].kind, 'restaurant_photo');
     const pdf = await upload(rid, alice, 'application/pdf');
     const rejected = await recognize(rid, alice, [pdf.id]);
     assert.equal(rejected.statusCode, 422); assert.equal(rejected.json().code, 'PDF_MENU_UNSUPPORTED');
     assert.equal((await owner.query('SELECT id FROM menu_jobs WHERE restaurant_id=$1', [rid])).rowCount, 0);
     assert.equal((await owner.query('SELECT id FROM menu_drafts WHERE restaurant_id=$1', [rid])).rowCount, 0);
+  });
+  await t.test('经典任务没有会话来源时拒绝错误或空 source_kind，伪造会话来源也不能升级权限', async () => {
+    const who = await actor('menu.classic-source-kind@restaurant.example'), target = await restaurant(who, '经典来源锁定店');
+    const source = await upload(target, who);
+    for (const mode of ['restaurant_photo', 'null', 'unexpected', 'fake_origin']) {
+      const accepted = await recognize(target, who, [source.id]); assert.equal(accepted.statusCode, 202, accepted.body);
+      const jid = accepted.json().job_id, original = await storedJob(jid);
+      const snapshotPool = new Proxy(pool, { get(targetPool, field) {
+        if (field === 'connect') return async () => {
+          const client = await targetPool.connect();
+          return new Proxy(client, { get(db, key) {
+            if (key === 'query') return (async (...args: unknown[]) => {
+              const result = await Reflect.apply(db.query, db, args);
+              if (typeof args[0] === 'string' && /SELECT \* FROM menu_jobs/.test(args[0])) result.rows = result.rows.map((saved: MenuJob) => {
+                if (saved.id !== jid) return saved;
+                const job = structuredClone(saved);
+                if (mode === 'fake_origin') {
+                  job.input.conversation_source = { turn_id: id('ctn'), action_id: id('cac') };
+                  job.sources[0]!.source_kind = 'menu_source';
+                } else (job.sources[0] as unknown as Record<string, unknown>).source_kind = mode === 'null' ? null : mode;
+                return job;
+              });
+              return result;
+            }) as PoolClient['query'];
+            const value = Reflect.get(db, key); return typeof value === 'function' ? value.bind(db) : value;
+          } });
+        };
+        const value = Reflect.get(targetPool, field); return typeof value === 'function' ? value.bind(targetPool) : value;
+      } });
+      let paid = 0, reads = 0;
+      const guardedConfig = new Proxy(config, { get(targetConfig, field) {
+        if (field === 'storageMode') reads++;
+        return Reflect.get(targetConfig, field);
+      } });
+      assert.equal(await runMenuJobs(snapshotPool, guardedConfig, async (...args) => { paid++; return fixtureRecognizer(...args); }), 1);
+      assert.equal(paid, 0); assert.equal(reads, 0);
+      const failed = await storedJob(jid); assert.equal(failed.error_code, 'MENU_SOURCE_UNAVAILABLE');
+      assert.deepEqual(failed.input, original.input); assert.deepEqual(failed.sources, original.sources);
+      assert.equal((await owner.query('SELECT id FROM ai_model_calls WHERE menu_job_id=$1', [jid])).rowCount, 0);
+      assert.equal((await state(target, who)).draft!.revision, 0);
+    }
   });
   await t.test('真实大图单张10MiB、合计20MiB边界，失败不创建任务或引用', async () => {
     const large = await sharp(randomBytes(1700 * 1700 * 3), { raw: { width: 1700, height: 1700, channels: 3 } }).png().toBuffer();

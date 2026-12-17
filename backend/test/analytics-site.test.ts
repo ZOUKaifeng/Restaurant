@@ -11,6 +11,7 @@ import { insertGeneratedWebsiteFixture } from './website-fixtures.js';
 import { createSiteApp } from '../src/sites.js';
 import { createAssetStore } from '../src/asset-storage.js';
 import { tokenHash } from '../src/reservation-access.js';
+import { PLATFORM_RESERVATION_PRIVACY_VERSION } from '../src/reservation-privacy.js';
 import { ApiError } from '../src/errors.js';
 import { analyticsRequestEligible, issueAnalyticsContext, verifyAnalyticsContext } from '../src/analytics-site.js';
 import type { AnalyticsContext, AnalyticsNamespace } from '../src/analytics-access.js';
@@ -275,7 +276,7 @@ test('首页、跳转及成功订位表单 GET 的三个计数完整，表单不
   assert.equal(form.statusCode, 200, form.body);
   signedHeader(form);
   assert.match(form.body, new RegExp(`action="/s/${fixture.slug}/reserve"`));
-  assert.match(form.body, /name="privacy_notice_version" value="privacy-v1"/);
+  assert.match(form.body, new RegExp(`name="privacy_notice_version" value="${PLATFORM_RESERVATION_PRIVACY_VERSION}"`));
   assert.match(form.body, /name="guest_name"/);
   assert.deepEqual(await counts(), { page_views: 1, reservation_clicks: 1, reservation_form_views: 1 });
   const rows = (await owner.query<{ version_id: string; publication_revision: number; metric_version: string; timezone_snapshot: string;
@@ -284,6 +285,19 @@ test('首页、跳转及成功订位表单 GET 的三个计数完整，表单不
   assert.equal(rows.length, 3);
   assert.ok(rows.every(row => row.version_id === fixture.versionId && row.publication_revision === 1 && row.metric_version === 'v1'
     && row.timezone_snapshot === 'America/New_York' && !row.timezone_fallback && row.consistent));
+});
+
+test('空值及旧商家隐私列不关闭表单统计，隐藏版本始终为平台常量', async () => {
+  for (const raw of [null, 'privacy-v2']) {
+    await owner.query('UPDATE restaurants SET privacy_notice_version=$2 WHERE id=$1', [fixture.restaurantId, raw]);
+    const form = await get('/reserve');
+    assert.equal(form.statusCode, 200, form.body);
+    signedHeader(form);
+    assert.match(form.body, new RegExp(`name="privacy_notice_version" value="${PLATFORM_RESERVATION_PRIVACY_VERSION}"`));
+    assert.match(form.body, /<details id="reservation-privacy">/);
+    assert.equal((await owner.query('SELECT privacy_notice_version FROM restaurants WHERE id=$1', [fixture.restaurantId])).rows[0].privacy_notice_version, raw);
+  }
+  assert.deepEqual(await counts(), { ...zero, reservation_form_views: 2 });
 });
 
 test('DNT/GPC、机器人或无 UA、预览/后台来源、测试标识、预取和商家 cookie 全部排除', async () => {

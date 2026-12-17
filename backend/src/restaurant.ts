@@ -21,7 +21,6 @@ function view(row: Row) {
   for (const field of [...fields, 'id', 'slug', 'status', 'reservation_enabled', 'revision', 'role', 'created_at', 'updated_at']) result[field] = row[field];
   const missing = ['country_code', 'city', 'address_line1', 'contact_email', 'timezone', 'currency_code'].filter(field => !row[field]);
   if (!row.intervals.length) missing.push('opening_hours');
-  if (!row.privacy_notice_version) missing.push('privacy_notice');
   // 这里只派生资料完整性，不实施发布、批准或预订门禁。
   result.readiness = { ready_for_publication: missing.length === 0, missing_fields: missing };
   return result;
@@ -95,8 +94,8 @@ export function registerRestaurants(app: FastifyInstance, pool: Pool, config: Co
       const rid = id('rst');
       const columns = fields.filter(field => Object.hasOwn(body, field));
       const values = columns.map(field => body[field]);
-      const inserted = await db.query(`INSERT INTO restaurants(id,created_by_user_id,create_idempotency_key,create_request_fingerprint,slug,${columns.join(',')})
-        VALUES($1,$2,$3,$4,$5,${columns.map((_, i) => `$${i + 6}`).join(',')}) ON CONFLICT(created_by_user_id,create_idempotency_key) DO NOTHING RETURNING id`, [rid, session.user.id, key, initialDigest, `restaurant-${rid.slice(4)}`, ...values]);
+      const inserted = await db.query(`INSERT INTO restaurants(id,created_by_user_id,create_idempotency_key,create_request_fingerprint,slug,reservation_enabled,${columns.join(',')})
+        VALUES($1,$2,$3,$4,$5,true,${columns.map((_, i) => `$${i + 6}`).join(',')}) ON CONFLICT(created_by_user_id,create_idempotency_key) DO NOTHING RETURNING id`, [rid, session.user.id, key, initialDigest, `restaurant-${rid.slice(4)}`, ...values]);
       if (inserted.rowCount) {
         await db.query(`INSERT INTO restaurant_members(id,restaurant_id,user_id,role) VALUES($1,$2,$3,'owner')`, [id('mem'), rid, session.user.id]);
         await audit(db, session.user.id, 'create_restaurant', rid, request.id, columns, rid);

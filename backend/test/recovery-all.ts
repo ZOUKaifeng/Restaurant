@@ -27,7 +27,7 @@ const TABLES = [
 const MIGRATIONS = [
   '001_merchant_core', '002_assets', '003_asset_upload_intents', '004_websites',
   '005_menu_vision', '006_website_react', '007_website_usage', '008_reservations',
-  '009_analytics', '010_ai_metering', '011_billing_catalog', '012_website_content', '013_calendar_test_credits', '014_calendar_credit_guards', '015_hosted_sites', '016_conversation_agent',
+  '009_analytics', '010_ai_metering', '011_billing_catalog', '012_website_content', '013_calendar_test_credits', '014_calendar_credit_guards', '015_hosted_sites', '016_conversation_agent', '017_conversation_menu_sources', '018_conversation_menu_source_guard', '019_conversation_reply_preview',
 ];
 
 class RecoveryError extends Error {

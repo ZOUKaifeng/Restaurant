@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, ApiError, onSessionExpired } from './api';
+import { api, ApiError, merchantRequest, onSessionExpired } from './api';
 import { assetApi, assetFileMime } from './asset-api';
-import type { Asset, AssetKind, AssetUploadAttempt } from './assets-types';
+import type { Asset, AssetUploadAttempt } from './assets-types';
 import { conversationClient, conversationWriteUncertain, eventBlocks, isConversationActive, validateConversationInput } from './conversation-client';
-import type { ConversationActionView, ConversationAttempt, ConversationState } from './conversation-types';
+import type { ConversationActionView, ConversationAttempt, ConversationState, ConversationTurnView } from './conversation-types';
 import AgentInfoPanel, { AgentConfirmationReview, AgentError, canReviewAgentAction } from './AgentInfoPanel';
 import type { AgentSnapshot } from './AgentInfoPanel';
 import { isMenuJobActive, menuApi } from './menu-api';
 import { isWebsiteJobActive, websiteApi } from './website-api';
 import WebsitePanel from './WebsitePanel';
 import type { Restaurant } from './types';
+import type { WebsiteJobStatus } from './website-types';
 import './agent-workspace.css';
 
 export interface AgentWorkspaceProps {
@@ -21,7 +22,49 @@ export const agentGuide = 'Share your restaurant name, opening hours, or a few p
 const labels: Record<string, string> = { read_workspace: 'Reading saved information', update_restaurant_info: 'Updating restaurant information',
   recognize_menu: 'Starting menu recognition', save_menu_draft: 'Saving menu draft', confirm_menu: 'Reviewing saved menu',
   generate_website: 'Starting website generation', prepare_publication: 'Preparing publication review', finish: 'Completing reply' };
+const legacyMenuReply = 'Menu recognition is queued. The result will be an unconfirmed draft. Review it in the menu panel and explicitly confirm it.';
+const legacyWebsiteReply = 'Website generation is queued and will create a new candidate version. Review the result in the website panel. Nothing has been published.';
 function object(value: unknown): Record<string, unknown> | null { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null; }
+function pendingJobId(action: ConversationActionView, tool: string): string | null {
+  if (action.tool_name !== tool || action.status !== 'succeeded') return null;
+  const result = object(action.result), id = result?.job_id;
+  return result?.pending_job === true && typeof id === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(id) ? id : null;
+}
+function recognitionJobId(action: ConversationActionView) { return pendingJobId(action, 'recognize_menu'); }
+function websiteReceipt(turn: ConversationTurnView) {
+  for (let i = turn.actions.length - 1; i >= 0; i--) {
+    const action = turn.actions[i], jobId = pendingJobId(action, 'generate_website');
+    if (!jobId) continue;
+    const result = object(action.result), outcome = object(result?.website_outcome);
+    const value = outcome?.status, versionId = outcome?.version_id;
+    const status: 'succeeded' | 'failed' | null = value === 'succeeded' || value === 'failed' ? value : null;
+    return { actionId: action.id, jobId, awaiting: result?.await_website_result === true && result.status === 'queued', status,
+      versionId: status === 'succeeded' && typeof versionId === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(versionId) ? versionId : null };
+  }
+  return null;
+}
+function isLegacyWebsiteReply(turn: ConversationTurnView, receipt: ReturnType<typeof websiteReceipt>) {
+  return !!receipt && !receipt.awaiting && turn.reply === legacyWebsiteReply
+    && !turn.actions.some(action => action.tool_name === 'finish' && action.status === 'succeeded');
+}
+function websiteActive(status: WebsiteJobStatus | null | undefined) { return status === 'queued' || status === 'running'; }
+function websiteTerminal(status: WebsiteJobStatus | null | undefined) { return status === 'succeeded' || status === 'failed'; }
+function findWebsiteJob(website: AgentSnapshot['website'] | undefined, jobId: string) {
+  return website?.jobs.find(job => job.id === jobId && job.kind === 'generate');
+}
+type LegacyWebsiteJob = { status: WebsiteJobStatus; versionId: string | null };
+async function readLegacyWebsiteJob(id: string, jobId: string, signal: AbortSignal): Promise<LegacyWebsiteJob | null> {
+  // 旧回执只有任务 ID，而网站状态仅列出最近的任务。
+  try {
+    const { data } = await merchantRequest<unknown>(`/restaurants/${encodeURIComponent(id)}/website/jobs/${jobId}`, { signal, session: true });
+    const job = object(data), status = job?.status, versionId = job?.result_version_id;
+    if (job?.id === jobId && job.kind === 'generate' && (status === 'queued' || status === 'running' || status === 'succeeded' || status === 'failed')) {
+      return { status, versionId: typeof versionId === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(versionId) ? versionId : null };
+    }
+  } catch { /* 旧任务读不到时，不用入队回执推断结果。 */ }
+  return null;
+}
+function isMenuReview(tool: string) { return tool === 'confirm_menu' || tool === 'save_menu_draft'; }
 export function hasAgentInfo(snapshot: AgentSnapshot): boolean {
   const restaurant = snapshot.restaurant.data;
   return ['description', 'cuisine_label', 'country_code', 'region', 'city', 'address_line1', 'address_line2', 'postal_code', 'contact_email', 'phone'].some(key => !!restaurant[key as keyof Restaurant])
@@ -56,15 +99,20 @@ function restoreAttempt(id: string): ConversationAttempt | null {
   } catch { /* 无效本地记录不会触发写请求。 */ }
   return null;
 }
-type Attachment = { file: File; kind: AssetKind; attempt: AssetUploadAttempt | null; asset: Asset | null };
+type Attachment = { file: File; attempt: AssetUploadAttempt | null; asset: Asset | null };
+type PendingSend = { request: Extract<ConversationAttempt, { kind: 'turn' }>; attachments: Attachment[] };
 export default function AgentWorkspace({ id, active = true, busy, onBusyChange, onDirtyChange, onUpdated }: AgentWorkspaceProps) {
   const [snapshot, setSnapshot] = useState<AgentSnapshot | null>(null), [conversation, setConversation] = useState<ConversationState | null>(null);
-  const [message, setMessage] = useState(''), [attachments, setAttachments] = useState<Attachment[]>([]), [kind, setKind] = useState<AssetKind>('restaurant_photo');
-  const [rights, setRights] = useState(false), [imageConsent, setImageConsent] = useState(false), [publicConsent, setPublicConsent] = useState(false), [choosingFiles, setChoosingFiles] = useState(false);
+  const [streamingPreview, setStreamingPreview] = useState<{ restaurantId: string; turnId: string; text: string } | null>(null);
+  const streamFlight = useRef<AbortController | null>(null), disabledStreams = useRef({ id, turns: new Set<string>() });
+  const [legacyWebsiteJobs, setLegacyWebsiteJobs] = useState(() => new Map<string, LegacyWebsiteJob>());
+  const legacyWebsiteJobsRef = useRef(legacyWebsiteJobs);
+  const [message, setMessage] = useState(''), [attachments, setAttachments] = useState<Attachment[]>([]);
   const [attempt, setAttempt] = useState<ConversationAttempt | null>(() => restoreAttempt(id));
   const [pending, setPending] = useState(false), [uploading, setUploading] = useState(false), [error, setError] = useState<unknown>(null), [readError, setReadError] = useState<unknown>(null);
   const [reading, setReading] = useState(true), [expired, setExpired] = useState(false), [visible, setVisible] = useState(() => typeof document === 'undefined' || !document.hidden);
   const [infoAvailable, setInfoAvailable] = useState(false), [collapsed, setCollapsed] = useState(false), [view, setView] = useState<'info' | 'preview'>('info');
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [manualDirty, setManualDirty] = useState(false), [websiteDirty, setWebsiteDirty] = useState(false), [manualBusy, setManualBusy] = useState(false), [websiteBusy, setWebsiteBusy] = useState(false);
   const [stale, setStale] = useState(false), [discardPrompt, setDiscardPrompt] = useState(false), [editorEpoch, setEditorEpoch] = useState(0);
   const [reviewAction, setReviewAction] = useState<{ turnId: string; action: ConversationActionView } | null>(null), [reviewed, setReviewed] = useState(false), [cancelTarget, setCancelTarget] = useState<string | null>(null);
@@ -76,6 +124,7 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
   const callbacks = useRef({ onBusyChange, onDirtyChange, onUpdated }); callbacks.current = { onBusyChange, onDirtyChange, onUpdated };
   const readFlight = useRef<AbortController | null>(null), writeFlight = useRef<AbortController | null>(null), mounted = useRef(false), needsRefresh = useRef(new Set<string>());
   const picker = useRef<HTMLInputElement>(null), bottom = useRef<HTMLDivElement>(null), initiallyLoaded = useRef(false), lastWebsite = useRef<string | null>(null);
+  const pendingSend = useRef<PendingSend | null>(null);
   const ownBusy = pending || uploading || manualBusy || websiteBusy;
   const locked = !active || !visible || expired || busy || ownBusy;
   const keepAttempt = useCallback((next: ConversationAttempt | null) => {
@@ -99,26 +148,34 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
   }, [dirty, ownBusy, acknowledged, conversation]);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; readFlight.current?.abort(); writeFlight.current?.abort(); callbacks.current.onBusyChange(false); };
+    return () => { mounted.current = false; readFlight.current?.abort(); writeFlight.current?.abort(); streamFlight.current?.abort(); callbacks.current.onBusyChange(false); };
   }, []);
   useEffect(() => {
     const changed = () => setVisible(!document.hidden);
     document.addEventListener('visibilitychange', changed); return () => document.removeEventListener('visibilitychange', changed);
   }, []);
   useEffect(() => onSessionExpired(() => {
-    context.current.expired = true; readFlight.current?.abort(); writeFlight.current?.abort(); keepAttempt(null);
+    context.current.expired = true; readFlight.current?.abort(); writeFlight.current?.abort(); streamFlight.current?.abort(); setStreamingPreview(null); keepAttempt(null);
+    pendingSend.current = null; attachmentsRef.current = [];
     setExpired(true); setSnapshot(null); setConversation(null); setAttachments([]); setMessage(''); setReviewAction(null);
   }), [keepAttempt]);
-  useEffect(() => { if (!active || !visible) { readFlight.current?.abort(); writeFlight.current?.abort(); } }, [active, visible]);
+  useEffect(() => { if (!active || !visible) { readFlight.current?.abort(); writeFlight.current?.abort(); streamFlight.current?.abort(); } }, [active, visible]);
   const applySnapshot = useCallback((next: AgentSnapshot, force = false) => {
     const previous = snapshotRef.current;
     const changed = !previous || previous.restaurant.etag !== next.restaurant.etag || (previous.menu.draft?.revision ?? 0) !== (next.menu.draft?.revision ?? 0);
-    if (dirtyRef.current && changed && !force) { setStale(true); return; }
+    if (dirtyRef.current && changed && !force) { setStale(true); return false; }
     snapshotRef.current = next; setSnapshot(next); callbacks.current.onUpdated(next.restaurant.data);
     if (!initiallyLoaded.current && hasAgentInfo(next)) setInfoAvailable(true);
-    const latest = [...next.website.versions].sort((a, b) => b.version_number - a.version_number)[0]?.id ?? next.website.publication.published_version_id;
-    if (latest && latest !== lastWebsite.current) { lastWebsite.current = latest; setView('preview'); setCollapsed(false); }
     if (force) { dirtyRef.current = false; setManualDirty(false); setWebsiteDirty(false); setStale(false); setDiscardPrompt(false); setEditorEpoch(value => value + 1); }
+    return true;
+  }, []);
+  const openNewPreview = useCallback((website: AgentSnapshot['website']) => {
+    const candidate = [...website.versions].sort((a, b) => b.version_number - a.version_number)[0];
+    const latest = candidate?.id ?? website.publication.published_version_id;
+    if (!latest || latest === lastWebsite.current || dirtyRef.current) return;
+    lastWebsite.current = latest;
+    // 即使轮询跳过任务运行阶段，预览面板也从真实的新版本初始化。
+    setPreviewKey(latest); setView('preview'); setCollapsed(false);
   }, []);
   const refreshSaved = useCallback(async () => {
     readFlight.current?.abort(); readFlight.current = null;
@@ -126,13 +183,14 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
     try {
       const next = await readSnapshot(id, controller.signal, snapshotRef.current ?? undefined);
       if (controller.signal.aborted || !mounted.current || context.current.id !== id || !context.current.active) throw new DOMException('请求已取消', 'AbortError');
-      applySnapshot(next, true); needsRefresh.current.clear(); setReadError(null); checkResult();
+      applySnapshot(next, true); openNewPreview(next.website); needsRefresh.current.clear(); setReadError(null); checkResult();
     } finally { if (readFlight.current === controller) readFlight.current = null; }
-  }, [id, applySnapshot, checkResult]);
+  }, [id, applySnapshot, openNewPreview, checkResult]);
   useEffect(() => {
     if (!active || !visible || expired || ownBusy || (busy && !ownBusy)) return;
     const controller = new AbortController(); readFlight.current?.abort(); readFlight.current = controller;
     let timer: number | undefined;
+    const unavailableLegacyJobs = new Set<string>();
     async function poll() {
       if (controller.signal.aborted) return;
       setReading(true);
@@ -145,9 +203,23 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
         for (const event of committed) for (const block of eventBlocks(event)) blocks.add(block);
         if (previous?.menu.jobs.some(isMenuJobActive)) blocks.add('menu');
         if (previous?.website.jobs.some(isWebsiteJobActive)) blocks.add('website');
-        const recognitionJobIds = new Set(state.turns.flatMap(turn => turn.actions).filter(action => action.status === 'succeeded' && action.tool_name === 'recognize_menu')
-          .map(action => object(action.result)?.job_id).filter((jobId): jobId is string => typeof jobId === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(jobId)));
+        const recognitionJobIds = new Set(state.turns.flatMap(turn => turn.actions).map(recognitionJobId).filter(jobId => jobId !== null));
         if ([...recognitionJobIds].some(jobId => !previous?.menu.jobs.some(job => job.id === jobId && !isMenuJobActive(job)))) blocks.add('menu');
+        const oldTurns = conversationRef.current?.turns ?? [];
+        const merged = new Map(oldTurns.map(turn => [turn.id, turn])); state.turns.forEach(turn => merged.set(turn.id, turn));
+        const websiteTurns = [...merged.values()].flatMap(turn => {
+          const receipt = websiteReceipt(turn);
+          return receipt ? [{ turn, receipt, legacy: isLegacyWebsiteReply(turn, receipt) }] : [];
+        });
+        const legacyJobs = legacyWebsiteJobsRef.current;
+        if (websiteTurns.some(({ turn, receipt, legacy }) => {
+          const oldTurn = oldTurns.find(old => old.id === turn.id), oldReceipt = oldTurn && websiteReceipt(oldTurn);
+          const tracking = isConversationActive(turn.status) || oldTurn?.status !== turn.status;
+          return oldReceipt?.jobId !== receipt.jobId || oldReceipt.status !== receipt.status || oldReceipt.versionId !== receipt.versionId
+            || (tracking && (receipt.versionId ? !previous?.website.versions.some(version => version.id === receipt.versionId)
+              : !receipt.status && !websiteTerminal(findWebsiteJob(previous?.website, receipt.jobId)?.status)))
+            || (legacy && !receipt.status && websiteActive(legacyJobs.get(receipt.jobId)?.status));
+        })) blocks.add('website');
         let next = previous;
         if (!next || blocks.size > 0 || !initiallyLoaded.current) next = await readSnapshot(id, controller.signal, previous ?? undefined, blocks.size ? blocks : undefined);
         if (next) {
@@ -158,11 +230,26 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
           }));
           next = { ...next, assets: [...next.assets, ...attached.filter((asset): asset is Asset => asset !== null)] };
         }
+        const legacyJobIds = [...new Set(websiteTurns.filter(({ legacy, receipt }) => legacy && !receipt.status).map(({ receipt }) => receipt.jobId))];
+        const checkedLegacyJobs = await Promise.all(legacyJobIds.map(async jobId => {
+          const saved = legacyJobs.get(jobId), job = findWebsiteJob(next?.website, jobId);
+          if (job && (!websiteTerminal(saved?.status) || websiteTerminal(job.status))) return [jobId, { status: job.status, versionId: job.result_version_id }] as const;
+          if (websiteTerminal(saved?.status) || unavailableLegacyJobs.has(jobId)) return [jobId, saved] as const;
+          const checked = await readLegacyWebsiteJob(id, jobId, controller.signal);
+          if (!checked) unavailableLegacyJobs.add(jobId);
+          return [jobId, checked] as const;
+        }));
         if (controller.signal.aborted || !mounted.current || context.current.id !== id || !context.current.active) return;
-        if (next) applySnapshot(next);
+        const resolvedLegacyJobs = new Map(legacyJobs);
+        let legacyJobsChanged = false;
+        for (const [jobId, job] of checkedLegacyJobs) {
+          const saved = legacyJobs.get(jobId);
+          if (job && (job.status !== saved?.status || job.versionId !== saved.versionId)) { resolvedLegacyJobs.set(jobId, job); legacyJobsChanged = true; }
+          if (!job) legacyJobsChanged = resolvedLegacyJobs.delete(jobId) || legacyJobsChanged;
+        }
+        if (legacyJobsChanged) { legacyWebsiteJobsRef.current = resolvedLegacyJobs; setLegacyWebsiteJobs(resolvedLegacyJobs); }
+        const adoptedWebsite = next && applySnapshot(next) ? next.website : null;
         needsRefresh.current.clear(); initiallyLoaded.current = true;
-        const oldTurns = conversationRef.current?.turns ?? [];
-        const merged = new Map(oldTurns.map(turn => [turn.id, turn])); state.turns.forEach(turn => merged.set(turn.id, turn));
         const oldEvents = conversationRef.current?.events ?? [];
         const mergedEvents = [...oldEvents, ...state.events].slice(-400);
         const nextConversation = { ...state, turns: [...merged.values()].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)), events: mergedEvents };
@@ -178,7 +265,8 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
         if (realWrite || menuJobWritten) { setInfoAvailable(true); setView('info'); setCollapsed(false); }
         const publicationReviewReady = state.turns.some(turn => turn.actions.some(action => action.status === 'succeeded' && action.tool_name === 'prepare_publication'
           && object(action.result)?.needs_user_review === true && next?.website.versions.some(version => version.id === object(action.result)?.version_id)));
-        if ((next?.website.versions.length && next.website.versions.some(version => !previous?.website.versions.some(old => old.id === version.id))) || (publicationReviewReady && state.events.some(event => event.type === 'tool_succeeded' && object(event.payload)?.tool_name === 'prepare_publication'))) { setView('preview'); setCollapsed(false); }
+        if (adoptedWebsite) openNewPreview(adoptedWebsite);
+        if (publicationReviewReady && state.events.some(event => event.type === 'tool_succeeded' && object(event.payload)?.tool_name === 'prepare_publication')) { setView('preview'); setCollapsed(false); }
         if (ackRef.current && state.turns.some(turn => turn.id === ackRef.current)) { ackRef.current = null; setAcknowledged(null); }
         const retained = attemptRef.current;
         if (retained?.kind === 'cancel') {
@@ -189,7 +277,8 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
           if (action && action.status !== 'pending') keepAttempt(null);
         }
         setReadError(null); setReading(false);
-        const hasActive = state.turns.some(turn => isConversationActive(turn.status)) || !!ackRef.current || !!next?.menu.jobs.some(isMenuJobActive) || !!next?.website.jobs.some(isWebsiteJobActive);
+        const hasActive = state.turns.some(turn => isConversationActive(turn.status)) || !!ackRef.current || !!next?.menu.jobs.some(isMenuJobActive)
+          || !!next?.website.jobs.some(isWebsiteJobActive) || legacyJobIds.some(jobId => websiteActive(resolvedLegacyJobs.get(jobId)?.status));
         if (hasActive || state.events.length === 200) timer = window.setTimeout(() => void poll(), 2000);
       } catch (caught) {
         if (!controller.signal.aborted && mounted.current) { setReadError(caught); setReading(false); }
@@ -197,113 +286,211 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
     }
     void poll();
     return () => { controller.abort(); if (timer !== undefined) window.clearTimeout(timer); if (readFlight.current === controller) readFlight.current = null; };
-  }, [id, active, visible, expired, reload, ownBusy, busy, applySnapshot, keepAttempt]);
-  useEffect(() => { bottom.current?.scrollIntoView?.({ block: 'end', behavior: 'instant' }); }, [conversation?.turns, pending]);
+  }, [id, active, visible, expired, reload, ownBusy, busy, applySnapshot, openNewPreview, keepAttempt]);
+  const streamTurnId = conversation?.turns.findLast(turn => turn.restaurant_id === id && isConversationActive(turn.status))?.id;
+  useEffect(() => {
+    if (disabledStreams.current.id !== id) disabledStreams.current = { id, turns: new Set() };
+    setStreamingPreview(null);
+    if (!active || !visible || expired || !streamTurnId || disabledStreams.current.turns.has(streamTurnId)) return;
+    const turnId = streamTurnId, controller = new AbortController();
+    streamFlight.current = controller;
+    let timer: number | undefined, terminal = false;
+    const current = () => !controller.signal.aborted && mounted.current && context.current.id === id
+      && context.current.active && context.current.visible && !context.current.expired
+      && conversationRef.current?.turns.findLast(turn => turn.restaurant_id === id && isConversationActive(turn.status))?.id === turnId;
+    async function connect() {
+      if (!current() || terminal) return;
+      try {
+        await conversationClient.stream(id, turnId, update => {
+          if (!current() || terminal) return;
+          if (!isConversationActive(update.status)) {
+            terminal = true; setStreamingPreview(null); checkResult();
+          } else {
+            setStreamingPreview(update.status === 'running' && update.preview !== null
+              ? { restaurantId: id, turnId, text: update.preview } : null);
+          }
+        }, controller.signal);
+      } catch (caught) {
+        if (!current()) return;
+        const retryable = caught instanceof ApiError && (caught.status === 0 || caught.status >= 500 &&
+          !['RESPONSE_INVALID', 'UNAUTHENTICATED', 'FORBIDDEN', 'SESSION_INVALID', 'NOT_FOUND', 'REQUEST_INVALID'].includes(caught.code));
+        if (!retryable) {
+          disabledStreams.current.turns.add(turnId); setStreamingPreview(null); return;
+        }
+      }
+      if (current() && !terminal) timer = window.setTimeout(() => { timer = undefined; void connect(); }, 1000);
+    }
+    void connect();
+    return () => {
+      controller.abort(); if (timer !== undefined) window.clearTimeout(timer);
+      if (streamFlight.current === controller) streamFlight.current = null;
+    };
+  }, [id, active, visible, expired, streamTurnId, checkResult]);
+  useEffect(() => { bottom.current?.scrollIntoView?.({ block: 'end', behavior: 'instant' }); }, [conversation?.turns, pending, streamingPreview]);
   const hasWebsite = !!snapshot && (snapshot.website.versions.length > 0 || snapshot.website.publication.published_version_id !== null);
   const canShowRight = infoAvailable || hasWebsite;
   const waitingTurn = conversation?.turns.find(turn => turn.status === 'waiting_confirmation');
   const activeTurn = conversation?.turns.find(turn => isConversationActive(turn.status) || turn.status === 'waiting_confirmation');
-  const hasJobs = !!snapshot?.menu.jobs.some(isMenuJobActive) || !!snapshot?.website.jobs.some(isWebsiteJobActive);
+  const turnViews = conversation?.turns.map(turn => {
+    const receipt = websiteReceipt(turn);
+    const turnActive = isConversationActive(turn.status), legacyWebsite = isLegacyWebsiteReply(turn, receipt);
+    const websiteJob = receipt && findWebsiteJob(snapshot?.website, receipt.jobId);
+    const legacyJob = legacyWebsite && receipt ? legacyWebsiteJobs.get(receipt.jobId) : undefined;
+    const websiteStatus = receipt?.status ?? (websiteTerminal(legacyJob?.status) ? legacyJob?.status : websiteJob?.status ?? legacyJob?.status);
+    const buildingWebsite = turnActive && !!receipt && !websiteTerminal(websiteStatus)
+      && (websiteActive(websiteStatus) || receipt.awaiting);
+    const websiteVersion = websiteJob?.result_version_id ?? receipt?.versionId ?? legacyJob?.versionId;
+    let websiteMessage = !turnActive && websiteStatus === 'failed' ? 'Website generation failed.' : null;
+    if (!turnActive && !websiteMessage && (legacyWebsite || !turn.reply)) {
+      if (websiteStatus === 'succeeded' && websiteVersion && (legacyWebsite || turn.status === 'succeeded')) websiteMessage = 'Website generation completed.';
+      else if (legacyWebsite) websiteMessage = websiteStatus === 'queued' ? 'Website generation is queued.'
+        : websiteStatus === 'running' ? 'Website generation is running.' : 'Website generation result is unavailable.';
+    }
+    const jobId = turn.actions.map(recognitionJobId).find(id => id !== null);
+    const job = snapshot?.menu.jobs.find(job => job.id === jobId);
+    const jobActive = !!job && isMenuJobActive(job);
+    const readingMenu = jobActive && turnActive;
+    const terminalJob = job && !jobActive ? job : null;
+    let progress = null;
+    if (buildingWebsite) progress = 'Building website…';
+    else if (readingMenu) progress = 'Reading menu…';
+    else if (turnActive && !turn.reply && websiteTerminal(websiteStatus)) progress = 'Preparing reply…';
+    else if (turn.status === 'running' && !turn.reply) {
+      if (terminalJob && !receipt) progress = 'Preparing reply…';
+      else if (!jobId && !receipt && turn.asset_ids.length > 0 && !turn.actions.some(action => action.status === 'pending')) progress = 'Reading screenshots…';
+    }
+    const receiptStatus = jobId ? object(object(turn.actions.find(action => recognitionJobId(action) === jobId)?.result)?.menu_outcome)?.status : null;
+    const jobStatus = job?.status ?? (receiptStatus === 'superseded' ? 'succeeded' :
+      receiptStatus === 'succeeded' || receiptStatus === 'failed' ? receiptStatus : undefined);
+    const showMenuStatus = (jobStatus === 'succeeded' || jobStatus === 'failed') &&
+      (turn.reply === legacyMenuReply || (!turn.reply && !turnActive));
+    const menuStatus = showMenuStatus ? (jobStatus === 'succeeded' ? 'Menu recognition completed.' : 'Menu recognition failed.') : null;
+    const replyPreview = active && visible && !expired && turnActive && !turn.reply && streamingPreview?.restaurantId === id
+      && streamingPreview.turnId === turn.id ? streamingPreview.text : null;
+    return { turn, jobId, readingMenu, progress, menuStatus, jobStatus, receipt, websiteStatus, websiteMessage, buildingWebsite, legacyWebsite, replyPreview };
+  }) ?? [];
+  const activeMenuJobs = snapshot?.menu.jobs.filter(isMenuJobActive) ?? [];
+  const backgroundMenuJobs = activeMenuJobs.filter(job => !turnViews.some(turn => turn.readingMenu && turn.jobId === job.id));
+  const activeWebsiteJobs = snapshot?.website.jobs.filter(isWebsiteJobActive) ?? [];
+  const representedWebsiteIds = new Set(turnViews.flatMap(view => view.receipt && (view.buildingWebsite
+    || (isConversationActive(view.turn.status) && websiteTerminal(view.websiteStatus))) ? [view.receipt.jobId] : []));
+  const backgroundWebsiteJobs = activeWebsiteJobs.filter(job => job.kind !== 'generate' || !representedWebsiteIds.has(job.id));
+  const panelWebsite = snapshot?.website && (backgroundWebsiteJobs.length < activeWebsiteJobs.length ? { ...snapshot.website,
+    jobs: snapshot.website.jobs.filter(job => job.kind !== 'generate' || !isWebsiteJobActive(job) || !representedWebsiteIds.has(job.id)) } : snapshot.website);
+  const hasLegacyWebsiteJob = turnViews.some(view => view.legacyWebsite && websiteActive(view.websiteStatus));
+  const hasJobs = activeMenuJobs.length > 0 || activeWebsiteJobs.length > 0 || hasLegacyWebsiteJob;
   const sendLocked = locked || !!attempt || reading || !!readError || !snapshot || !conversation?.model_configured || stale || dirtyRef.current || !!activeTurn || !!acknowledged || hasJobs;
-  async function execute(request: ConversationAttempt, retry = false) {
-    if (locked || writeFlight.current || request.restaurantId !== id) return;
-    const controller = new AbortController(); writeFlight.current = controller; readFlight.current?.abort(); setPending(true); setError(null); keepAttempt(request);
+  async function execute(request: ConversationAttempt, retry = false, sending?: PendingSend) {
+    if (locked || writeFlight.current || request.restaurantId !== id || !mounted.current || !context.current.active || !context.current.visible || context.current.expired) return;
+    const controller = new AbortController(); writeFlight.current = controller; readFlight.current?.abort(); setPending(true); setError(null);
+    const current = () => !controller.signal.aborted && mounted.current && context.current.id === id && context.current.active && context.current.visible && !context.current.expired;
+    if (!sending) keepAttempt(request);
     try {
+      if (sending) {
+        setUploading(sending.attachments.some(item => !item.asset));
+        for (let i = 0; i < sending.attachments.length; i++) {
+          if (!current()) return;
+          const item = sending.attachments[i];
+          if (item.asset) continue;
+          const uploadAttempt = item.attempt ?? { file: item.file, kind: 'restaurant_photo' as const, rights: true, key: crypto.randomUUID() };
+          sending.attachments = sending.attachments.map((entry, index) => index === i ? { ...entry, attempt: uploadAttempt } : entry);
+          attachmentsRef.current = sending.attachments; setAttachments(sending.attachments);
+          const result = await assetApi.upload(id, uploadAttempt, controller.signal);
+          if (!current()) return;
+          sending.attachments = sending.attachments.map((entry, index) => index === i ? { ...entry, asset: result.data } : entry);
+          attachmentsRef.current = sending.attachments; setAttachments(sending.attachments);
+        }
+        if (!current()) return;
+        request = { ...sending.request, body: { ...sending.request.body, asset_ids: sending.attachments.map(item => item.asset!.id) } };
+        keepAttempt(request); pendingSend.current = null; setUploading(false);
+      }
       if (retry) {
         const checked = await conversationClient.get(id, '0', controller.signal);
-        if (controller.signal.aborted) return;
+        if (!current()) return;
         if (request.kind === 'cancel') {
-          const target = checked.turns.find(turn => turn.id === request.turnId);
+          const turnId = request.turnId;
+          const target = checked.turns.find(turn => turn.id === turnId);
           if (!target) throw new ApiError(409, 'CANCELLATION_STATUS_UNAVAILABLE');
           if (!isConversationActive(target.status) && target.status !== 'waiting_confirmation') {
             keepAttempt(null); setCancelTarget(null); checkResult(); return;
           }
         }
       }
-      if (controller.signal.aborted) return;
+      if (!current()) return;
       if (request.kind === 'turn') {
         const accepted = await conversationClient.turn(id, request.body, request.key, controller.signal);
-        if (controller.signal.aborted) return;
-        ackRef.current = accepted.turn_id; setAcknowledged(accepted.turn_id); keepAttempt(null); setMessage(''); setAttachments([]); setRights(false); setImageConsent(false); setPublicConsent(false);
+        if (!current()) return;
+        ackRef.current = accepted.turn_id; setAcknowledged(accepted.turn_id); keepAttempt(null); setMessage(''); attachmentsRef.current = []; setAttachments([]); pendingSend.current = null;
       } else if (request.kind === 'confirm') {
         await conversationClient.confirm(id, request.turnId, request.body, controller.signal);
-        if (controller.signal.aborted) return;
+        if (!current()) return;
         setReviewAction(null); setReviewed(false);
       } else {
         await conversationClient.cancel(id, request.turnId, controller.signal);
-        if (controller.signal.aborted) return;
+        if (!current()) return;
         setCancelTarget(null);
       }
       needsRefresh.current = new Set(['restaurant', 'menu', 'website', 'assets']); checkResult();
     } catch (caught) {
-      if (mounted.current) {
+      if (current()) {
+        if (sending && pendingSend.current === sending && caught instanceof ApiError && caught.status >= 400 && caught.status < 500 && !conversationWriteUncertain(caught)) {
+          pendingSend.current = null;
+          const next = sending.attachments.map(item => item.asset ? item : { ...item, attempt: null });
+          attachmentsRef.current = next; setAttachments(next);
+        }
         if (request.kind === 'cancel' && (retry || conversationWriteUncertain(caught))) setCancelTarget(null);
-        if (!conversationWriteUncertain(caught) && !controller.signal.aborted && !(request.kind === 'cancel' && retry)) keepAttempt(null);
-        if (!controller.signal.aborted) setError(caught);
+        if (!conversationWriteUncertain(caught) && !(request.kind === 'cancel' && retry)) keepAttempt(null);
+        setError(caught);
         if (caught instanceof ApiError && (caught.status === 412 || caught.status === 428 || /REVISION_CONFLICT/.test(caught.code))) setStale(true);
       }
-    } finally { if (writeFlight.current === controller) { writeFlight.current = null; if (mounted.current) setPending(false); } }
+    } finally { if (writeFlight.current === controller) { writeFlight.current = null; if (mounted.current) { setPending(false); setUploading(false); } } }
   }
   function send(event: FormEvent) {
-    event.preventDefault(); if (sendLocked || !snapshot || !message.trim() || attachments.some(item => !item.asset)) return;
-    void execute({ kind: 'turn', restaurantId: id, key: crypto.randomUUID(), body: { message, asset_ids: attachments.map(item => item.asset!.id), image_consent: imageConsent,
-      public_assets_confirmed: publicConsent, expected_restaurant_revision: snapshot.restaurant.data.revision, expected_menu_revision: snapshot.menu.draft?.revision ?? 0 } });
-  }
-  function selectFiles(files: File[]) {
-    if (locked || attempt || attachments.some(item => item.attempt && !item.asset)) return;
+    event.preventDefault(); if (sendLocked || writeFlight.current || !snapshot || (!message.trim() && !attachmentsRef.current.length)) return;
     try {
-      if (attachments.length + files.length > 8 || (kind === 'menu_source' && attachments.filter(item => item.kind === 'menu_source').length + files.length > 4)) throw new ApiError(422, 'ATTACHMENT_LIMIT');
-      files.forEach(file => assetFileMime(file, kind));
-      const next = [...attachments, ...files.map(file => ({ file, kind, attempt: null, asset: null }))]; attachmentsRef.current = next; setAttachments(next);
-      setRights(false); setImageConsent(false); setPublicConsent(false); setError(null);
+      const files = pendingSend.current?.attachments ?? attachmentsRef.current;
+      if (files.length > 8) throw new ApiError(422, 'ATTACHMENT_LIMIT');
+      files.forEach(item => assetFileMime(item.file, 'restaurant_photo'));
+      const sending = pendingSend.current ?? { attachments: files, request: { kind: 'turn' as const, restaurantId: id, key: crypto.randomUUID(), body: validateConversationInput({
+        message: message.trim() ? message : 'Read the attached images and help me set up my restaurant.', asset_ids: [], image_consent: files.length > 0,
+        public_assets_confirmed: true, expected_restaurant_revision: snapshot.restaurant.data.revision, expected_menu_revision: snapshot.menu.draft?.revision ?? 0,
+      }) } };
+      pendingSend.current = sending;
+      void execute(sending.request, false, sending);
     } catch (caught) { setError(caught); }
   }
-  async function uploadFiles() {
-    if (locked || !rights || writeFlight.current || !attachments.length) return;
-    const controller = new AbortController(); writeFlight.current = controller; readFlight.current?.abort(); setUploading(true); setError(null);
-    let queue = attachmentsRef.current, currentIndex = -1;
+  function selectFiles(files: File[]) {
+    if (locked || writeFlight.current || attemptRef.current || pendingSend.current) return;
     try {
-      for (let i = 0; i < queue.length; i++) {
-        if (queue[i].asset) continue;
-        currentIndex = i;
-        const uploadAttempt = queue[i].attempt ?? { file: queue[i].file, kind: queue[i].kind, rights: true, key: crypto.randomUUID() };
-        queue = queue.map((item, index) => index === i ? { ...item, attempt: uploadAttempt } : item); attachmentsRef.current = queue; setAttachments(queue);
-        const result = await assetApi.upload(id, uploadAttempt, controller.signal);
-        if (controller.signal.aborted || !mounted.current) return;
-        queue = queue.map((item, index) => index === i ? { ...item, asset: result.data } : item); attachmentsRef.current = queue; setAttachments(queue);
-      }
-      // 上传仅保留附件元数据，不冒充 Agent 已写入餐厅信息。
-      needsRefresh.current.add('assets'); checkResult();
-    } catch (caught) {
-      if (!controller.signal.aborted && mounted.current) {
-        if (!conversationWriteUncertain(caught) && currentIndex >= 0) {
-          queue = queue.map((item, index) => index === currentIndex ? { ...item, attempt: null } : item);
-          attachmentsRef.current = queue; setAttachments(queue); setRights(false); setImageConsent(false); setPublicConsent(false);
-        }
-        setError(caught);
-      }
-    }
-    finally { if (writeFlight.current === controller) { writeFlight.current = null; if (mounted.current) setUploading(false); } }
+      if (attachmentsRef.current.length + files.length > 8) throw new ApiError(422, 'ATTACHMENT_LIMIT');
+      files.forEach(file => assetFileMime(file, 'restaurant_photo'));
+      const next = [...attachmentsRef.current, ...files.map(file => ({ file, attempt: null, asset: null }))]; attachmentsRef.current = next; setAttachments(next);
+      setError(null);
+    } catch (caught) { setError(caught); }
   }
   function openReview(turnId: string, action: ConversationActionView) { setReviewAction({ turnId, action }); setReviewed(false); }
   const reviewCurrent = reviewAction && conversation?.turns.find(turn => turn.id === reviewAction.turnId && turn.status === 'waiting_confirmation')?.actions.find(action => action.id === reviewAction.action.id && action.status === 'pending');
   const reviewSignature = JSON.stringify(reviewAction?.action.result);
   const reviewStale = !reviewCurrent || !snapshot || !canReviewAgentAction(reviewCurrent) || JSON.stringify(reviewCurrent.result) !== reviewSignature || stale || dirtyRef.current
     || object(reviewCurrent.result)?.expected_restaurant_revision !== snapshot.restaurant.data.revision
-    || object(reviewCurrent.result)?.expected_menu_revision !== (snapshot.menu.draft?.revision ?? 0);
-  const attachmentLocked = locked || !!attempt || attachments.some(item => item.attempt !== null && item.asset === null);
+    || (isMenuReview(reviewCurrent.tool_name) && object(reviewCurrent.result)?.expected_menu_revision !== (snapshot.menu.draft?.revision ?? 0));
+  const attachmentLocked = locked || !!attempt || !!pendingSend.current;
   if (expired) return <p role="alert">Session expired. Sign in again; no request will be replayed.</p>;
   return <section className={`agent-workspace${canShowRight && !collapsed ? ' agent-with-panel' : ''}`} aria-label="Restaurant agent workspace">
     <div className={`agent-chat${conversation?.turns.length ? '' : ' agent-chat-empty'}`}>
       {canShowRight && collapsed && <button type="button" className="agent-expand" onClick={() => setCollapsed(false)}>Open {view === 'preview' && hasWebsite ? 'Preview' : 'Info'}</button>}
       {!!conversation?.turns.length && <div className="agent-messages" role="log" aria-label="Conversation">
-        {conversation.turns.map(turn => <article className="agent-turn" key={turn.id}>
+        {turnViews.map(({ turn, progress, menuStatus, jobStatus, receipt, websiteStatus, websiteMessage, legacyWebsite, replyPreview }) => <article className="agent-turn" key={turn.id}>
           <div className="agent-user-message"><p>{turn.message}</p>{turn.asset_ids.length > 0 && <ul className="agent-attachment-names">{turn.asset_ids.map(assetId => <li key={assetId}>{snapshot?.assets.find(asset => asset.id === assetId)?.original_filename ?? 'Unavailable attached file'}</li>)}</ul>}</div>
-          {turn.actions.length > 0 && <details className="agent-tool-progress"><summary>{turn.status === 'running' ? 'Working' : turn.status === 'waiting_confirmation' ? 'Your confirmation is needed' : turn.status === 'failed' ? 'Stopped' : 'Recorded actions'} · {turn.actions.length}</summary><ul>{turn.actions.map(action => <li key={action.id}>{labels[action.tool_name] ?? 'Agent action'} · {action.status}{typeof object(action.result)?.job_id === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(String(object(action.result)?.job_id)) && <span> · Job {String(object(action.result)?.job_id)}</span>}</li>)}</ul></details>}
-          {turn.reply && <p className="agent-reply">{turn.reply}</p>}
+          {progress && <p className="agent-muted" role="status">{progress}</p>}
+          {turn.actions.length > 0 && <details className="agent-tool-progress"><summary>{turn.status === 'running' && !progress ? 'Working' : turn.status === 'waiting_confirmation' ? 'Your confirmation is needed' : turn.status === 'failed' ? 'Stopped' : 'Recorded actions'} · {turn.actions.length}</summary><ul>{turn.actions.map(action => <li key={action.id}>{labels[action.tool_name] ?? 'Agent action'} · {recognitionJobId(action) ? jobStatus ?? 'queued' : receipt?.actionId === action.id ? websiteStatus ?? (receipt.awaiting && isConversationActive(turn.status) ? 'queued' : 'result unavailable') : action.status}{typeof object(action.result)?.job_id === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(String(object(action.result)?.job_id)) && <span> · Job {String(object(action.result)?.job_id)}</span>}</li>)}</ul></details>}
+          {menuStatus && <p className="agent-muted">{menuStatus}</p>}
+          {websiteMessage && <p className={websiteStatus === 'failed' ? 'agent-error' : 'agent-muted'}>{websiteMessage}</p>}
+          {replyPreview !== null && <p className="agent-reply" aria-label="Reply preview">{replyPreview}</p>}
+          {!menuStatus && !(websiteMessage && legacyWebsite) && turn.reply && <p className="agent-reply">{turn.reply}</p>}
           {turn.status === 'failed' && <p className="agent-error">This turn failed. No automatic retry. {turn.error_code && /^[A-Z0-9_]{1,150}$/.test(turn.error_code) ? turn.error_code : ''}</p>}
           {turn.status === 'cancelled' && <p className="agent-muted">Cancelled · previously saved changes are retained.</p>}
-          {turn.status === 'waiting_confirmation' && turn.actions.filter(action => action.status === 'pending' && object(action.result)?.needs_user_confirmation === true).map(action => <button type="button" key={action.id} disabled={locked || !!attempt} onClick={() => openReview(turn.id, action)}>Review {action.tool_name === 'confirm_menu' || action.tool_name === 'save_menu_draft' ? 'menu' : 'changes'}</button>)}
+          {turn.status === 'waiting_confirmation' && turn.actions.filter(action => action.status === 'pending' && object(action.result)?.needs_user_confirmation === true).map(action => <button type="button" key={action.id} disabled={locked || !!attempt} onClick={() => openReview(turn.id, action)}>Review {isMenuReview(action.tool_name) ? 'menu' : 'changes'}</button>)}
           {(isConversationActive(turn.status) || turn.status === 'waiting_confirmation') && <button type="button" className="agent-text-button" disabled={locked || !!attempt} onClick={() => setCancelTarget(turn.id)}>Cancel turn…</button>}
         </article>)}<div ref={bottom} />
       </div>}
@@ -315,30 +502,22 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
         {stale && <div className="agent-notice"><p>Saved data changed. Manual edits have not been overwritten.</p><button type="button" disabled={locked} onClick={() => setDiscardPrompt(true)}>Discard and reload…</button></div>}
         {acknowledged && <p className="agent-muted" role="status">Turn accepted. Reading its recorded status.</p>}
         {!reading && conversation && !conversation.model_configured && (conversation.turns.length > 0 || !!message.trim()) && <p className="agent-muted">AI is not configured. No simulated replies are available.</p>}
-        {hasJobs && <details className="agent-tool-progress"><summary>Background tools are working</summary>{snapshot?.menu.jobs.filter(isMenuJobActive).map(job => <p key={job.id}>Menu recognition · {job.status} · {job.id}</p>)}{snapshot?.website.jobs.filter(isWebsiteJobActive).map(job => <p key={job.id}>Website generation · {job.status} · {job.id}</p>)}</details>}
+        {(backgroundMenuJobs.length > 0 || backgroundWebsiteJobs.length > 0) && <details className="agent-tool-progress"><summary>Background tools are working</summary>{backgroundMenuJobs.map(job => <p key={job.id}>Menu recognition · {job.status} · {job.id}</p>)}{backgroundWebsiteJobs.map(job => <p key={job.id}>Website generation · {job.status} · {job.id}</p>)}</details>}
         <form className="agent-composer" onSubmit={send} onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { e.preventDefault(); selectFiles(Array.from(e.dataTransfer.files)); }}>
-          <textarea aria-label="Message your restaurant agent" rows={2} maxLength={8000} placeholder="Message your restaurant agent" value={attempt?.kind === 'turn' ? attempt.body.message : message} disabled={locked || !!attempt} onChange={e => setMessage(e.target.value)} onPaste={e => { const files = Array.from(e.clipboardData.files).filter(file => file.type.startsWith('image/')); if (files.length) { e.preventDefault(); selectFiles(files); } }} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
-          {attachments.length > 0 && <div className="agent-attachments"><ul>{attachments.map((item, index) => <li key={index}><span>{item.asset?.original_filename ?? item.file.name} · {item.asset ? 'Uploaded' : item.attempt ? 'Upload unconfirmed' : 'Not uploaded'}</span><button type="button" disabled={attachmentLocked} aria-label={`Remove ${item.file.name}`} onClick={() => { setAttachments(current => current.filter((_, i) => i !== index)); setImageConsent(false); setPublicConsent(false); setRights(false); }}>Remove</button></li>)}</ul>
-            <label className="agent-check"><input type="checkbox" checked={rights} disabled={attachmentLocked} onChange={e => setRights(e.target.checked)} />I own or have permission to use these files.</label>
-            <button type="button" disabled={locked || !rights || !!attempt || attachments.every(item => item.asset)} onClick={() => void uploadFiles()}>{uploading ? 'Uploading…' : attachments.some(item => item.attempt && !item.asset) ? 'Retry original upload' : 'Upload files'}</button>
-            <label className="agent-check"><input type="checkbox" checked={imageConsent} disabled={locked || !!attempt} onChange={e => setImageConsent(e.target.checked)} />I authorize sending these images to AI for processing.</label>
-            <label className="agent-check"><input type="checkbox" checked={publicConsent} disabled={locked || !!attempt} onChange={e => setPublicConsent(e.target.checked)} />I authorize using these files on my public website.</label>
-            {!imageConsent && <p className="agent-muted">Without image consent, only file metadata is attached. Images are not sent to AI.</p>}
-          </div>}
-          <div className="agent-composer-controls"><div className="agent-attach-controls"><input ref={picker} type="file" hidden multiple accept={kind === 'menu_source' ? '.jpg,.jpeg,.png,.pdf' : '.jpg,.jpeg,.png'} onChange={e => { selectFiles(Array.from(e.target.files ?? [])); e.target.value = ''; setChoosingFiles(false); }} /><button type="button" aria-label="Attach photos or files" disabled={attachmentLocked || attachments.length >= 8} onClick={() => setChoosingFiles(true)}>Attach</button></div><button type="submit" className="agent-send" disabled={sendLocked || !message.trim() || attachments.some(item => !item.asset)}>{pending ? 'Sending…' : 'Send'}</button></div>
+          <textarea aria-label="Message your restaurant agent" rows={2} maxLength={8000} placeholder="Message your restaurant agent" value={attempt?.kind === 'turn' ? attempt.body.message : message} disabled={locked || !!attempt || !!pendingSend.current} onChange={e => setMessage(e.target.value)} onPaste={e => { const files = Array.from(e.clipboardData.files).filter(file => file.type.startsWith('image/')); if (files.length) { e.preventDefault(); selectFiles(files); } }} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
+          {attachments.length > 0 && <div className="agent-attachments"><ul>{attachments.map((item, index) => <li key={index}><span>{item.asset?.original_filename ?? item.file.name} · {item.asset ? 'Uploaded' : uploading && item.attempt ? 'Uploading…' : item.attempt ? 'Upload unconfirmed' : 'Pending'}</span><button type="button" disabled={attachmentLocked} aria-label={`Remove ${item.file.name}`} onClick={() => { const next = attachmentsRef.current.filter((_, i) => i !== index); attachmentsRef.current = next; setAttachments(next); }}>Remove</button></li>)}</ul></div>}
+          <div className="agent-composer-controls"><div className="agent-attach-controls"><input ref={picker} type="file" hidden multiple accept=".jpg,.jpeg,.png" onChange={e => { selectFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} /><button type="button" aria-label="Attach photos" disabled={attachmentLocked || attachments.length >= 8} onClick={() => picker.current?.click()}>Attach</button></div><button type="submit" className="agent-send" disabled={sendLocked || (!message.trim() && attachments.length === 0)}>{pending ? 'Sending…' : 'Send'}</button></div>
         </form>
-        {!!conversation?.turns.length && attachments.length === 0 && <details className="agent-tool-progress"><summary>Website permissions</summary><label className="agent-check"><input type="checkbox" checked={publicConsent} disabled={locked || !!attempt} onChange={e => setPublicConsent(e.target.checked)} />I authorize using my saved restaurant information and selected existing photos on my public website.</label><p>This does not authorize sending image pixels to AI or publishing automatically.</p></details>}
         {!!conversation?.turns.length && <details className="agent-tool-progress"><summary>Recorded model usage</summary><p>{conversation.usage.calls} calls · {conversation.usage.known_calls} known · {conversation.usage.unknown_calls} unknown · {conversation.usage.total_tokens === null ? 'Unknown token total' : `${conversation.usage.total_tokens} known tokens`}. Observation only; unknown usage is not zero.</p></details>}
         {(readError || conversation?.turns.length) && !attempt && <button type="button" className="agent-text-button agent-check-result" disabled={locked || reading} onClick={checkResult}>Check result</button>}
       </div>
     </div>
     {canShowRight && snapshot && <aside className="agent-right" hidden={collapsed} aria-label="Restaurant details and preview"><header className="agent-panel-header"><div role="group" aria-label="Right panel view"><button type="button" aria-pressed={view === 'info'} onClick={() => setView('info')}>Info</button><button type="button" aria-pressed={view === 'preview'} disabled={!hasWebsite} onClick={() => setView('preview')}>Preview</button></div><button type="button" aria-label="Collapse right panel" onClick={() => setCollapsed(true)}>Collapse</button></header>
       {canShowRight && <div hidden={view !== 'info'}><AgentInfoPanel key={`${id}:${editorEpoch}`} snapshot={snapshot} active={active && visible && !expired} busy={pending || uploading || websiteBusy || !!attempt || !!activeTurn || hasJobs || (busy && !ownBusy)} stale={stale} onBusyChange={manualBusyChanged} onDirtyChange={manualDirtyChanged} onSaved={refreshSaved} onConflict={conflict} onRefresh={() => setDiscardPrompt(true)} /></div>}
-      {hasWebsite && <div hidden={view !== 'preview'}><WebsitePanel compact managedState={snapshot.website} onRefreshState={checkResult} restaurant={snapshot.restaurant.data} active={active && visible && !expired} busy={pending || uploading || manualBusy || !!attempt || !!activeTurn || (busy && !ownBusy)} restaurantDirty={manualDirty || stale} onBusyChange={websiteBusyChanged} onJobsChange={() => {}} onDirtyChange={websiteDirtyChanged} onRestaurantConflict={conflict} /></div>}
+      {hasWebsite && <div hidden={view !== 'preview'}><WebsitePanel key={previewKey} compact managedState={panelWebsite} onRefreshState={checkResult} restaurant={snapshot.restaurant.data} active={active && visible && !expired} busy={pending || uploading || manualBusy || !!attempt || !!activeTurn || hasLegacyWebsiteJob || (busy && !ownBusy)} restaurantDirty={manualDirty || stale} onBusyChange={websiteBusyChanged} onJobsChange={() => {}} onDirtyChange={websiteDirtyChanged} onRestaurantConflict={conflict} /></div>}
     </aside>}
-    {choosingFiles && <div className="agent-modal-backdrop"><section className="agent-modal" role="dialog" aria-modal="true" aria-label="Attach files"><h2>Attach photos or files</h2><label>File type<select aria-label="Attachment type" value={kind} disabled={attachmentLocked} onChange={e => setKind(e.target.value as AssetKind)}><option value="restaurant_photo">Restaurant photo</option><option value="menu_source">Menu image or PDF</option><option value="dish_photo">Dish photo</option><option value="logo">Logo</option></select></label><p>Up to 8 chat attachments; up to 4 menu images for recognition. PDFs cannot be recognized.</p><button type="button" disabled={attachmentLocked} onClick={() => picker.current?.click()}>Choose files</button><button type="button" onClick={() => setChoosingFiles(false)}>Cancel</button></section></div>}
     {reviewAction && <div className="agent-modal-backdrop"><section className="agent-modal" role="dialog" aria-modal="true" aria-label="Review agent changes"><h2>Review before confirming</h2><AgentConfirmationReview action={reviewAction.action} />{reviewAction.action.tool_name === 'confirm_menu' && snapshot?.menu.draft && <button type="button" onClick={() => { setView('info'); setCollapsed(false); setReviewAction(null); }}>Open saved menu</button>}{reviewStale && <p role="alert">This confirmation is no longer current. Check the saved result.</p>}<label className="agent-check"><input type="checkbox" checked={reviewed} disabled={locked || reviewStale} onChange={e => setReviewed(e.target.checked)} />I reviewed these exact changes{reviewAction.action.tool_name.includes('menu') ? ', including every dish, price, and warning' : ''}.</label><button type="button" disabled={locked || !!attempt || !reviewed || reviewStale} onClick={() => void execute({ kind: 'confirm', restaurantId: id, turnId: reviewAction.turnId, body: { action_id: reviewAction.action.id } })}>Confirm changes</button><button type="button" disabled={pending} onClick={() => setReviewAction(null)}>Keep reviewing</button></section></div>}
-    {cancelTarget && <div className="agent-modal-backdrop"><section className="agent-modal" role="dialog" aria-modal="true" aria-label="Cancel this turn"><h2>Cancel this turn?</h2><p>Previously committed information and queued jobs are not undone. No new turn is started.</p><button type="button" disabled={locked || !!attempt} onClick={() => void execute({ kind: 'cancel', restaurantId: id, turnId: cancelTarget, body: {} })}>Confirm cancellation</button><button type="button" disabled={pending} onClick={() => setCancelTarget(null)}>Keep running</button></section></div>}
+    {cancelTarget && <div className="agent-modal-backdrop"><section className="agent-modal" role="dialog" aria-modal="true" aria-label="Cancel this turn"><h2>Cancel this turn?</h2><p>Previously saved data is kept. Unfinished screenshot work stops. No new turn is started.</p><button type="button" disabled={locked || !!attempt} onClick={() => void execute({ kind: 'cancel', restaurantId: id, turnId: cancelTarget, body: {} })}>Confirm cancellation</button><button type="button" disabled={pending} onClick={() => setCancelTarget(null)}>Keep running</button></section></div>}
     {discardPrompt && <div className="agent-modal-backdrop"><section className="agent-modal" role="dialog" aria-modal="true" aria-label="Discard manual edits"><h2>Discard manual edits and reload?</h2><p>Unsaved Info edits will be replaced only after a validated read. Conversation requests are not replayed or discarded.</p><button type="button" disabled={locked || !!attempt || !!waitingTurn} onClick={() => { void refreshSaved().catch(caught => { if (mounted.current) setReadError(caught); }); }}>Discard and reload</button><button type="button" onClick={() => setDiscardPrompt(false)}>Keep editing</button></section></div>}
   </section>;
 }

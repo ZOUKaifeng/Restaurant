@@ -11,7 +11,9 @@
 	}
 
 	handle /api/* {
-		reverse_proxy {$BACKEND_UPSTREAM}
+		reverse_proxy {$BACKEND_UPSTREAM} {
+			flush_interval -1
+		}
 	}
 
 	handle {

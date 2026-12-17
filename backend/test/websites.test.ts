@@ -722,9 +722,10 @@ test('真实 PostgreSQL ReAct 最终 checksum 仍验证，损坏结果不写入�
   const alice = await actor('website.react.checksum@restaurant.example'), rid = await restaurant(alice, '校验和进度餐厅');
   const accepted = await generation(rid, alice); assert.equal(accepted.statusCode, 202);
   const jobId = accepted.json().job_id;
+  const bookingDraft = { ...reactDraft, html_body: reactDraft.html_body + '<restaurant-reservation></restaurant-reservation>' };
   const client: WebsiteJobClient = { ...fixtureClient, react: async (value, brief, snapshot, observe) => {
     const output = await runWebsiteAgent(value, brief, snapshot, observe, async () => ({ message: { role: 'assistant', content: null,
-      tool_calls: [nativeCall('update_plan', reactPlan('completed')), nativeCall('write_draft', reactDraft), nativeCall('validate_draft'), nativeCall('finish')] },
+      tool_calls: [nativeCall('update_plan', reactPlan('completed')), nativeCall('write_draft', bookingDraft), nativeCall('validate_draft'), nativeCall('finish')] },
     usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }));
     return { ...output, checksum: '0'.repeat(64) };
   } };

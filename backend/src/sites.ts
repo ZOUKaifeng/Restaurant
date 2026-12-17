@@ -11,6 +11,7 @@ import { id } from './db.js';
 import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { installSiteAnalytics } from './analytics-site.js';
+import { reservationPrivacyNotice } from './reservation-privacy.js';
 import {
   cancelGuestReservation, createReservation, readPublicSite, readReservationByToken,
   type PublicSite, type ReservationRecord,
@@ -39,8 +40,14 @@ const SLUG = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/;
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!));
 }
-function page(title: string, body: string): string {
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>${escapeHtml(title)}</title><style>*{box-sizing:border-box}body{margin:0;background:#fff;color:#242820;font:15px/1.7 system-ui,-apple-system,"PingFang SC",sans-serif}main{max-width:560px;margin:0 auto;padding:44px 20px 72px}a{color:inherit}.back{font-size:13px;color:#6b7268;text-decoration:none}h1{font-size:24px;font-weight:500;margin:18px 0 8px}p{margin:0 0 14px}.notice{color:#5f6659;font-size:14px}form{display:grid;gap:14px;margin-top:24px}label{display:grid;gap:6px;font-size:13px}input,textarea,button{font:inherit}input,textarea{padding:10px 12px;border:1px solid #cfd4c9;border-radius:2px;background:#fff;color:inherit;width:100%}textarea{min-height:84px;resize:vertical}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:520px){.row{grid-template-columns:1fr}}.check{display:flex;gap:10px;align-items:flex-start;font-size:13px}.check input{width:auto;margin-top:4px}button{margin-top:6px;padding:13px 18px;border:1px solid #242820;background:#242820;color:#fff;border-radius:2px;cursor:pointer}.error{border-left:2px solid #b4472f;padding-left:12px;color:#8c3624;font-size:14px}.fine{color:#7a8176;font-size:12px;margin-top:18px}dl{display:grid;grid-template-columns:110px 1fr;gap:8px 14px;margin:22px 0}dt{color:#7a8176;font-size:13px}dd{margin:0}.status{display:inline-block;padding:4px 10px;border:1px solid #cfd4c9;border-radius:2px;font-size:12px}</style></head><body><main>${body}</main></body></html>`;
+function page(title: string, body: string, referrerPolicy: 'no-referrer' | 'origin' = 'no-referrer'): string {
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="${referrerPolicy}"><title>${escapeHtml(title)}</title><style>*{box-sizing:border-box}body{margin:0;background:#fff;color:#242820;font:15px/1.7 system-ui,-apple-system,"PingFang SC",sans-serif}main{max-width:560px;margin:0 auto;padding:44px 20px 72px}a{color:inherit}.back{font-size:13px;color:#6b7268;text-decoration:none}h1{font-size:24px;font-weight:500;margin:18px 0 8px}p{margin:0 0 14px}.notice{color:#5f6659;font-size:14px}form{display:grid;gap:14px;margin-top:24px}label{display:grid;gap:6px;font-size:13px}input,textarea,button{font:inherit}input,textarea{padding:10px 12px;border:1px solid #cfd4c9;border-radius:2px;background:#fff;color:inherit;width:100%}textarea{min-height:84px;resize:vertical}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:520px){.row{grid-template-columns:1fr}}.check{display:flex;gap:10px;align-items:flex-start;font-size:13px}.check input{width:auto;margin-top:4px}button{margin-top:6px;padding:13px 18px;border:1px solid #242820;background:#242820;color:#fff;border-radius:2px;cursor:pointer}.error{border-left:2px solid #b4472f;padding-left:12px;color:#8c3624;font-size:14px}.fine{color:#7a8176;font-size:12px;margin-top:18px}dl{display:grid;grid-template-columns:110px 1fr;gap:8px 14px;margin:22px 0}dt{color:#7a8176;font-size:13px}dd{margin:0}.status{display:inline-block;padding:4px 10px;border:1px solid #cfd4c9;border-radius:2px;font-size:12px}</style></head><body><main>${body}</main></body></html>`;
+}
+// Native POST navigation under no-referrer produces Origin: null in Chrome.
+// Form documents use origin-only policy: preserve the site's origin for CSRF checks,
+// never disclose reservation token paths or form/customer values in Referer.
+function reservationFormHeaders(reply: { header(name: string, value: string): unknown }): void {
+  reply.header('Referrer-Policy', 'origin');
 }
 function statusLabel(status: ReservationRecord['status']): string {
   return ({ pending: 'Awaiting restaurant confirmation', confirmed: 'Confirmed', declined: 'Not accepted', cancelled: 'Cancelled' })[status];
@@ -99,11 +106,13 @@ function formPage(site: PublicSite, slug: string, values: Record<string, string>
   const tomorrow = new Intl.DateTimeFormat('en-CA', { timeZone: site.timezone ?? 'UTC' }).format(new Date(Date.now() + 86400000));
   const value = (name: string, fallback = '') => escapeHtml(values[name] ?? fallback);
   const notice = site.notice ? escapeHtml(site.notice) : 'Requests are not confirmed automatically. The restaurant will confirm or decline, and submitting does not guarantee a table.';
-  return page('Reserve a table', `<a class="back" href="/s/${escapeHtml(slug)}">← ${escapeHtml(site.restaurant_name)}</a><h1>Reserve a table</h1><p class="notice">${notice}</p>${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}<form method="post" action="/s/${escapeHtml(slug)}/reserve"><input type="hidden" name="privacy_notice_version" value="${escapeHtml(site.privacy_notice_version ?? '')}"><input type="hidden" name="idempotency_key" value="${escapeHtml(values.idempotency_key ?? id('form'))}"><label>Name<input name="guest_name" maxlength="100" autocomplete="name" required value="${value('guest_name')}"></label><div class="row"><label>Email<input type="email" name="guest_email" maxlength="254" autocomplete="email" value="${value('guest_email')}"></label><label>Phone<input type="tel" name="guest_phone" maxlength="32" autocomplete="tel" value="${value('guest_phone')}"></label></div><p class="fine">Email or phone is required.</p><div class="row"><label>Date<input type="date" name="local_date" required value="${value('local_date', tomorrow)}"></label><label>Time<input type="time" name="local_time" required value="${value('local_time', '18:00')}"></label></div><div class="row"><label>Party size<input type="number" name="party_size" min="1" max="20" required value="${value('party_size', '2')}"></label><label>Notes<textarea name="note" maxlength="1000">${value('note')}</textarea></label></div><label class="check"><input type="checkbox" name="privacy_consent" value="true" required><span>I understand this is a request and the restaurant must confirm. I agree to the privacy notice.</span></label><button type="submit">Send request</button></form><p class="fine">Your contact details are used only to handle this reservation request.</p>`);
+  const privacy = `<details id="reservation-privacy"><summary>${escapeHtml(reservationPrivacyNotice.title)}</summary>${reservationPrivacyNotice.sections.map(section =>
+    `<h2>${escapeHtml(section.title)}</h2><p>${escapeHtml(section.text)}</p>`).join('')}</details>`;
+  return page('Reserve a table', `<a class="back" href="/s/${escapeHtml(slug)}">← ${escapeHtml(site.restaurant_name)}</a><h1>Reserve a table</h1><p class="notice">${notice}</p>${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}<form method="post" action="/s/${escapeHtml(slug)}/reserve"><input type="hidden" name="privacy_notice_version" value="${escapeHtml(site.privacy_notice_version ?? '')}"><input type="hidden" name="idempotency_key" value="${escapeHtml(values.idempotency_key ?? id('form'))}"><label>Name<input name="guest_name" maxlength="100" autocomplete="name" required value="${value('guest_name')}"></label><div class="row"><label>Email<input type="email" name="guest_email" maxlength="254" autocomplete="email" value="${value('guest_email')}"></label><label>Phone<input type="tel" name="guest_phone" maxlength="32" autocomplete="tel" value="${value('guest_phone')}"></label></div><p class="fine">Email or phone is required.</p><div class="row"><label>Date<input type="date" name="local_date" required value="${value('local_date', tomorrow)}"></label><label>Time<input type="time" name="local_time" required value="${value('local_time', '18:00')}"></label></div><div class="row"><label>Party size<input type="number" name="party_size" min="1" max="20" required value="${value('party_size', '2')}"></label><label>Notes<textarea name="note" maxlength="1000">${value('note')}</textarea></label></div>${privacy}<label class="check"><input type="checkbox" name="privacy_consent" value="true" required><span>I understand this is a request and the restaurant must confirm. I agree to the <a href="#reservation-privacy">reservation privacy notice</a>.</span></label><button type="submit">Send request</button></form><p class="fine">Your contact details are used only to handle this reservation request.</p>`, 'origin');
 }
 function managePage(token: string, row: ReservationRecord, restaurant: string, error?: string): string {
   const cancellable = row.status === 'pending' || row.status === 'confirmed';
-  return page(`Reservation ${row.public_reference}`, `<a class="back" href="/">Restaurant</a><h1>Reservation ${escapeHtml(row.public_reference)}</h1><p><span class="status">${escapeHtml(statusLabel(row.status))}</span></p>${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}<dl><dt>Restaurant</dt><dd>${escapeHtml(restaurant)}</dd><dt>Date</dt><dd>${escapeHtml(row.local_date)}</dd><dt>Time</dt><dd>${escapeHtml(row.local_time)} (${escapeHtml(row.timezone_snapshot)})</dd><dt>Party</dt><dd>${row.party_size}</dd></dl>${row.decision_reason ? `<p class="notice">${escapeHtml(row.decision_reason)}</p>` : ''}${cancellable ? `<form method="post" action="/r/${escapeHtml(token)}/cancel"><input type="hidden" name="expected_revision" value="${row.revision}"><button type="submit">Cancel reservation</button></form>` : ''}<p class="fine">Keep this page link. A request is not a confirmed table until the restaurant accepts it.</p>`);
+  return page(`Reservation ${row.public_reference}`, `<a class="back" href="/">Restaurant</a><h1>Reservation ${escapeHtml(row.public_reference)}</h1><p><span class="status">${escapeHtml(statusLabel(row.status))}</span></p>${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}<dl><dt>Restaurant</dt><dd>${escapeHtml(restaurant)}</dd><dt>Date</dt><dd>${escapeHtml(row.local_date)}</dd><dt>Time</dt><dd>${escapeHtml(row.local_time)} (${escapeHtml(row.timezone_snapshot)})</dd><dt>Party</dt><dd>${row.party_size}</dd></dl>${row.decision_reason ? `<p class="notice">${escapeHtml(row.decision_reason)}</p>` : ''}${cancellable ? `<form method="post" action="/r/${escapeHtml(token)}/cancel"><input type="hidden" name="expected_revision" value="${row.revision}"><button type="submit">Cancel reservation</button></form>` : ''}<p class="fine">Keep this page link. A request is not a confirmed table until the restaurant accepts it.</p>`, 'origin');
 }
 function successPage(row: ReservationRecord, token: string | null): string {
   return page('Request received', `<h1>Request received</h1><p>Reference <strong>${escapeHtml(row.public_reference)}</strong></p><p><span class="status">${escapeHtml(statusLabel(row.status))}</span></p><p class="notice">The restaurant will confirm or decline. Submitting a request does not guarantee a table.</p>${token ? `<p><a href="/r/${escapeHtml(token)}">View or cancel this request</a></p><p class="fine">Save this link. It is the only way to view this request.</p>` : '<p class="fine">You already submitted this request. Use the link from the first confirmation.</p>'}`);
@@ -184,6 +193,7 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
       if (!site || !site.enabled || !published) return reply.code(404).send('Website not found');
       const html = formPage(site, slug, {});
       analytics.track(request, reply, published, 'reservation_form_view');
+      reservationFormHeaders(reply);
       return reply.type('text/html; charset=utf-8').send(html);
     });
     app.post('/s/:slug/reserve', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (request, reply) => {
@@ -199,6 +209,7 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
         return reply.type('text/html; charset=utf-8').code(result.replay ? 200 : 201).send(successPage(result.reservation, result.token));
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
+        reservationFormHeaders(reply);
         return reply.type('text/html; charset=utf-8').code(error.status).send(formPage(site, slug, values, formError(error)));
       }
     });
@@ -208,6 +219,7 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
       try {
         const row = await readReservationByToken(pool, config, token);
         const restaurant = (await pool.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [row.restaurant_id])).rows[0];
+        reservationFormHeaders(reply);
         return reply.type('text/html; charset=utf-8').send(managePage(token, row, restaurant?.name ?? 'Restaurant'));
       } catch (error) {
         if (error instanceof ApiError) return reply.code(error.status).type('text/plain').send('Reservation not found or link expired');
@@ -229,6 +241,7 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
         const row = await readReservationByToken(pool, config, token).catch(() => null);
         if (!row) return reply.code(404).type('text/plain').send('Reservation not found');
         const restaurant = (await pool.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [row.restaurant_id])).rows[0];
+        reservationFormHeaders(reply);
         return reply.code(error.status).type('text/html; charset=utf-8').send(managePage(token, row, restaurant?.name ?? 'Restaurant', formError(error)));
       }
     });

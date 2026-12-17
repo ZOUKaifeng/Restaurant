@@ -7,7 +7,7 @@ export interface WebsiteAgentObservation { progress: WebsiteAgentProgress; event
 export interface WebsiteToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
 export interface WebsiteVisionImage { asset_id: string; mime_type: 'image/jpeg'; data_url: string; width_px: number; height_px: number }
 export type WebsiteUserContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string; detail: 'original' } };
-export type WebsiteToolMessage = { role: 'system'; content: string } | { role: 'user'; content: string | WebsiteUserContentPart[] } | { role: 'assistant'; content: string | null; tool_calls: WebsiteToolCall[] } | { role: 'tool'; tool_call_id: string; content: string };
+export type WebsiteToolMessage = { role: 'system'; content: string } | { role: 'user'; content: string | WebsiteUserContentPart[] } | { role: 'assistant'; content: string | null; tool_calls?: WebsiteToolCall[] } | { role: 'tool'; tool_call_id: string; content: string };
 export interface WebsiteToolDefinition { type: 'function'; function: { name: string; description: string; parameters: Record<string, unknown> } }
 export interface WebsiteToolExchange { message: { role: 'assistant'; content: string | null; tool_calls: WebsiteToolCall[] }; usage: WebsiteOutput['usage'] }
 export interface WebsiteAgentResult extends WebsiteOutput { html: string; checksum: string; progress: WebsiteAgentProgress }

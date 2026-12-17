@@ -1,19 +1,21 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { createApp } from '../src/app.js';
 import { loadConfig, websiteDeploymentMode, type Config } from '../src/config.js';
 import { assertAppDatabase, id } from '../src/db.js';
 import { ApiError } from '../src/errors.js';
 import { createSiteApp } from '../src/sites.js';
-import { createReservation, readPublicSite, type CreateReservationInput } from '../src/reservation-access.js';
+import { createReservation, readPublicSite, reservationFingerprint, type CreateReservationInput } from '../src/reservation-access.js';
+import { PLATFORM_RESERVATION_PRIVACY_VERSION, reservationPrivacyNotice } from '../src/reservation-privacy.js';
 import { migrate } from '../scripts/migrate.js';
 import { createTestDatabasePools, readTestDatabaseScope } from './database-scope.js';
 import { insertGeneratedWebsiteFixture } from './website-fixtures.js';
 
 type Mode = 'local' | 'hosted';
+type FormInput = Omit<CreateReservationInput, 'privacy_consent'> & { privacy_consent: boolean };
 interface Fixture { rid: string; uid: string; mid: string; slug: string; vid: string }
 interface Runtime { config: Config; api: FastifyInstance; site: FastifyInstance }
 let pool: Pool, owner: Pool, databaseReady = false, sequence = 0, networkAttempts = 0;
@@ -80,7 +82,7 @@ async function seed(mode: Mode): Promise<Fixture> {
 function input(overrides: Partial<CreateReservationInput> = {}): CreateReservationInput {
   return { guest_name: 'Reservation Guest', guest_email: 'guest@example.test', guest_phone: null, party_size: 2,
     local_date: new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date(Date.now() + 3 * 86400000)),
-    local_time: '18:00', note: 'Window seat', privacy_notice_version: 'privacy-v1', privacy_consent: true,
+    local_time: '18:00', note: 'Window seat', privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION, privacy_consent: true,
     utc_offset_minutes: null, ...overrides };
 }
 function remoteAddress(): string { return `127.9.${Math.floor(++sequence / 250)}.${sequence % 250 + 1}`; }
@@ -89,14 +91,21 @@ function submitJson(runtime: Runtime, fixture: Fixture, values = input(), key = 
     headers: { 'content-type': 'application/json', 'idempotency-key': key, ...(origin === null ? {} : { origin }) },
     payload: values, remoteAddress: remoteAddress() });
 }
-function submitForm(runtime: Runtime, fixture: Fixture, values = input(), key = id('form'), origin = runtime.config.website!.publicOrigin) {
+function assertReferrerPolicy(response: LightMyRequestResponse, policy: 'origin' | 'no-referrer'): void {
+  assert.equal(response.headers['referrer-policy'], policy);
+  assert.deepEqual([...response.body.matchAll(/<meta\b[^>]*\bname="referrer"[^>]*\bcontent="([^"]*)"[^>]*>/g)]
+    .map(match => match[1]), [policy], 'HTML 必须且只能声明一个匹配响应头的 referrer 策略');
+}
+function submitForm(runtime: Runtime, fixture: Fixture, values: FormInput = input(), key = id('form'), origin: string | null = runtime.config.website!.publicOrigin) {
   return runtime.site.inject({ method: 'POST', url: `/s/${fixture.slug}/reserve`,
-    headers: { host: new URL(runtime.config.website!.publicOrigin).host, origin,
-      'content-type': 'application/x-www-form-urlencoded' },
+    headers: { host: new URL(runtime.config.website!.publicOrigin).host, ...(origin === null ? {} : { origin }),
+      'content-type': 'application/x-www-form-urlencoded', accept: 'text/html',
+      referer: `${runtime.config.website!.publicOrigin}/`, 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document',
+      'sec-fetch-site': 'same-origin', 'sec-fetch-user': '?1' },
     payload: new URLSearchParams({ guest_name: values.guest_name, guest_email: values.guest_email ?? '',
       guest_phone: values.guest_phone ?? '', party_size: String(values.party_size), local_date: values.local_date,
       local_time: values.local_time, note: values.note ?? '', privacy_notice_version: values.privacy_notice_version,
-      privacy_consent: 'true', idempotency_key: key }).toString(), remoteAddress: remoteAddress() });
+      privacy_consent: String(values.privacy_consent), idempotency_key: key }).toString(), remoteAddress: remoteAddress() });
 }
 function siteGet(runtime: Runtime, url: string) {
   return runtime.site.inject({ method: 'GET', url,
@@ -131,17 +140,151 @@ function wrappedPool(intercept: (client: PoolClient, sql: string, values: unknow
 }
 
 for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 PostgreSQL 回归`, { concurrency: false }, () => {
+  test('原生表单式 POST 精确 Origin 创建一条 pending，重放不重复；外站和字面 null 拒绝且不写库或邮件', async () => {
+    const runtime = runtimes.get(mode)!, fixture = await seed(mode);
+    const opened = await siteGet(runtime, `/s/${fixture.slug}/reserve`);
+    assert.equal(opened.statusCode, 200);
+    assertReferrerPolicy(opened, 'origin');
+    assert.match(opened.body, new RegExp(`<form method="post" action="/s/${fixture.slug}/reserve"`));
+    const key = /name="idempotency_key" value="([A-Za-z0-9_.:-]+)"/.exec(opened.body)?.[1];
+    assert.ok(key);
+    const values = input();
+    for (const origin of ['https://foreign.example.test', 'null']) {
+      const rejected = await submitForm(runtime, fixture, values, key, origin);
+      assert.equal(rejected.statusCode, 403);
+      assert.equal(rejected.body, 'Request not accepted');
+      assert.match(String(rejected.headers['content-type']), /^text\/plain/);
+      assert.equal(rejected.headers['referrer-policy'], 'no-referrer');
+      assert.deepEqual(await counts(fixture.rid), { reservations: 0, events: 0, tokens: 0, mails: 0 });
+    }
+    const created = await submitForm(runtime, fixture, values, key);
+    assert.equal(created.statusCode, 201, created.body);
+    assertReferrerPolicy(created, 'no-referrer');
+    assert.match(created.body, /Awaiting restaurant confirmation/);
+    assert.deepEqual((await owner.query('SELECT status,revision FROM reservations WHERE restaurant_id=$1', [fixture.rid])).rows,
+      [{ status: 'pending', revision: 1 }]);
+    const saved = await counts(fixture.rid);
+    assert.deepEqual(saved, { reservations: 1, events: 1, tokens: 1, mails: 1 });
+    const replay = await submitForm(runtime, fixture, values, key);
+    assert.equal(replay.statusCode, 200, replay.body);
+    assertReferrerPolicy(replay, 'no-referrer');
+    assert.match(replay.body, /You already submitted this request/);
+    assert.doesNotMatch(replay.body, /\/r\/[A-Za-z0-9_-]{43}/);
+    for (const origin of ['https://foreign.example.test', 'null']) {
+      const rejected = await submitForm(runtime, fixture, values, key, origin);
+      assert.equal(rejected.statusCode, 403);
+      assert.equal(rejected.body, 'Request not accepted');
+      assert.equal(rejected.headers['referrer-policy'], 'no-referrer');
+    }
+    assert.deepEqual(await counts(fixture.rid), saved);
+  });
+
+  test('表单错误重绘只声明 origin，输入、同意、营业时间与幂等保护保留，重新同意后可重试', async () => {
+    const runtime = runtimes.get(mode)!, fixture = await seed(mode), key = id('form'), values = input();
+    const invalid: Partial<FormInput>[] = [{ guest_name: '' }, { guest_email: 'invalid' },
+      { party_size: 0 }, { party_size: 21 }, { privacy_consent: false }, { privacy_notice_version: 'old' },
+      { local_time: '03:00' }];
+    for (const overrides of invalid) {
+      const response = await submitForm(runtime, fixture, { ...values, ...overrides }, key);
+      assert.equal(response.statusCode, 422, response.body);
+      assertReferrerPolicy(response, 'origin');
+      assert.match(response.body, /<form method="post"/);
+      assert.ok(response.body.includes(`name="idempotency_key" value="${key}"`));
+      assert.doesNotMatch(/<input\b(?=[^>]*\bname="privacy_consent")[^>]*>/.exec(response.body)?.[0] ?? '', /\bchecked\b/);
+      assert.deepEqual(await counts(fixture.rid), { reservations: 0, events: 0, tokens: 0, mails: 0 });
+    }
+    const created = await submitForm(runtime, fixture, values, key);
+    assert.equal(created.statusCode, 201, created.body);
+    assertReferrerPolicy(created, 'no-referrer');
+    const conflict = await submitForm(runtime, fixture, input({ party_size: 3 }), key);
+    assert.equal(conflict.statusCode, 409, conflict.body);
+    assertReferrerPolicy(conflict, 'origin');
+    assert.match(conflict.body, /This form changed after it was opened/);
+    const replay = await submitForm(runtime, fixture, values, key);
+    assert.equal(replay.statusCode, 200);
+    assertReferrerPolicy(replay, 'no-referrer');
+    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 1 });
+  });
+
+  test('管理页与取消冲突 HTML 使用 origin；拒绝、无效令牌和取消重定向仍为 no-referrer', async () => {
+    const runtime = runtimes.get(mode)!, fixture = await seed(mode), created = await submitForm(runtime, fixture);
+    assert.equal(created.statusCode, 201);
+    const token = /\/r\/([A-Za-z0-9_-]{43})/.exec(created.body)?.[1];
+    assert.ok(token);
+    const manage = await siteGet(runtime, `/r/${token}`);
+    assert.equal(manage.statusCode, 200);
+    assertReferrerPolicy(manage, 'origin');
+    assert.match(manage.body, /<form method="post"/);
+    const saved = await counts(fixture.rid);
+    const cancel = (origin: string, revision: string) => runtime.site.inject({ method: 'POST', url: `/r/${token}/cancel`,
+      headers: { host: new URL(runtime.config.website!.publicOrigin).host, origin,
+        referer: `${runtime.config.website!.publicOrigin}/`, 'content-type': 'application/x-www-form-urlencoded',
+        'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' },
+      payload: new URLSearchParams({ expected_revision: revision }).toString(), remoteAddress: remoteAddress() });
+    for (const origin of ['https://foreign.example.test', 'null']) {
+      const rejected = await cancel(origin, '1');
+      assert.equal(rejected.statusCode, 403);
+      assert.equal(rejected.body, 'Request not accepted');
+      assert.equal(rejected.headers['referrer-policy'], 'no-referrer');
+      assert.deepEqual(await counts(fixture.rid), saved);
+    }
+    const invalid = await cancel(runtime.config.website!.publicOrigin, 'invalid');
+    assert.equal(invalid.statusCode, 422);
+    assert.equal(invalid.body, 'Invalid revision');
+    assert.equal(invalid.headers['referrer-policy'], 'no-referrer');
+    const conflict = await cancel(runtime.config.website!.publicOrigin, '2');
+    assert.equal(conflict.statusCode, 409);
+    assertReferrerPolicy(conflict, 'origin');
+    assert.match(conflict.body, /The reservation changed/);
+    assert.deepEqual(await counts(fixture.rid), saved);
+    const redirected = await cancel(runtime.config.website!.publicOrigin, '1');
+    assert.equal(redirected.statusCode, 303);
+    assert.equal(redirected.headers.location, `/r/${token}`);
+    assert.equal(redirected.headers['referrer-policy'], 'no-referrer');
+    const cancelled = await siteGet(runtime, `/r/${token}`);
+    assert.equal(cancelled.statusCode, 200);
+    assertReferrerPolicy(cancelled, 'origin');
+    assert.match(cancelled.body, /Cancelled/);
+    const repeated = await cancel(runtime.config.website!.publicOrigin, '2');
+    assert.equal(repeated.statusCode, 303);
+    assert.equal(repeated.headers['referrer-policy'], 'no-referrer');
+    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 2, tokens: 1, mails: 2 });
+    const missing = await siteGet(runtime, `/r/${'x'.repeat(43)}`);
+    assert.equal(missing.statusCode, 404);
+    assert.equal(missing.body, 'Reservation not found or link expired');
+    assert.equal(missing.headers['referrer-policy'], 'no-referrer');
+    const expired = await runtime.site.inject({ method: 'POST', url: `/r/${'x'.repeat(43)}/cancel`,
+      headers: { host: new URL(runtime.config.website!.publicOrigin).host, origin: runtime.config.website!.publicOrigin,
+        'content-type': 'application/x-www-form-urlencoded' }, payload: 'expected_revision=1', remoteAddress: remoteAddress() });
+    assert.equal(expired.statusCode, 404);
+    assert.equal(expired.body, 'Reservation not found');
+    assert.equal(expired.headers['referrer-policy'], 'no-referrer');
+  });
+
   test('网页表单与 JSON 创建 pending，记录当前合法发布版本且只排队通知', async () => {
     const runtime = runtimes.get(mode)!, fixture = await seed(mode);
     const publication = await siteGet(runtime, `/s/${fixture.slug}`);
     assert.equal(publication.statusCode, 200, publication.body);
+    assertReferrerPolicy(publication, 'no-referrer');
     assert.match(publication.body, new RegExp(`/s/${fixture.slug}/go/reserve`));
     const form = await siteGet(runtime, `/s/${fixture.slug}/reserve`);
     assert.equal(form.statusCode, 200, form.body);
-    assert.match(form.body, /name="privacy_notice_version"/);
+    assertReferrerPolicy(form, 'origin');
+    assert.match(form.body, new RegExp(`type="hidden" name="privacy_notice_version" value="${PLATFORM_RESERVATION_PRIVACY_VERSION}"`));
+    const privacy = /<details id="reservation-privacy">([\s\S]*?)<\/details>/.exec(form.body)?.[1];
+    assert.ok(privacy, 'local 和 hosted 均必须显示完整平台隐私告知');
+    assert.match(privacy, /<summary>Reservation privacy notice<\/summary>/);
+    assert.equal(privacy.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim(),
+      [reservationPrivacyNotice.title, ...reservationPrivacyNotice.sections.flatMap(section => [section.title, section.text])].join(' '));
+    const checkbox = /<input\b(?=[^>]*\bname="privacy_consent")[^>]*>/.exec(form.body)?.[0];
+    assert.ok(checkbox);
+    assert.match(checkbox, /type="checkbox"/);
+    assert.match(checkbox, /\brequired\b/);
+    assert.doesNotMatch(checkbox, /\bchecked\b/);
     assert.match(String(form.headers['content-security-policy']), /form-action 'self'/);
     const created = await submitForm(runtime, fixture);
     assert.equal(created.statusCode, 201, created.body);
+    assertReferrerPolicy(created, 'no-referrer');
     assert.match(created.body, /Awaiting restaurant confirmation/);
     assert.match(created.body, /\/r\/[A-Za-z0-9_-]{43}/);
     const json = await submitJson(runtime, fixture, input({ local_time: '19:00' }));
@@ -151,7 +294,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
       privacy_notice_version FROM reservations WHERE restaurant_id=$1`, [fixture.rid])).rows;
     assert.equal(rows.length, 2);
     for (const row of rows) assert.deepEqual(row, { source: 'website', website_version_id: fixture.vid, status: 'pending',
-      revision: 1, timezone_snapshot: 'America/New_York', privacy_notice_version: 'privacy-v1' });
+      revision: 1, timezone_snapshot: 'America/New_York', privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION });
     assert.deepEqual(await counts(fixture.rid), { reservations: 2, events: 2, tokens: 2, mails: 2 });
     assert.deepEqual((await owner.query('SELECT DISTINCT status FROM email_outbox WHERE restaurant_id=$1', [fixture.rid])).rows,
       [{ status: 'queued' }]);
@@ -165,7 +308,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
   test('Origin 仅允许本站，开发 APP_ORIGIN 兼容仅限 local', async () => {
     const runtime = runtimes.get(mode)!, fixture = await seed(mode);
     for (const origin of ['https://other.example.test', `${runtime.config.website!.publicOrigin}/path`,
-      runtime.config.website!.publicOrigin.replace(/^https:/, 'http:') + ':443']) {
+      runtime.config.website!.publicOrigin.replace(/^https:/, 'http:') + ':443', 'null']) {
       assert.equal((await submitJson(runtime, fixture, input(), id('idem'), origin)).statusCode, 403);
     }
     const appOrigin = await submitJson(runtime, fixture, input(), id('idem'), runtime.config.appOrigin);
@@ -173,13 +316,17 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     assert.equal((await submitJson(runtime, fixture, input(), id('idem'), null)).statusCode, 201);
   });
 
-  test('旧设置变更后幂等重放仍返回原始事实，新的过期隐私提交不能写入', async () => {
+  test('商家旧隐私列变更不使平台提交过期，幂等重放及已存事实不变，错误传入版本仍拒绝', async () => {
     const runtime = runtimes.get(mode)!, fixture = await seed(mode), values = input(), key = id('idem');
     const created = await submitJson(runtime, fixture, values, key);
     assert.equal(created.statusCode, 201, created.body);
+    const original = (await owner.query('SELECT to_jsonb(r) AS row FROM reservations r WHERE restaurant_id=$1', [fixture.rid])).rows[0];
     await owner.query("UPDATE restaurants SET privacy_notice_version='privacy-v2' WHERE id=$1", [fixture.rid]);
-    const stale = await submitJson(runtime, fixture, values);
-    assert.equal(stale.statusCode, 422);
+    assert.equal((await readPublicSite(pool, fixture.slug, mode))?.privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+    const current = await submitJson(runtime, fixture, values);
+    assert.equal(current.statusCode, 201, current.body);
+    const stale = await submitJson(runtime, fixture, input({ privacy_notice_version: 'privacy-v2' }));
+    assert.equal(stale.statusCode, 422, stale.body);
     assert.equal(stale.json().code, 'PRIVACY_NOTICE_STALE');
     const replay = await submitJson(runtime, fixture, values, key);
     assert.equal(replay.statusCode, 200, replay.body);
@@ -187,8 +334,63 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     assert.equal(replay.json().manage_token, undefined);
     await owner.query('UPDATE restaurants SET reservation_enabled=false WHERE id=$1', [fixture.rid]);
     assert.equal((await submitJson(runtime, fixture, values, key)).statusCode, 200);
-    assert.equal((await submitJson(runtime, fixture, input({ privacy_notice_version: 'privacy-v2' }))).statusCode, 422);
-    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 1 });
+    assert.equal((await submitJson(runtime, fixture, values)).statusCode, 422);
+    const saved = (await owner.query('SELECT to_jsonb(r) AS row FROM reservations r WHERE id=$1', [original.row.id])).rows[0];
+    assert.deepEqual(saved, original);
+    assert.equal(saved.row.privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+    await assert.rejects(owner.query('UPDATE reservations SET privacy_notice_version=$2 WHERE id=$1',
+      [original.row.id, 'privacy-v2']), (error: unknown) => (error as { code?: string }).code === '23514');
+    assert.deepEqual(await counts(fixture.rid), { reservations: 2, events: 2, tokens: 2, mails: 2 });
+  });
+
+  test('空商家隐私列仍提供平台表单并接受正确版本，显式拒绝同意不能创建 JSON 预约', async () => {
+    const runtime = runtimes.get(mode)!, fixture = await seed(mode);
+    await owner.query('UPDATE restaurants SET privacy_notice_version=NULL WHERE id=$1', [fixture.rid]);
+    assert.equal((await readPublicSite(pool, fixture.slug, mode))?.privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+    const form = await siteGet(runtime, `/s/${fixture.slug}/reserve`);
+    assert.equal(form.statusCode, 200, form.body);
+    assertReferrerPolicy(form, 'origin');
+    assert.match(form.body, new RegExp(`name="privacy_notice_version" value="${PLATFORM_RESERVATION_PRIVACY_VERSION}"`));
+    const rejected = await runtime.api.inject({ method: 'POST', url: `/api/v1/public/restaurants/${fixture.slug}/reservations`,
+      headers: { 'content-type': 'application/json', origin: runtime.config.website!.publicOrigin, 'idempotency-key': id('idem') },
+      payload: { ...input(), privacy_consent: false }, remoteAddress: remoteAddress() });
+    assert.equal(rejected.statusCode, 422, rejected.body);
+    assert.deepEqual(rejected.json().details, [{ field: 'privacy_consent', code: 'CONSENT_REQUIRED' }]);
+    assert.deepEqual(await counts(fixture.rid), { reservations: 0, events: 0, tokens: 0, mails: 0 });
+    assert.equal((await submitJson(runtime, fixture)).statusCode, 201);
+    assert.equal((await submitForm(runtime, fixture)).statusCode, 201);
+    assert.equal((await owner.query('SELECT privacy_notice_version FROM restaurants WHERE id=$1', [fixture.rid])).rows[0].privacy_notice_version, null);
+    assert.deepEqual(await counts(fixture.rid), { reservations: 2, events: 2, tokens: 2, mails: 2 });
+  });
+
+  test('历史 DB 预约保留旧隐私快照，精确旧请求可幂等重放但不能创建新预约', async () => {
+    const runtime = runtimes.get(mode)!, fixture = await seed(mode), key = id('idem');
+    const historicalInput = input({ privacy_notice_version: 'privacy-v1', note: null }), reservationId = id('rsv');
+    await owner.query(`INSERT INTO reservations(id,restaurant_id,public_reference,source,website_version_id,guest_name,
+      guest_email,guest_email_normalized,party_size,requested_local_date,requested_local_time,timezone_snapshot,
+      requested_start_at,privacy_notice_version,privacy_notice_shown_at,idempotency_key,initial_request_fingerprint)
+      VALUES($1,$2,'HISTORY01','website',$3,$4,$5,$5,2,$6,'18:00','America/New_York',
+      ($6::date+time '18:00') AT TIME ZONE 'America/New_York','privacy-v1',now(),$7,$8)`,
+    [reservationId, fixture.rid, fixture.vid, historicalInput.guest_name, historicalInput.guest_email,
+      historicalInput.local_date, key, reservationFingerprint(fixture.rid, historicalInput)]);
+    const original = (await owner.query('SELECT to_jsonb(r) AS row FROM reservations r WHERE id=$1', [reservationId])).rows[0];
+    await owner.query('UPDATE restaurants SET privacy_notice_version=NULL WHERE id=$1', [fixture.rid]);
+    const replay = await submitJson(runtime, fixture, historicalInput, key);
+    assert.equal(replay.statusCode, 200, replay.body);
+    assert.equal(replay.headers['idempotency-replayed'], 'true');
+    assert.equal(replay.json().reservation.reference, 'HISTORY01');
+    assert.equal(replay.json().manage_token, undefined);
+    const stale = await submitJson(runtime, fixture, historicalInput);
+    assert.equal(stale.statusCode, 422, stale.body);
+    assert.equal(stale.json().code, 'PRIVACY_NOTICE_STALE');
+    const changed = await submitJson(runtime, fixture, input(), key);
+    assert.equal(changed.statusCode, 409, changed.body);
+    assert.equal(changed.json().code, 'IDEMPOTENCY_CONFLICT');
+    await assert.rejects(owner.query('UPDATE reservations SET privacy_notice_version=$2 WHERE id=$1',
+      [reservationId, PLATFORM_RESERVATION_PRIVACY_VERSION]), (error: unknown) => (error as { code?: string }).code === '23514');
+    assert.deepEqual((await owner.query('SELECT to_jsonb(r) AS row FROM reservations r WHERE id=$1', [reservationId])).rows[0], original);
+    assert.equal(original.row.privacy_notice_version, 'privacy-v1');
+    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 0, tokens: 0, mails: 0 });
   });
 
   test('相同幂等键真实并发等待用户锁，仅一条预约、事件、令牌和排队邮件', async () => {
@@ -234,14 +436,14 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
       change: (db, f) => db.query("UPDATE website_publications SET deployment_mode='unconfigured',revision=revision+1 WHERE restaurant_id=$1", [f.rid]) },
     { name: 'reservations disabled', lock: 'restaurant', status: 422, code: 'RESERVATION_NOT_CONFIGURED',
       change: (db, f) => db.query('UPDATE restaurants SET reservation_enabled=false WHERE id=$1', [f.rid]) },
-    { name: 'privacy changed', lock: 'restaurant', status: 422, code: 'PRIVACY_NOTICE_STALE',
+    { name: 'merchant legacy privacy changed', lock: 'restaurant', status: 201,
       change: (db, f) => db.query("UPDATE restaurants SET privacy_notice_version='privacy-v2' WHERE id=$1", [f.rid]) },
     { name: 'timezone removed', lock: 'restaurant', status: 422, code: 'RESERVATION_NOT_CONFIGURED',
       change: (db, f) => db.query('UPDATE restaurants SET timezone=NULL WHERE id=$1', [f.rid]) },
     { name: 'accepting intervals closed', lock: 'restaurant', status: 422, code: 'RESERVATION_CLOSED',
       change: (db, f) => db.query('UPDATE opening_hours SET accepts_requests=false WHERE restaurant_id=$1', [f.rid]) },
   ];
-  for (const race of races) test(`读后竞态：等待 ${race.lock} 锁期间 ${race.name}，表单和 JSON 均不得写入`, async () => {
+  for (const race of races) test(`读后竞态：等待 ${race.lock} 锁期间 ${race.name}，表单和 JSON ${race.status === 201 ? '均使用平台隐私版本成功' : '均不得写入'}`, async () => {
     const runtime = runtimes.get(mode)!, fixture = await seed(mode), blocker = await owner.connect();
     const pending: Array<ReturnType<typeof submitJson>> = [];
     try {
@@ -257,8 +459,15 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
       const [json, form] = await Promise.all(pending);
       assert.equal(json.statusCode, race.status, json.body);
       assert.equal(form.statusCode, race.status, form.body);
+      assertReferrerPolicy(form, race.status === 201 ? 'no-referrer' : 'origin');
       if (race.code) assert.equal(json.json().code, race.code);
-      assert.deepEqual(await counts(fixture.rid), { reservations: 0, events: 0, tokens: 0, mails: 0 });
+      const expected = race.status === 201 ? 2 : 0;
+      assert.deepEqual(await counts(fixture.rid), { reservations: expected, events: expected, tokens: expected, mails: expected });
+      if (race.status === 201) {
+        assert.deepEqual((await owner.query('SELECT DISTINCT privacy_notice_version FROM reservations WHERE restaurant_id=$1', [fixture.rid])).rows,
+          [{ privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION }]);
+        assert.equal((await owner.query('SELECT privacy_notice_version FROM restaurants WHERE id=$1', [fixture.rid])).rows[0].privacy_notice_version, 'privacy-v2');
+      }
       assert.equal((await submitJson(runtime, fixture)).statusCode, race.status);
     } finally { await blocker.query('ROLLBACK'); blocker.release(); await Promise.allSettled(pending); }
   });
@@ -386,7 +595,7 @@ test('生产 hosted JSON 与表单只接受精确 HTTPS 站点 Origin；unconfig
     assert.equal(websiteDeploymentMode(config), 'hosted');
     assert.equal((await submitJson(runtime, fixture)).statusCode, 201);
     assert.equal((await submitForm(runtime, fixture)).statusCode, 201);
-    for (const origin of [config.appOrigin, 'http://sites.example.test', 'https://sites.example.test:444', 'https://sites.example.test/']) {
+    for (const origin of [config.appOrigin, 'null', 'http://sites.example.test', 'https://sites.example.test:444', 'https://sites.example.test/']) {
       assert.equal((await submitJson(runtime, fixture, input(), id('idem'), origin)).statusCode, 403);
       assert.equal((await submitForm(runtime, fixture, input(), id('form'), origin)).statusCode, 403);
     }

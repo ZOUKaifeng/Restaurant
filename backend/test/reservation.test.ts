@@ -10,7 +10,8 @@ import { migrate } from '../scripts/migrate.js';
 import { insertGeneratedWebsiteFixture } from './website-fixtures.js';
 import { ApiError } from '../src/errors.js';
 import { FLOW_COOKIE, SESSION_COOKIE } from '../src/security.js';
-import { resolveLocalStart } from '../src/reservation-access.js';
+import { readSettings, resolveLocalStart } from '../src/reservation-access.js';
+import { PLATFORM_RESERVATION_PRIVACY_VERSION } from '../src/reservation-privacy.js';
 
 let app: FastifyInstance, pool: Pool, owner: Pool, config: Config;
 let sequence = 0;
@@ -102,13 +103,13 @@ async function shop(actorValue: Actor, name: string): Promise<Shop> {
   await addHours(rid);
   await publishFixture(rid, slug);
   const enabled = await request('PATCH', `/restaurants/${rid}/reservations/settings`, actorValue,
-    { enabled: true, privacy_notice_version: 'privacy-v1', expected_revision: 1 });
+    { enabled: true, privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION, expected_revision: 1 });
   assert.equal(enabled.statusCode, 200, enabled.body);
   return { rid, slug, revision: enabled.json().restaurant_revision as number };
 }
 function booking(_slug: string, overrides: Record<string, unknown> = {}) {
   return { guest_name: 'Alex Chen', guest_email: 'alex@example.com', guest_phone: '+1 212 555 0100',
-    party_size: 2, local_date: localDate(), local_time: '18:00', privacy_notice_version: 'privacy-v1',
+    party_size: 2, local_date: localDate(), local_time: '18:00', privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION,
     privacy_consent: true, ...overrides };
 }
 async function submit(slug: string, payload: Record<string, unknown>, key = id('idem')) {
@@ -119,10 +120,40 @@ async function submit(slug: string, payload: Record<string, unknown>, key = id('
   return { response, key };
 }
 
+test('新店默认开启不自动发布，无营业段或无接受段仍拒绝预约', async () => {
+  const operator = await actor(`enabled-default-${randomUUID()}@example.com`);
+  const rid = await createRestaurant(operator, 'Enabled Defaults Shop');
+  const restaurant = await request('GET', `/restaurants/${rid}`, operator);
+  assert.equal(restaurant.statusCode, 200, restaurant.body);
+  assert.equal(restaurant.json().reservation_enabled, true);
+  assert.equal(restaurant.json().status, 'draft');
+  assert.equal(restaurant.json().revision, 1);
+  assert.equal(restaurant.json().readiness.ready_for_publication, false);
+  const settings = await readSettings(pool, rid);
+  assert.equal(settings.enabled, true);
+  assert.equal(settings.privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+  assert.deepEqual(settings.intervals, []);
+  assert.equal((await owner.query('SELECT privacy_notice_version FROM restaurants WHERE id=$1', [rid])).rows[0].privacy_notice_version, null);
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM website_publications WHERE restaurant_id=$1', [rid])).rows[0].n, 0);
+  const slug = `enabled-default-${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+  await owner.query("UPDATE restaurants SET timezone='America/New_York' WHERE id=$1", [rid]);
+  const unpublished = await submit(slug, booking(slug));
+  assert.equal(unpublished.response.statusCode, 404, unpublished.response.body);
+  await publishFixture(rid, slug);
+  const noHours = await submit(slug, booking(slug));
+  assert.equal(noHours.response.statusCode, 422, noHours.response.body);
+  assert.equal(noHours.response.json().code, 'RESERVATION_CLOSED');
+  await addHours(rid, '10:00', '22:00', false);
+  const noAcceptingHours = await submit(slug, booking(slug));
+  assert.equal(noAcceptingHours.response.statusCode, 422, noAcceptingHours.response.body);
+  assert.equal(noAcceptingHours.response.json().code, 'RESERVATION_CLOSED');
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservations WHERE restaurant_id=$1', [rid])).rows[0].n, 0);
+});
+
 test('订位设置：未开启、无接受段、revision冲突与跨店读取', async () => {
   const operator = await actor(`settings-${randomUUID()}@example.com`);
   const rid = await createRestaurant(operator, 'Settings Shop');
-  await owner.query(`UPDATE restaurants SET timezone='America/New_York' WHERE id=$1`, [rid]);
+  await owner.query(`UPDATE restaurants SET reservation_enabled=false,timezone='America/New_York' WHERE id=$1`, [rid]);
   await owner.query(`UPDATE restaurants SET privacy_notice_version='privacy-v1' WHERE id=$1`, [rid]);
   const slug = `settings-${Date.now().toString(36)}`;
   await publishFixture(rid, slug);
@@ -130,12 +161,12 @@ test('订位设置：未开启、无接受段、revision冲突与跨店读取', 
   assert.equal(off.response.statusCode, 422);
   assert.equal(off.response.json().code, 'RESERVATION_NOT_CONFIGURED');
   const noHours = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
-    { enabled: true, privacy_notice_version: 'privacy-v1', expected_revision: 1 });
+    { enabled: true, privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION, expected_revision: 1 });
   assert.equal(noHours.statusCode, 422);
   assert.equal(noHours.json().code, 'NO_ACCEPTING_HOURS');
   await addHours(rid);
   const enabled = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
-    { enabled: true, privacy_notice_version: 'privacy-v1', expected_revision: 1 });
+    { enabled: true, privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION, expected_revision: 1 });
   assert.equal(enabled.statusCode, 200, enabled.body);
   assert.equal(enabled.json().enabled, true);
   assert.equal(enabled.json().restaurant_revision, 2);
@@ -147,6 +178,56 @@ test('订位设置：未开启、无接受段、revision冲突与跨店读取', 
   const other = await actor(`settings-other-${randomUUID()}@example.com`);
   const crossShop = await request('GET', `/restaurants/${rid}/reservations/settings`, other);
   assert.equal(crossShop.statusCode, 404);
+});
+
+test('平台隐私默认值：空旧列可开启，旧客户端字段仍校验但不写入或审计隐私列', async () => {
+  assert.equal(PLATFORM_RESERVATION_PRIVACY_VERSION, 'reservation-privacy-v1');
+  const operator = await actor(`privacy-default-${randomUUID()}@example.com`);
+  const rid = await createRestaurant(operator, 'Privacy Defaults Shop');
+  const raw = async () => (await owner.query('SELECT privacy_notice_version,revision FROM restaurants WHERE id=$1', [rid])).rows[0];
+  assert.deepEqual(await raw(), { privacy_notice_version: null, revision: 1 });
+  const defaults = await readSettings(pool, rid);
+  assert.equal(defaults.privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+  assert.equal(defaults.enabled, true);
+  assert.equal(defaults.timezone, null);
+  assert.deepEqual(defaults.intervals, []);
+  const read = await request('GET', `/restaurants/${rid}/reservations/settings`, operator);
+  assert.equal(read.statusCode, 200, read.body);
+  assert.equal(read.json().privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+  const noTimezone = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
+    { enabled: true, expected_revision: 1 });
+  assert.equal(noTimezone.statusCode, 422);
+  assert.equal(noTimezone.json().code, 'TIMEZONE_REQUIRED');
+  await owner.query("UPDATE restaurants SET timezone='America/New_York' WHERE id=$1", [rid]);
+  await addHours(rid);
+  const enabled = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
+    { enabled: true, expected_revision: 1 });
+  assert.equal(enabled.statusCode, 200, enabled.body);
+  assert.equal(enabled.json().enabled, true);
+  assert.equal(enabled.json().privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+  assert.deepEqual(await raw(), { privacy_notice_version: null, revision: 2 });
+  const legacy = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
+    { enabled: true, privacy_notice_version: 'merchant-custom-v9', expected_revision: 2 });
+  assert.equal(legacy.statusCode, 200, legacy.body);
+  assert.equal(legacy.json().privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+  assert.deepEqual(await raw(), { privacy_notice_version: null, revision: 3 });
+  await owner.query("UPDATE restaurants SET privacy_notice_version='privacy-v1' WHERE id=$1", [rid]);
+  assert.equal((await readSettings(pool, rid)).privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+  const ignored = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
+    { enabled: true, privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION, expected_revision: 3 });
+  assert.equal(ignored.statusCode, 200, ignored.body);
+  assert.equal(ignored.json().privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+  for (const privacy_notice_version of [null, '', 42, 'x'.repeat(65)]) {
+    const invalid = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
+      { enabled: true, privacy_notice_version, expected_revision: 4 });
+    assert.equal(invalid.statusCode, 422, invalid.body);
+    assert.deepEqual(invalid.json().details, [{ field: 'privacy_notice_version', code: privacy_notice_version === 'x'.repeat(65) ? 'TOO_LONG' : 'INVALID' }]);
+  }
+  assert.deepEqual(await raw(), { privacy_notice_version: 'privacy-v1', revision: 4 });
+  const audits = (await owner.query(`SELECT changed_fields FROM audit_logs WHERE restaurant_id=$1
+    AND action='reservation_settings_updated' ORDER BY created_at,id`, [rid])).rows;
+  assert.equal(audits.length, 3);
+  for (const audit of audits) assert.deepEqual(audit.changed_fields, ['reservation_enabled', 'reservation_notice']);
 });
 
 test('公开提交：营业时间、隐私版本、幂等与来源限制', async () => {
@@ -164,9 +245,12 @@ test('公开提交：营业时间、隐私版本、幂等与来源限制', async
   const conflict = await submit(slug, booking(slug, { party_size: 3 }), 'booking-key-0000000000001');
   assert.equal(conflict.response.statusCode, 409);
   assert.equal(conflict.response.json().code, 'IDEMPOTENCY_CONFLICT');
-  const rows = await owner.query(`SELECT status,revision,public_reference,website_version_id FROM reservations WHERE restaurant_id=$1`, [rid]);
+  const rows = await owner.query(`SELECT status,revision,public_reference,website_version_id,privacy_notice_version,
+    privacy_notice_shown_at FROM reservations WHERE restaurant_id=$1`, [rid]);
   assert.equal(rows.rowCount, 1);
   assert.equal(rows.rows[0].status, 'pending');
+  assert.equal(rows.rows[0].privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+  assert.ok(rows.rows[0].privacy_notice_shown_at instanceof Date);
   assert.equal(rows.rows[0].website_version_id,
     (await owner.query('SELECT published_version_id FROM website_publications WHERE restaurant_id=$1', [rid])).rows[0].published_version_id);
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events WHERE restaurant_id=$1`, [rid])).rows[0].n, 1);
@@ -188,6 +272,10 @@ test('公开提交：营业时间、隐私版本、幂等与来源限制', async
   const staleNotice = await submit(slug, booking(slug, { privacy_notice_version: 'privacy-v0' }));
   assert.equal(staleNotice.response.statusCode, 422);
   assert.equal(staleNotice.response.json().code, 'PRIVACY_NOTICE_STALE');
+  const noConsent = await submit(slug, booking(slug, { privacy_consent: false }));
+  assert.equal(noConsent.response.statusCode, 422, noConsent.response.body);
+  assert.deepEqual(noConsent.response.json().details, [{ field: 'privacy_consent', code: 'CONSENT_REQUIRED' }]);
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservations WHERE restaurant_id=$1', [rid])).rows[0].n, 1);
   const badOrigin = await app.inject({ method: 'POST', url: `/api/v1/public/restaurants/${slug}/reservations`,
     headers: { 'content-type': 'application/json', origin: 'https://evil.example', 'idempotency-key': id('idem') },
     payload: booking(slug) });
@@ -331,11 +419,31 @@ test('商家处理：确认幂等、审计、跨店隔离与邮箱通知', async
     { decision: 'confirm', expected_revision: 1 }, { 'idempotency-key': key });
   assert.equal(confirmed.statusCode, 200, confirmed.body);
   assert.equal(confirmed.json().status, 'confirmed');
+  assert.equal(confirmed.json().revision, 2);
+  assert.equal(confirmed.json().decision_reason, null);
+  const confirmedEvent = (await owner.query(`SELECT * FROM reservation_events
+    WHERE reservation_id=$1 AND event_type='confirmed'`, [reservationId])).rows;
+  assert.equal(confirmedEvent.length, 1);
+  assert.equal(confirmedEvent[0].request_id, key);
+  assert.equal(confirmedEvent[0].reservation_revision, 2);
+  assert.deepEqual(confirmedEvent[0].changes, {});
+  const confirmedMail = (await owner.query(`SELECT * FROM email_outbox
+    WHERE reservation_id=$1 AND template_key='reservation_confirmed'`, [reservationId])).rows;
+  assert.equal(confirmedMail.length, 1);
+  assert.deepEqual(confirmedMail[0].payload, { version: 1, reference: confirmed.json().reference,
+    local_date: confirmed.json().local_date, local_time: '18:00', party_size: 2, restaurant_name: 'Merchant Shop' });
+  const originalTokens = (await owner.query('SELECT * FROM reservation_access_tokens WHERE reservation_id=$1', [reservationId])).rows;
+  assert.equal(originalTokens.length, 1);
   assert.equal(confirmed.json().decided_by_user_id, (await owner.query('SELECT id FROM users WHERE email=$1', [operator.email])).rows[0].id);
   const replay = await request('POST', `/restaurants/${rid}/reservations/${reservationId}/decision`, operator,
     { decision: 'confirm', expected_revision: 1 }, { 'idempotency-key': key });
   assert.equal(replay.statusCode, 200);
-  assert.equal(replay.json().status, 'confirmed');
+  assert.deepEqual(replay.json(), confirmed.json());
+  assert.deepEqual((await owner.query(`SELECT * FROM reservation_events
+    WHERE reservation_id=$1 AND event_type='confirmed'`, [reservationId])).rows, confirmedEvent);
+  assert.deepEqual((await owner.query(`SELECT * FROM email_outbox
+    WHERE reservation_id=$1 AND template_key='reservation_confirmed'`, [reservationId])).rows, confirmedMail);
+  assert.deepEqual((await owner.query('SELECT * FROM reservation_access_tokens WHERE reservation_id=$1', [reservationId])).rows, originalTokens);
   const different = await request('POST', `/restaurants/${rid}/reservations/${reservationId}/decision`, operator,
     { decision: 'decline', expected_revision: 1, reason: 'No' }, { 'idempotency-key': key });
   assert.equal(different.statusCode, 409);
@@ -353,6 +461,7 @@ test('商家处理：确认幂等、审计、跨店隔离与邮箱通知', async
   assert.equal(mails[1].sensitive_payload_ciphertext, null);
   assert.ok(!JSON.stringify(mails[1].payload).includes('alex@example.com'));
   assert.ok(!JSON.stringify(mails[1].payload).includes('Alex Chen'));
+  await owner.query('UPDATE restaurants SET name=$1 WHERE id=$2', ['Renamed Merchant Shop', rid]);
   const merchantCancel = await request('POST', `/restaurants/${rid}/reservations/${reservationId}/cancel`, operator,
     { expected_revision: 2, reason: 'Kitchen closed' }, { 'idempotency-key': id('cancel') });
   assert.equal(merchantCancel.statusCode, 200, merchantCancel.body);
@@ -361,6 +470,51 @@ test('商家处理：确认幂等、审计、跨店隔离与邮箱通知', async
   const detail = await request('GET', `/restaurants/${rid}/reservations/${reservationId}`, operator);
   assert.equal(detail.statusCode, 200);
   assert.equal(detail.json().events.length, 3);
+  assert.deepEqual((await owner.query(`SELECT * FROM reservation_events
+    WHERE reservation_id=$1 AND event_type='confirmed'`, [reservationId])).rows, confirmedEvent);
+  assert.deepEqual((await owner.query(`SELECT * FROM email_outbox
+    WHERE reservation_id=$1 AND template_key='reservation_confirmed'`, [reservationId])).rows, confirmedMail);
+  assert.deepEqual((await owner.query('SELECT * FROM reservation_access_tokens WHERE reservation_id=$1', [reservationId])).rows, originalTokens);
+});
+
+test('仅提供电话的顾客可无理由确认，同 key 重放不重复事件、邮件或管理令牌', async () => {
+  const operator = await actor(`phone-only-${randomUUID()}@example.com`);
+  const { slug, rid } = await shop(operator, 'Phone Only Shop');
+  const created = await submit(slug, booking(slug, { guest_email: null }));
+  assert.equal(created.response.statusCode, 201, created.response.body);
+  const reservation = (await owner.query('SELECT * FROM reservations WHERE restaurant_id=$1', [rid])).rows[0];
+  assert.equal(reservation.guest_email, null);
+  assert.equal(reservation.guest_email_normalized, null);
+  assert.equal(reservation.guest_phone, '+1 212 555 0100');
+  const originalTokens = (await owner.query('SELECT * FROM reservation_access_tokens WHERE reservation_id=$1', [reservation.id])).rows;
+  assert.equal(originalTokens.length, 1);
+  const key = id('decide');
+  const path = `/restaurants/${rid}/reservations/${reservation.id}/decision`;
+  const confirmed = await request('POST', path, operator,
+    { decision: 'confirm', expected_revision: 1 }, { 'idempotency-key': key });
+  assert.equal(confirmed.statusCode, 200, confirmed.body);
+  assert.equal(confirmed.json().status, 'confirmed');
+  assert.equal(confirmed.json().revision, 2);
+  assert.equal(confirmed.json().decision_reason, null);
+  const snapshot = (await owner.query('SELECT * FROM reservations WHERE id=$1', [reservation.id])).rows[0];
+  const events = (await owner.query(`SELECT * FROM reservation_events
+    WHERE reservation_id=$1 ORDER BY reservation_revision`, [reservation.id])).rows;
+  assert.deepEqual(events.map(event => event.event_type), ['created', 'confirmed']);
+  assert.equal(events[1].request_id, key);
+  assert.deepEqual(events[1].changes, {});
+  const replay = await request('POST', path, operator,
+    { decision: 'confirm', expected_revision: 1 }, { 'idempotency-key': key });
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.deepEqual(replay.json(), confirmed.json());
+  assert.deepEqual((await owner.query('SELECT * FROM reservations WHERE id=$1', [reservation.id])).rows[0], snapshot);
+  assert.deepEqual((await owner.query(`SELECT * FROM reservation_events
+    WHERE reservation_id=$1 ORDER BY reservation_revision`, [reservation.id])).rows, events);
+  assert.equal((await owner.query(`SELECT count(*)::int AS n FROM email_outbox
+    WHERE reservation_id=$1`, [reservation.id])).rows[0].n, 0);
+  assert.deepEqual((await owner.query('SELECT * FROM reservation_access_tokens WHERE reservation_id=$1', [reservation.id])).rows, originalTokens);
+  const audits = (await owner.query(`SELECT action FROM audit_logs
+    WHERE restaurant_id=$1 AND entity_id=$2`, [rid, reservation.id])).rows;
+  assert.deepEqual(audits, [{ action: 'reservation_decided' }]);
 });
 
 test('夏令时不存在/重复时间与原始事实不可改写', async () => {

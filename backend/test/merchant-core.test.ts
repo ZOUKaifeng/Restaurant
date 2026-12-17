@@ -191,13 +191,38 @@ test('真实 PG 商家账户与餐厅完整闭环', async t => {
     assert.equal(responses[0]!.json().id, responses[1]!.json().id);
     assert.deepEqual(responses.map(r => r.headers['idempotency-replayed']).sort(), ['false', 'true']);
     restaurant = responses[0]!.json(); etag = responses[0]!.headers.etag as string;
-    assert.equal(restaurant.name, '测试餐厅'); assert.equal(restaurant.status, 'draft'); assert.equal(restaurant.reservation_enabled, false); assert.equal(restaurant.revision, 1); assert.equal(restaurant.readiness.ready_for_publication, false);
+    assert.equal(restaurant.name, '测试餐厅'); assert.equal(restaurant.status, 'draft'); assert.equal(restaurant.reservation_enabled, true); assert.equal(restaurant.revision, 1); assert.equal(restaurant.readiness.ready_for_publication, false);
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM restaurant_members WHERE restaurant_id=$1', [restaurant.id])).rows[0].n, 1);
     assert.equal((await owner.query("SELECT count(*)::int AS n FROM audit_logs WHERE entity_id=$1 AND action='create_restaurant'", [restaurant.id])).rows[0].n, 1);
     assert.equal((await request('POST', '/restaurants', alice, { ...originalBody, name: '不同内容' }, { 'idempotency-key': key })).statusCode, 409);
     const bobStore = await request('POST', '/restaurants', bob, { name: 'Bob餐厅', primary_locale: 'zh-CN' }, { 'idempotency-key': 'create-bob-2026-0001' });
     assert.equal(bobStore.statusCode, 201);
     assert.equal((await request('PATCH', `/restaurants/${bobStore.json().id}`, bob, { city: 'London' }, { 'if-match': bobStore.headers.etag as string })).statusCode, 200);
+  });
+  await t.test('既有关闭餐厅的创建重放保持false，不重建或修改当前资源', async () => {
+    const body = { name: '既有关闭餐厅', primary_locale: 'en' }, replayKey = 'existing-disabled-2026-0001';
+    const created = await request('POST', '/restaurants', alice, body, { 'idempotency-key': replayKey });
+    assert.equal(created.statusCode, 201, created.body);
+    const rid = created.json().id;
+    await owner.query('UPDATE restaurants SET reservation_enabled=false WHERE id=$1', [rid]);
+    const current = await request('GET', `/restaurants/${rid}`, alice);
+    assert.equal(current.json().reservation_enabled, false);
+    const replay = await request('POST', '/restaurants', alice, body, { 'idempotency-key': replayKey });
+    assert.equal(replay.statusCode, 201, replay.body);
+    assert.equal(replay.headers['idempotency-replayed'], 'true');
+    assert.equal(replay.headers.etag, current.headers.etag);
+    assert.deepEqual(replay.json(), current.json());
+    const off = await request('PATCH', `/restaurants/${rid}/reservations/settings`, alice, { enabled: false, expected_revision: 1 });
+    assert.equal(off.statusCode, 200, off.body);
+    assert.equal(off.json().enabled, false);
+    const offReplay = await request('POST', '/restaurants', alice, body, { 'idempotency-key': replayKey });
+    assert.equal(offReplay.statusCode, 201, offReplay.body);
+    assert.equal(offReplay.headers['idempotency-replayed'], 'true');
+    assert.equal(offReplay.json().reservation_enabled, false);
+    assert.equal(offReplay.json().revision, off.json().restaurant_revision);
+    assert.equal((await owner.query('SELECT reservation_enabled FROM restaurants WHERE id=$1', [rid])).rows[0].reservation_enabled, false);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM restaurant_members WHERE restaurant_id=$1', [rid])).rows[0].n, 1);
+    assert.equal((await owner.query("SELECT count(*)::int AS n FROM audit_logs WHERE entity_id=$1 AND action='create_restaurant'", [rid])).rows[0].n, 1);
   });
   await t.test('源站版本头匹配详情与营业时间，伪造请求头不被回显且旧If-Match保持严格', async () => {
     for (const path of [`/restaurants/${restaurant.id}`, `/restaurants/${restaurant.id}/opening-hours`]) {

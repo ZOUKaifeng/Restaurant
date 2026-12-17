@@ -209,11 +209,13 @@ test('公共读取参数包含实际模式和owner，原校验和资格检查保
   await assert.rejects(readPublicWebsite(db, 'sample-site', 'hosted'), { code: 'WEBSITE_MANIFEST_INVALID' });
 });
 
-test('015仅扩展发布模式CHECK，后续016对话迁移不改015历史行或权限', () => {
+test('015仅扩展发布模式CHECK，后续016和017不改015历史行或权限', () => {
   const migrations = loadMigrations();
-  assert.equal(migrations.length, 16);
+  assert.equal(migrations.length, 19);
   assert.equal(migrations[14]?.version, '015_hosted_sites');
-  assert.equal(migrations.at(-1)?.version, '016_conversation_agent');
+  assert.equal(migrations[15]?.version, '016_conversation_agent');
+  assert.equal(migrations[16]?.version, '017_conversation_menu_sources');
+  assert.equal(migrations.at(-1)?.version, '019_conversation_reply_preview');
   assert.equal(projectTables(migrations).length, 42);
   const sql = migrations[14]!.sql;
   assert.match(sql, /DROP CONSTRAINT website_publications_deployment_mode_check/);

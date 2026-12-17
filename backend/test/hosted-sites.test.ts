@@ -13,6 +13,7 @@ import { createAssetStore } from '../src/asset-storage.js';
 import { createSiteApp } from '../src/sites.js';
 import { FLOW_COOKIE, SESSION_COOKIE } from '../src/security.js';
 import { readPublicWebsite, type WebsiteVersion } from '../src/website-access.js';
+import { PLATFORM_RESERVATION_PRIVACY_VERSION, reservationPrivacyNotice } from '../src/reservation-privacy.js';
 import { websiteContentHash } from '../src/website-source.js';
 import { WEBSITE_CSP, WEBSITE_SANDBOX } from '../src/website-html.js';
 import { runMailBatch } from '../src/mail-worker.js';
@@ -177,10 +178,15 @@ async function asset(fixture: Fixture) {
   [aid, fixture.rid, bytes.length, checksum, key, id('upload')]);
   return { aid, bytes };
 }
+function assertReferrerPolicy(response: LightMyRequestResponse, policy: 'origin' | 'no-referrer'): void {
+  assert.equal(response.headers['referrer-policy'], policy);
+  assert.deepEqual([...response.body.matchAll(/<meta\b[^>]*\bname="referrer"[^>]*\bcontent="([^"]*)"[^>]*>/g)]
+    .map(match => match[1]), [policy], 'HTML 必须且只能声明一个匹配响应头的 referrer 策略');
+}
 function formValues(key = id('form')): Record<string, string> {
   return { guest_name: '合成订位客人', guest_email: 'guest@example.test', guest_phone: '', party_size: '2',
     local_date: new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10), local_time: '18:00', note: '',
-    privacy_notice_version: 'privacy-v1', privacy_consent: 'true', idempotency_key: key };
+    privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION, privacy_consent: 'true', idempotency_key: key };
 }
 function form(target: Runtime, fixture: Fixture, values = formValues(), headers: Headers = {}) {
   return site(target, { method: 'POST', url: `/s/${fixture.slug}/reserve`,
@@ -299,6 +305,32 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
     assert.equal((await readPublicWebsite(pool, fixture.slug, 'hosted'))?.version_id, fixture.version.id);
   });
 
+  test('公共读取忽略空值及旧商家隐私列，托管表单显示平台告知且不改写历史网站快照', async () => {
+    const fixture = await seed(); assert.equal((await publish(hosted, fixture)).statusCode, 200);
+    const original = await immutableState(fixture);
+    for (const raw of [null, 'privacy-v1', 'merchant-private-v7']) {
+      await owner.query('UPDATE restaurants SET privacy_notice_version=$2 WHERE id=$1', [fixture.rid, raw]);
+      const website = await readPublicWebsite(pool, fixture.slug, 'hosted');
+      assert.ok(website);
+      assert.equal(website.privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
+      const page = await get(hosted, fixture, '/reserve');
+      assert.equal(page.statusCode, 200, page.body);
+      assertReferrerPolicy(page, 'origin');
+      assert.match(page.body, new RegExp(`type="hidden" name="privacy_notice_version" value="${PLATFORM_RESERVATION_PRIVACY_VERSION}"`));
+      const privacy = /<details id="reservation-privacy">([\s\S]*?)<\/details>/.exec(page.body)?.[1];
+      assert.ok(privacy);
+      assert.match(privacy, /<summary>Reservation privacy notice<\/summary>/);
+      assert.equal(privacy.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim(),
+        [reservationPrivacyNotice.title, ...reservationPrivacyNotice.sections.flatMap(section => [section.title, section.text])].join(' '));
+      const checkbox = /<input\b(?=[^>]*\bname="privacy_consent")[^>]*>/.exec(page.body)?.[0];
+      assert.ok(checkbox);
+      assert.match(checkbox, /type="checkbox"/);
+      assert.doesNotMatch(checkbox, /\bchecked\b/);
+      assert.equal((await owner.query('SELECT privacy_notice_version FROM restaurants WHERE id=$1', [fixture.rid])).rows[0].privacy_notice_version, raw);
+      assert.deepEqual(await immutableState(fixture), original);
+    }
+  });
+
   test('Railway专用健康Host仅允许ready检查，不开放餐厅页面且健康检查不占访客限流', async () => {
     const fixture = await seed(); assert.equal((await publish(hosted, fixture)).statusCode, 200);
     for (const host of ['healthcheck.railway.app', `healthcheck.railway.app:${hosted.config.website!.port}`]) {
@@ -333,10 +365,12 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
       headers: { origin: siteOrigin, 'content-type': 'application/x-www-form-urlencoded' }, payload: `guest_name=${'a'.repeat(20000)}` });
     assert.equal(oversized.statusCode, 413);
     assert.equal(oversized.body, 'Request not accepted');
+    assert.equal(oversized.headers['referrer-policy'], 'no-referrer');
     const unsupported = await site(hosted, { method: 'POST', url: `/s/${fixture.slug}/reserve`,
       headers: { origin: siteOrigin, 'content-type': 'text/xml' }, payload: '<a/>' });
     assert.equal(unsupported.statusCode, 415);
     assert.equal(unsupported.body, 'Request not accepted');
+    assert.equal(unsupported.headers['referrer-policy'], 'no-referrer');
   });
 
   test('发布必须有真实会话、CSRF、后台 Origin 与版本归属，匿名及其他餐厅版本不能发布', async () => {
@@ -469,12 +503,15 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
   test('媒体只暴露当前发布清单和精确 version 查询，真实本地字节不需要 S3', async () => {
     const fixture = await seed(), other = await seed(), image = await asset(fixture), foreign = await asset(other);
     const unpublished = await asset(fixture);
-    const version = await insertGeneratedWebsiteFixture(owner, fixture.rid, 2, undefined, { assetIds: [image.aid] });
+    const version = await insertGeneratedWebsiteFixture(owner, fixture.rid, 2,
+      { html_body: `<main><restaurant-name></restaurant-name><restaurant-image data-asset-id="${image.aid}"></restaurant-image></main>`, css: '', summary: '媒体夹具' },
+      { assetIds: [image.aid] });
     assert.equal((await publish(hosted, fixture, version)).statusCode, 200);
     const page = await get(hosted, fixture); assert.equal(page.statusCode, 200);
     assert.ok(page.body.includes(`/s/${fixture.slug}/media/${image.aid}?version=${version.id}`));
     const response = await get(hosted, fixture, `/media/${image.aid}?version=${version.id}`);
     assert.equal(response.statusCode, 200); assert.deepEqual(response.rawPayload, image.bytes);
+    assert.equal(response.headers['referrer-policy'], 'no-referrer');
     assert.equal(response.headers['content-type'], 'image/png'); assert.equal(response.headers['x-content-type-options'], 'nosniff');
     const paths = [`/media/${image.aid}`, `/media/${image.aid}?version=${fixture.version.id}`,
       `/media/${image.aid}?version=${version.id}&unknown=1`, `/media/${image.aid}?version=${version.id}&version=${version.id}`,
@@ -484,8 +521,12 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
 
   test('版本切换立即撤销旧媒体 URL，历史回滚只恢复其原清单而非未发布图片', async () => {
     const fixture = await seed(), oldImage = await asset(fixture), nextImage = await asset(fixture);
-    const oldVersion = await insertGeneratedWebsiteFixture(owner, fixture.rid, 2, undefined, { assetIds: [oldImage.aid] });
-    const nextVersion = await insertGeneratedWebsiteFixture(owner, fixture.rid, 3, undefined, { assetIds: [nextImage.aid] });
+    const oldVersion = await insertGeneratedWebsiteFixture(owner, fixture.rid, 2,
+      { html_body: `<main><restaurant-name></restaurant-name><restaurant-image data-asset-id="${oldImage.aid}"></restaurant-image></main>`, css: '', summary: '旧图片夹具' },
+      { assetIds: [oldImage.aid] });
+    const nextVersion = await insertGeneratedWebsiteFixture(owner, fixture.rid, 3,
+      { html_body: `<main><restaurant-name></restaurant-name><restaurant-image data-asset-id="${nextImage.aid}"></restaurant-image></main>`, css: '', summary: '新图片夹具' },
+      { assetIds: [nextImage.aid] });
     assert.equal((await publish(hosted, fixture, oldVersion)).statusCode, 200);
     assert.equal((await publish(hosted, fixture, nextVersion, 1)).statusCode, 200);
     assert.equal((await get(hosted, fixture, `/media/${oldImage.aid}?version=${oldVersion.id}`)).statusCode, 404);
@@ -527,14 +568,84 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
     assert.equal(state.statusCode, 200); assert.equal(state.json().publication.url, `${siteOrigin}/s/${fixture.slug}`);
   });
 
+  test('生产原生表单重绘及管理取消错误仅发送 origin，成功页与跳转保持 no-referrer', async () => {
+    const fixture = await seed(); assert.equal((await publish(hosted, fixture)).statusCode, 200);
+    const opened = await get(production, fixture, '/reserve');
+    assert.equal(opened.statusCode, 200);
+    assertReferrerPolicy(opened, 'origin');
+    const key = /name="idempotency_key" value="([A-Za-z0-9_.:-]+)"/.exec(opened.body)?.[1];
+    assert.ok(key);
+    const values = formValues(key), headers = { accept: 'text/html', referer: `${siteOrigin}/`,
+      'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'sec-fetch-site': 'same-origin', 'sec-fetch-user': '?1' };
+    const reservationCounts = async () => (await owner.query(`SELECT
+      (SELECT count(*)::int FROM reservations WHERE restaurant_id=$1) AS reservations,
+      (SELECT count(*)::int FROM reservation_events WHERE restaurant_id=$1) AS events,
+      (SELECT count(*)::int FROM reservation_access_tokens WHERE restaurant_id=$1) AS tokens,
+      (SELECT count(*)::int FROM email_outbox WHERE restaurant_id=$1) AS mails`, [fixture.rid])).rows[0];
+    for (const origin of ['https://foreign.example.test', 'null']) {
+      const rejected = await form(production, fixture, values, { ...headers, origin });
+      assert.equal(rejected.statusCode, 403);
+      assert.equal(rejected.body, 'Request not accepted');
+      assert.equal(rejected.headers['referrer-policy'], 'no-referrer');
+      assert.deepEqual(await reservationCounts(), { reservations: 0, events: 0, tokens: 0, mails: 0 });
+    }
+    const invalid = await form(production, fixture, { ...values, guest_name: '' }, headers);
+    assert.equal(invalid.statusCode, 422);
+    assertReferrerPolicy(invalid, 'origin');
+    assert.ok(invalid.body.includes(`name="idempotency_key" value="${key}"`));
+    assert.doesNotMatch(/<input\b(?=[^>]*\bname="privacy_consent")[^>]*>/.exec(invalid.body)?.[0] ?? '', /\bchecked\b/);
+    assert.deepEqual(await reservationCounts(), { reservations: 0, events: 0, tokens: 0, mails: 0 });
+    const created = await form(production, fixture, values, headers);
+    assert.equal(created.statusCode, 201);
+    assertReferrerPolicy(created, 'no-referrer');
+    assert.deepEqual((await owner.query('SELECT status,revision FROM reservations WHERE restaurant_id=$1', [fixture.rid])).rows,
+      [{ status: 'pending', revision: 1 }]);
+    const saved = await reservationCounts();
+    assert.deepEqual(saved, { reservations: 1, events: 1, tokens: 1, mails: 1 });
+    const replay = await form(production, fixture, values, headers);
+    assert.equal(replay.statusCode, 200);
+    assertReferrerPolicy(replay, 'no-referrer');
+    assert.doesNotMatch(replay.body, /\/r\/[A-Za-z0-9_-]{43}/);
+    assert.deepEqual(await reservationCounts(), saved);
+    const token = /\/r\/([A-Za-z0-9_-]{43})/.exec(created.body)?.[1]; assert.ok(token);
+    const manage = await site(production, { method: 'GET', url: `/r/${token}` });
+    assert.equal(manage.statusCode, 200);
+    assertReferrerPolicy(manage, 'origin');
+    const cancel = (revision: string) => site(production, { method: 'POST', url: `/r/${token}/cancel`,
+      headers: { ...headers, origin: siteOrigin, 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({ expected_revision: revision }).toString() });
+    const conflict = await cancel('2');
+    assert.equal(conflict.statusCode, 409);
+    assertReferrerPolicy(conflict, 'origin');
+    assert.match(conflict.body, /The reservation changed/);
+    assert.deepEqual(await reservationCounts(), saved);
+    const redirected = await cancel('1');
+    assert.equal(redirected.statusCode, 303);
+    assert.equal(redirected.headers['referrer-policy'], 'no-referrer');
+    assert.ok(redirected.headers.location === `/r/${token}`, '重定向仅保留合成管理路径');
+    const jump = await get(production, fixture, '/go/reserve');
+    assert.equal(jump.statusCode, 303);
+    assert.equal(jump.headers['referrer-policy'], 'no-referrer');
+    const missing = await get(production, fixture, '/reserve?unknown=1');
+    assert.equal(missing.statusCode, 404);
+    assert.equal(missing.headers['referrer-policy'], 'no-referrer');
+    assert.deepEqual(await reservationCounts(), { reservations: 1, events: 2, tokens: 1, mails: 2 });
+  });
+
   test('同 Host 错误 HTTP 协议、后台 Origin 与恶意 Origin 写请求均为 403；缺 Origin 仅保留旧表单行为', async () => {
     const fixture = await seed(); assert.equal((await publish(hosted, fixture)).statusCode, 200);
-    for (const origin of ['http://site.example.test', 'https://evil.example.test', appOrigin, `${siteOrigin}/path`, 'https://site.example.test:444']) {
+    for (const origin of ['http://site.example.test', 'https://evil.example.test', 'null', appOrigin, `${siteOrigin}/path`, 'https://site.example.test:444']) {
       const rejected = await form(hosted, fixture, formValues(), { origin }); assert.equal(rejected.statusCode, 403);
+      assert.equal(rejected.body, 'Request not accepted');
+      assert.equal(rejected.headers['referrer-policy'], 'no-referrer');
+      assert.match(String(rejected.headers['content-type']), /^text\/plain/);
     }
-    assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservations WHERE restaurant_id=$1', [fixture.rid])).rows[0].n, 0);
+    for (const table of ['reservations', 'reservation_events', 'reservation_access_tokens', 'email_outbox']) {
+      assert.equal((await owner.query(`SELECT count(*)::int AS n FROM ${table} WHERE restaurant_id=$1`, [fixture.rid])).rows[0].n, 0);
+    }
     const legacy = await form(hosted, fixture, formValues(), { origin: undefined });
     assert.equal(legacy.statusCode, 201);
+    assertReferrerPolicy(legacy, 'no-referrer');
     const context = analyticsContext(await get(hosted, fixture, '', { 'user-agent': browserUA }));
     assert.equal((await event(hosted, fixture, context, randomUUID(), { origin: undefined })).statusCode, 403);
     assert.equal((await event(hosted, fixture, context, randomUUID(), { origin: 'http://site.example.test' })).statusCode, 403);
@@ -574,8 +685,9 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
     assert.doesNotMatch(response.body, /<script\b|<iframe\b|onload=|onclick=|sendBeacon|\/events\b/i);
     const document = parse(response.body);
     assert.equal(document.childNodes.filter(node => node.nodeName === 'html').length, 1);
-    assert.equal(response.headers['referrer-policy'], 'no-referrer'); assert.equal(response.headers['cache-control'], 'no-store');
+    assertReferrerPolicy(response, 'no-referrer'); assert.equal(response.headers['cache-control'], 'no-store');
     const reservation = await get(hosted, fixture, '/reserve'); assert.equal(reservation.statusCode, 200);
+    assertReferrerPolicy(reservation, 'origin');
     const csp = String(reservation.headers['content-security-policy']);
     assert.ok(csp.includes("script-src 'none'") && csp.includes("frame-ancestors 'none'") && csp.includes("form-action 'self'"));
   });
@@ -599,8 +711,10 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
   test('真实订位排队后完整 Postmark POST 使用本站 /r/token，异步 accepted 不是送达；下线后令牌仍可查看取消', async () => {
     const fixture = await seed(); assert.equal((await publish(hosted, fixture)).statusCode, 200);
     const opened = await get(hosted, fixture, '/reserve'); assert.equal(opened.statusCode, 200);
+    assertReferrerPolicy(opened, 'origin');
     const key = /name="idempotency_key" value="([A-Za-z0-9_.:-]+)"/.exec(opened.body)?.[1]; assert.ok(key);
     const created = await form(hosted, fixture, formValues(key)); assert.equal(created.statusCode, 201);
+    assertReferrerPolicy(created, 'no-referrer');
     const row = (await owner.query(`SELECT * FROM email_outbox WHERE restaurant_id=$1 AND template_key='reservation_received'`, [fixture.rid])).rows[0];
     assert.ok(row); assert.equal(row.status, 'queued'); assert.equal(row.attempt_count, 0); assert.equal(row.accepted_at, null);
     const token = decryptToken(row, hosted.config);
@@ -642,11 +756,14 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
       assert.equal((await get(hosted, fixture)).statusCode, 404);
       const manage = await site(hosted, { method: 'GET', url: `/r/${token}` });
       assert.equal(manage.statusCode, 200); assert.ok(manage.body.includes('Awaiting restaurant confirmation'), '管理页应显示待确认，不输出含令牌的 HTML');
+      assertReferrerPolicy(manage, 'origin');
       const cancel = await site(hosted, { method: 'POST', url: `/r/${token}/cancel`,
         headers: { origin: siteOrigin, 'content-type': 'application/x-www-form-urlencoded' }, payload: 'expected_revision=1' });
       assert.equal(cancel.statusCode, 303); assert.ok(cancel.headers.location === `/r/${token}`, '重定向保持已有管理权限且不输出令牌');
+      assert.equal(cancel.headers['referrer-policy'], 'no-referrer');
       const cancelled = await site(hosted, { method: 'GET', url: `/r/${token}` });
       assert.equal(cancelled.statusCode, 200); assert.ok(cancelled.body.includes('Cancelled'), '管理页应显示已取消，不输出含令牌的 HTML');
+      assertReferrerPolicy(cancelled, 'origin');
       assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1', [row.reservation_id])).rows[0].status, 'cancelled');
     } finally { finish.release(); await bounded(Promise.allSettled([batch])); }
   });

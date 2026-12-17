@@ -10,9 +10,9 @@ import { applyRestaurantContent, editableRestaurant, normalizeOpeningHours, read
   requireContentIdle, type RestaurantContentRow } from './restaurant-content.js';
 import { applyMenuDraft, confirmMenu } from './menu-content.js';
 import { normalizeMenuData } from './menu-data.js';
-import { lockMenuDraft, lockMenuSources, menuAudit, menuFingerprint, readMenuDraft, readConfirmedMenu,
-  requireMenuAI, requireMenuRecognitionQuota, requireMenuRevision } from './menu-access.js';
-import { contract, input } from './validation.js';
+import { lockMenuDraft, lockConversationMenuSources, menuAudit, menuFingerprint, readMenuDraft, readConfirmedMenu,
+  requireMenuAI, requireMenuRecognitionQuota, requireMenuRevision, type MenuJobInput } from './menu-access.js';
+import { contract, input, validTimezone } from './validation.js';
 import { readyWebsiteVersion, requireWebsiteAI, requireWebsiteRestaurant, websiteAudit, websiteFingerprint,
   websiteSnapshot, type WebsiteJob, type WebsiteVersion } from './website-access.js';
 import { readWebsiteSource, websiteSourceStatus } from './website-source.js';
@@ -39,15 +39,17 @@ const menuSchema = object({ categories: { type: 'array', maxItems: 20, items: ob
   warnings: { type: 'array', maxItems: 20, items: string(500) } });
 const definitions: Array<[string, string, Record<string, unknown>]> = [
   ['read_workspace', '读取真实公开餐厅资料、时段、菜单草稿、素材元数据、最新候选版本和修订号；不读取图片像素或秘密。', object({})],
-  ['update_restaurant_info', '仅提取用户明确提供的事实作部分修改；省略字段保持不变，允许的 null 清空字段。来自附件或未被原文明确支持的修改须用户确认。',
+  ['update_restaurant_info', '仅提取可见或明确提供的事实，合并为一份基本、地址、联系和营业时段提案。省略字段保持不变；不要从普通地址猜时区。截图资料只是待确认的候选。',
     { ...object({ basic: groupSchema(groups.basic), location: groupSchema(groups.location), contact: groupSchema(groups.contact),
-      opening_hours: { type: 'array', maxItems: 21, items: contract.components.schemas.OpeningInterval } }, []), minProperties: 1 }],
+      opening_hours: { type: 'array', maxItems: 21, items: contract.components.schemas.OpeningInterval },
+      closed_weekdays: { type: 'array', minItems: 1, maxItems: 7, uniqueItems: true, items: { type: 'integer', minimum: 1, maximum: 7 } } }, []), minProperties: 1 }],
   ['save_menu_draft', '保存结构化菜单为未确认草稿；不得猜测菜品或价格。图片来源始终须用户确认，不会自动确认菜单。', object({ data: menuSchema })],
   ['confirm_menu', '仅提出确认当前菜单的请求；必须由用户在服务端确认 action_id 才能确认菜单。', object({})],
-  ['recognize_menu', '仅将本轮用户授权的菜单图片交给已有视觉识别任务；必须有本轮 image_consent。返回 job_id 后结束本轮，前端单独轮询和人工确认。',
+  ['recognize_menu', '先查看所有截图，只把确实是菜单的本轮授权图片交给专用识别。同一轮只调用一次，可同时提出分组资料修改。工具返回实际草稿结果或失败，不会自动确认。',
     object({ asset_ids: { ...assetsSchema, minItems: 1, maxItems: 4 } })],
-  ['generate_website', '使用已确认菜单及明确获准公开的选图生成新候选，不发布。选图只来自本轮附件；无附件且用户明确许可公开时可选已有餐厅照片。基版必须属于本店并具有可校验原始 HTML/CSS。',
-    object({ brief: string(3000), asset_ids: assetsSchema, base_version_id: { type: 'string', pattern: '^[A-Za-z0-9_-]{16,64}$' } }, ['brief', 'asset_ids'])],
+  ['generate_website', '使用已确认菜单生成新候选，不发布。上传图片默认只做资料与风格参考，不得放进网页；只有用户明确说要使用/展示这些图片时，才传 use_uploaded_images=true 并用本轮授权图片 ID。餐馆已开启在线订位时，网页默认包含平台预约组件，不自制表单。基版必须属于本店并具有可校验原始 HTML/CSS。',
+    object({ brief: string(3000), asset_ids: assetsSchema, use_uploaded_images: { type: 'boolean' },
+      base_version_id: { type: 'string', pattern: '^[A-Za-z0-9_-]{16,64}$' } }, ['brief', 'asset_ids'])],
   ['prepare_publication', '返回真实最新候选 version_id 和 needs_user_review，用户须通过现有发布审核接口操作；此工具从不发布。', object({})],
   ['finish', '以简短 reply 结束本轮。只说明实际工具回执，不声称未完成的任务已成功，也不输出隐藏思维或源码。', object({ reply: string(8000) })],
 ];
@@ -83,7 +85,7 @@ export function validateConversationTool(name: string, value: unknown): Record<s
   return args;
 }
 const safeCodes = new Set(['AI_NOT_CONFIGURED', 'AI_CONFIGURATION_INVALID', 'AI_BALANCE_INSUFFICIENT', 'AI_RATE_LIMITED',
-  'AI_AUTH_FAILED', 'AI_PROVIDER_UNAVAILABLE', 'AI_TIMEOUT', 'AI_RESPONSE_INVALID', 'AI_OUTPUT_INVALID', 'AI_USAGE_UNAVAILABLE',
+  'AI_AUTH_FAILED', 'AI_PROVIDER_UNAVAILABLE', 'AI_REQUEST_REJECTED', 'AI_TIMEOUT', 'AI_RESPONSE_INVALID', 'AI_OUTPUT_INVALID', 'AI_USAGE_UNAVAILABLE',
   'AI_USAGE_INVALID', 'AI_OUTPUT_TRUNCATED', 'AGENT_STEP_LIMIT', 'AGENT_CANCELLED', 'JOB_INTERRUPTED', 'CONVERSATION_CONTEXT_REVOKED',
   'TOOL_ARGUMENTS_INVALID', 'TOOL_SEQUENCE_INVALID', 'ACTION_RECEIPT_CONFLICT', 'RESTAURANT_REVISION_CONFLICT', 'MENU_REVISION_CONFLICT',
   'MENU_JOB_BUSY', 'WEBSITE_JOB_BUSY', 'MENU_JOB_LIMIT', 'MENU_DAILY_LIMIT', 'AI_DAILY_LIMIT', 'RESTAURANT_UNAVAILABLE',
@@ -166,21 +168,13 @@ function requireRestaurantRevision(row: RestaurantContentRow, expected: number):
 function flattenPatch(args: Record<string, unknown>): Record<string, unknown> {
   return Object.assign({}, args.basic, args.location, args.contact) as Record<string, unknown>;
 }
-function explicitlyGrounded(turn: ConversationTurnRecord, value: unknown): boolean {
-  if (typeof value === 'string') return turn.message.includes(value);
-  if (value === null) return /清空|删除|移除|\b(?:clear|remove|delete)\b/i.test(turn.message);
-  if (Array.isArray(value)) return value.length > 0 && value.every(child => explicitlyGrounded(turn, child));
-  if (value && typeof value === 'object') return Object.entries(value).every(([key, child]) =>
-    ['weekday', 'closes_day_offset', 'accepts_requests', 'sort_order'].includes(key) || explicitlyGrounded(turn, child));
-  return true;
-}
 function pendingResult(expected: { restaurant_revision: number; menu_revision: number }, changes: unknown) {
   return { needs_user_confirmation: true, expected_restaurant_revision: expected.restaurant_revision,
     expected_menu_revision: expected.menu_revision, changes };
 }
 
 async function applyTool(db: PoolClient, config: Config, turn: ConversationTurnRecord, action: ConversationActionRecord,
-  confirmed: boolean): Promise<{ result: Record<string, unknown>; waiting?: boolean; reply?: string }> {
+  confirmed: boolean): Promise<{ result: Record<string, unknown>; waiting?: boolean; deferReview?: boolean; reviewActionId?: string; reply?: string }> {
   const args = validateConversationTool(action.tool_name, action.arguments), rid = turn.restaurant_id;
   const expected = confirmed ? {
     restaurant_revision: (action.result as Record<string, number>).expected_restaurant_revision,
@@ -189,27 +183,60 @@ async function applyTool(db: PoolClient, config: Config, turn: ConversationTurnR
   const row = await readRestaurantContent(db, rid);
   const actor = { actorId: turn.requesting_user_id, requestId: turn.id };
   if (action.tool_name === 'read_workspace') return { result: await readConversationWorkspace(db, rid) };
-  if (action.tool_name === 'finish') return { result: { reply: args.reply }, reply: args.reply as string };
+  const isScreenshotTurn = turn.image_consent && turn.asset_ids.length > 0;
+  const pendingProfile = isScreenshotTurn && !confirmed ? (await db.query<{ id: string }>(`SELECT id FROM conversation_actions
+    WHERE turn_id=$1 AND restaurant_id=$2 AND tool_name='update_restaurant_info' AND status='pending' AND id<>$3
+    AND result->'needs_user_confirmation'='true'::jsonb ORDER BY action_index LIMIT 1`, [turn.id, rid, action.id])).rows[0] : undefined;
+  if (action.tool_name === 'finish') return { result: { reply: args.reply }, reply: args.reply as string,
+    ...(pendingProfile ? { reviewActionId: pendingProfile.id } : {}) };
+  if (pendingProfile && !['read_workspace', 'recognize_menu'].includes(action.tool_name)) throw new ApiError(422, 'TOOL_SEQUENCE_INVALID');
   if (action.tool_name === 'update_restaurant_info') {
     requireRestaurantRevision(row, expected.restaurant_revision);
-    const patch = flattenPatch(args), changes = Object.entries(patch).filter(([field, value]) =>
+    const patch = flattenPatch(args), fromImages = turn.image_consent && turn.asset_ids.length > 0;
+    const requestedHours = args.opening_hours as RestaurantContentRow['intervals'] | undefined;
+    const closed = (args.closed_weekdays as number[] | undefined) ?? [];
+    if (requestedHours?.some(interval => closed.includes(interval.weekday))) throw new ApiError(422, 'TOOL_ARGUMENTS_INVALID');
+    let intervals = requestedHours;
+    if (fromImages || closed.length) {
+      const touched = new Set([...closed, ...(requestedHours ?? []).map(interval => interval.weekday)]);
+      // Missing days in a screenshot are not evidence of closure. Reservation settings are not image facts.
+      intervals = touched.size ? normalizeOpeningHours([
+        ...row.intervals.filter(interval => !touched.has(interval.weekday)),
+        ...(requestedHours ?? []).map(interval => fromImages ? { ...interval, accepts_requests:
+          row.intervals.find(previous => previous.weekday === interval.weekday && previous.sort_order === interval.sort_order &&
+            previous.opens_at_local === interval.opens_at_local && previous.closes_at_local === interval.closes_at_local &&
+            previous.closes_day_offset === interval.closes_day_offset)?.accepts_requests ?? false } : interval),
+      ].map(interval => interval.closes_day_offset === 1 && closed.includes(interval.weekday % 7 + 1)
+        ? { ...interval, closes_at_local: '00:00' } : interval)) : undefined;
+    }
+    const needsTimezone = !!intervals?.length && !validTimezone((Object.hasOwn(patch, 'timezone') ? patch.timezone : row.timezone) as string);
+    if (needsTimezone) intervals = undefined;
+    const changes = Object.entries(patch).filter(([field, value]) =>
       value !== (row as unknown as Record<string, unknown>)[field]).map(([field, value]) =>
       ({ field, before: (row as unknown as Record<string, unknown>)[field], after: value }));
-    if (Object.hasOwn(args, 'opening_hours')) changes.push({ field: 'opening_hours', before: row.intervals, after: args.opening_hours });
-    if (!confirmed && (turn.asset_ids.length > 0 || !explicitlyGrounded(turn, args))) {
-      return { waiting: true, result: pendingResult(expected, changes) };
+    if (intervals && JSON.stringify(row.intervals) !== JSON.stringify(intervals)) {
+      changes.push({ field: 'opening_hours', before: row.intervals, after: intervals });
+    }
+    const missing = needsTimezone ? { needs_timezone: true } : {};
+    if (confirmed && JSON.stringify(stableConversationValue(changes)) !==
+        JSON.stringify(stableConversationValue((action.result as Record<string, unknown>)?.changes))) {
+      // A proposal staged by older code must not commit new, unseen edit semantics.
+      throw new ApiError(409, 'CONFIRMATION_CONFLICT');
+    }
+    if (!changes.length) return { result: { ...missing, restaurant_revision: row.revision, changed_blocks: [], changed_fields: [] } };
+    if (!confirmed && (turn.asset_ids.length > 0 || closed.length)) {
+      return { waiting: true, deferReview: isScreenshotTurn, result: { ...pendingResult(expected, changes), ...missing } };
     }
     const updated = await applyRestaurantContent(db, rid, row, {
-      ...(Object.keys(patch).length ? { patch } : {}),
-      ...(Object.hasOwn(args, 'opening_hours') ? { intervals: args.opening_hours as RestaurantContentRow['intervals'] } : {}),
+      ...(Object.keys(patch).length ? { patch } : {}), ...(intervals ? { intervals } : {}),
     }, turn.id, turn.requesting_user_id);
-    return { result: { restaurant_revision: updated.revision, changed_blocks: changes.length ? ['restaurant'] : [],
+    return { result: { ...missing, restaurant_revision: updated.revision, changed_blocks: ['restaurant'],
       changed_fields: changes.map(change => change.field) } };
   }
   if (action.tool_name === 'save_menu_draft' || action.tool_name === 'confirm_menu') {
     const current = await readMenuDraft(db, rid);
     if ((current?.revision ?? 0) !== expected.menu_revision) throw new ApiError(409, 'MENU_REVISION_CONFLICT');
-    if (!confirmed && (action.tool_name === 'confirm_menu' || turn.asset_ids.length > 0 || !explicitlyGrounded(turn, args.data))) {
+    if (!confirmed && (action.tool_name === 'confirm_menu' || turn.asset_ids.length > 0)) {
       return { waiting: true, result: pendingResult(expected, { field: 'menu', before: current,
         after: action.tool_name === 'confirm_menu' ? { ...current, status: 'confirmed' } : { data: args.data, status: 'draft' } }) };
     }
@@ -221,21 +248,25 @@ async function applyTool(db: PoolClient, config: Config, turn: ConversationTurnR
     if (!turn.image_consent) throw new ApiError(422, 'CONSENT_REQUIRED');
     const assetIds = args.asset_ids as string[];
     if (assetIds.some(aid => !turn.asset_ids.includes(aid))) throw new ApiError(422, 'ASSET_NOT_AUTHORIZED');
-    // 同一轮一旦入队即结束，不会因模型重复请求再生成识别任务。
+    // One committed recognition per turn. Summarization cannot enqueue a second one.
+    if ((await db.query(`SELECT id FROM conversation_actions WHERE turn_id=$1 AND restaurant_id=$2
+      AND tool_name='recognize_menu' AND status='succeeded' LIMIT 1`, [turn.id, rid])).rowCount) throw new ApiError(422, 'TOOL_SEQUENCE_INVALID');
     requireMenuAI(config);
+    const conversationSource = { turn_id: turn.id, action_id: action.id };
+    const sources = await lockConversationMenuSources(db, rid, turn.requesting_user_id, assetIds, conversationSource);
     const current = await lockMenuDraft(db, rid);
     requireMenuRevision(current, expected.menu_revision);
     await requireMenuRecognitionQuota(db, turn.requesting_user_id, rid);
-    const sources = await lockMenuSources(db, rid, assetIds), jid = id('mnj');
-    const request = { asset_ids: assetIds, consent_to_ai_processing: true as const, expected_revision: expected.menu_revision };
+    const jid = id('mnj');
+    const request: MenuJobInput = { asset_ids: assetIds, consent_to_ai_processing: true, expected_revision: expected.menu_revision,
+      conversation_source: conversationSource };
     await db.query(`INSERT INTO menu_jobs(id,restaurant_id,requesting_user_id,idempotency_key,request_fingerprint,input,sources,expected_revision)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, [jid, rid, turn.requesting_user_id, `conversation:${action.id}`,
       menuFingerprint(rid, request), JSON.stringify(request), JSON.stringify(sources), expected.menu_revision]);
     for (const source of [...sources].sort((a, b) => a.id.localeCompare(b.id))) await db.query(`
       INSERT INTO asset_references(id,restaurant_id,asset_id,purpose,resource_id) VALUES($1,$2,$3,'menu_job',$4)`, [id('ref'), rid, source.id, jid]);
     await menuAudit(db, turn.requesting_user_id, rid, jid, 'menu_recognition_requested', turn.id);
-    return { result: { job_id: jid, status: 'queued', pending_job: true, changed_blocks: ['menu'] },
-      reply: 'Menu recognition is queued. The result will be an unconfirmed draft. Review it in the menu panel and explicitly confirm it.' };
+    return { result: { job_id: jid, status: 'queued', pending_job: true, changed_blocks: ['menu'] } };
   }
   if (action.tool_name === 'generate_website') {
     if (!turn.public_assets_confirmed) throw new ApiError(422, 'PUBLIC_ASSETS_CONFIRMATION_REQUIRED');
@@ -245,7 +276,13 @@ async function applyTool(db: PoolClient, config: Config, turn: ConversationTurnR
     if ((menu?.revision ?? 0) !== expected.menu_revision) throw new ApiError(409, 'MENU_REVISION_CONFLICT');
     if (menu?.status === 'draft') throw new ApiError(409, 'MENU_CONFIRMATION_REQUIRED');
     const confirmedMenu = await readConfirmedMenu(db, rid);
-    let assetIds = args.asset_ids as string[];
+    const briefText = args.brief as string;
+    const wantsImages = args.use_uploaded_images === true;
+    const selectedIds = args.asset_ids as string[];
+    if (selectedIds.length && !wantsImages) throw new ApiError(422, 'TOOL_ARGUMENTS_INVALID');
+    // The snapshot is the only image source the renderer may display. Without an explicit
+    // display request it stays empty: uploaded pixels can inform the Agent but are not pasted into the site.
+    let assetIds = wantsImages ? selectedIds : [];
     if (turn.asset_ids.length > 0) {
       if (assetIds.some(aid => !turn.asset_ids.includes(aid))) throw new ApiError(422, 'ASSET_NOT_AUTHORIZED');
     } else {
@@ -259,7 +296,7 @@ async function applyTool(db: PoolClient, config: Config, turn: ConversationTurnR
     const selected = (await db.query(`SELECT id FROM assets WHERE restaurant_id=$1 AND id=ANY($2::text[])
       AND status='ready' AND safety_status='approved' AND rights_confirmed_at IS NOT NULL ORDER BY id`, [rid, assetIds])).rows;
     if (selected.length !== assetIds.length) throw new ApiError(422, 'ASSET_NOT_AUTHORIZED');
-    let brief = args.brief as string;
+    let brief = briefText;
     let baseSource: NonNullable<WebsiteJob['input']['base_source']> | undefined;
     if (args.base_version_id !== undefined) {
       const version = await readyWebsiteVersion(db, rid, args.base_version_id as string);
@@ -287,9 +324,8 @@ async function applyTool(db: PoolClient, config: Config, turn: ConversationTurnR
     for (const asset of snapshot.assets) await db.query(`INSERT INTO asset_references(id,restaurant_id,asset_id,purpose,resource_id)
       VALUES($1,$2,$3,'website_job',$4)`, [id('ref'), rid, asset.id, jid]);
     await websiteAudit(db, turn.requesting_user_id, rid, jid, 'website_generate', turn.id);
-    return { result: { job_id: jid, status: 'queued', pending_job: true, changed_blocks: ['website'],
-      ...(args.base_version_id ? { base_version_id: args.base_version_id } : {}) },
-      reply: 'Website generation is queued and will create a new candidate version. Review the result in the website panel. Nothing has been published.' };
+    return { result: { job_id: jid, status: 'queued', pending_job: true, await_website_result: true,
+      changed_blocks: ['website'], ...(args.base_version_id ? { base_version_id: args.base_version_id } : {}) } };
   }
   const latest = (await db.query<{ id: string }>('SELECT id FROM website_versions WHERE restaurant_id=$1 ORDER BY version_number DESC,id DESC LIMIT 1', [rid])).rows[0];
   if (!latest) throw new ApiError(409, 'WEBSITE_VERSION_REQUIRED');
@@ -306,7 +342,7 @@ export async function renewConversationLease(db: PoolClient, turn: ConversationT
 }
 export async function finishConversationTurn(db: PoolClient, turn: ConversationTurnRecord, reply: string): Promise<void> {
   const updated = await db.query(`UPDATE conversation_turns SET status='succeeded',reply=$2,error_code=NULL,lease_token=NULL,
-    lease_expires_at=NULL,updated_at=clock_timestamp() WHERE id=$1 AND status=$3
+    lease_expires_at=NULL,reply_preview=NULL,updated_at=clock_timestamp() WHERE id=$1 AND status=$3
     AND ($3='waiting_confirmation' OR (lease_token=$4 AND lease_expires_at>clock_timestamp()))
     AND EXISTS (SELECT 1 FROM auth_sessions s WHERE s.id=session_id AND s.user_id=requesting_user_id
       AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp())`, [turn.id, reply, turn.status, turn.lease_token]);
@@ -314,12 +350,12 @@ export async function finishConversationTurn(db: PoolClient, turn: ConversationT
   await conversationEvent(db, turn, 'turn_succeeded', {});
 }
 export async function failConversationTurn(db: PoolClient, turn: ConversationTurnRecord, code: string): Promise<void> {
-  await db.query(`UPDATE conversation_turns SET status='failed',error_code=$2,lease_token=NULL,lease_expires_at=NULL,
+  await db.query(`UPDATE conversation_turns SET status='failed',error_code=$2,lease_token=NULL,lease_expires_at=NULL,reply_preview=NULL,
     updated_at=clock_timestamp() WHERE id=$1`, [turn.id, code]);
   await conversationEvent(db, turn, 'turn_failed', { code });
 }
 export async function runConversationAction(pool: Pool, config: Config, original: ConversationTurnRecord,
-  actionIndex: number, name: string, value: unknown): Promise<{ result: Record<string, unknown>; stopped: boolean }> {
+  actionIndex: number, name: string, value: unknown, awaitMenu = false): Promise<{ result: Record<string, unknown>; stopped: boolean }> {
   const args = validateConversationTool(name, value);
   return transaction(pool, async db => {
     const turn = await liveConversationTurn(db, original);
@@ -344,24 +380,30 @@ export async function runConversationAction(pool: Pool, config: Config, original
       await db.query(`UPDATE conversation_actions SET status='failed',result=$2,updated_at=clock_timestamp() WHERE id=$1`, [action.id, JSON.stringify(result)]);
       return { result, stopped: false };
     } finally { await db.query('RELEASE SAVEPOINT conversation_business'); }
+    if (awaitMenu && name === 'recognize_menu' && output.result.pending_job === true) {
+      output.result = { ...output.result, await_menu_result: true };
+    }
     // 在所有业务 await 后、提交前重查数据库时钟；过期时整个事务回滚，不能留下迟到写入。
     await liveConversationTurn(db, original);
     await db.query(`UPDATE conversation_actions SET status=$2,result=$3,updated_at=clock_timestamp() WHERE id=$1`,
       [action.id, output.waiting ? 'pending' : 'succeeded', JSON.stringify(output.result)]);
-    if (output.waiting) {
+    if (output.waiting && output.deferReview) {
+      await renewConversationLease(db, turn);
+    } else if (output.waiting || output.reviewActionId) {
       const updated = await db.query(`UPDATE conversation_turns SET status='waiting_confirmation',lease_token=NULL,lease_expires_at=NULL,
-        updated_at=clock_timestamp() WHERE id=$1 AND status='running' AND lease_token=$2 AND lease_expires_at>clock_timestamp()
+        reply=$3,reply_preview=NULL,updated_at=clock_timestamp() WHERE id=$1 AND status='running' AND lease_token=$2 AND lease_expires_at>clock_timestamp()
         AND EXISTS (SELECT 1 FROM auth_sessions s WHERE s.id=session_id AND s.user_id=requesting_user_id
-          AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp())`, [turn.id, turn.lease_token]);
+          AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp())`, [turn.id, turn.lease_token, output.reply ?? null]);
       if (!updated.rowCount) throw new ApiError(409, 'JOB_INTERRUPTED');
-      await conversationEvent(db, turn, 'confirmation_required', { action_id: action.id, tool_name: name });
+      await conversationEvent(db, turn, 'confirmation_required', { action_id: output.reviewActionId ?? action.id,
+        tool_name: output.reviewActionId ? 'update_restaurant_info' : name });
     } else {
       await conversationEvent(db, turn, 'tool_succeeded', { action_id: action.id, tool_name: name,
         ...(output.result.changed_blocks ? { changed_blocks: output.result.changed_blocks } : {}) });
       if (output.reply !== undefined) await finishConversationTurn(db, turn, output.reply);
       else await renewConversationLease(db, turn);
     }
-    return { result: output.result, stopped: Boolean(output.waiting || output.reply !== undefined) };
+    return { result: output.result, stopped: Boolean((output.waiting && !output.deferReview) || output.reply !== undefined) };
   });
 }
 
@@ -386,7 +428,7 @@ export async function confirmConversationAction(db: PoolClient, config: Config, 
     [action.id, JSON.stringify({ ...output.result, user_confirmed: true })]);
   await conversationEvent(db, turn, 'tool_succeeded', { action_id: action.id, tool_name: action.tool_name,
     changed_blocks: output.result.changed_blocks ?? [] });
-  await finishConversationTurn(db, turn, action.tool_name === 'save_menu_draft'
+  await finishConversationTurn(db, turn, turn.reply ?? (action.tool_name === 'save_menu_draft'
     ? 'The menu draft has been saved with your approval. It is still unconfirmed; review it and explicitly confirm the menu.' : action.tool_name === 'confirm_menu'
-      ? 'The menu has been confirmed with your explicit approval. The website has not been published.' : 'Restaurant information has been updated with your approval.');
+      ? 'The menu has been confirmed with your explicit approval. The website has not been published.' : 'Restaurant information has been updated with your approval.'));
 }

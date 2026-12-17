@@ -494,10 +494,6 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
       append(`<${container}${attributes}>${value}</${container}>`, source);
       return;
     }
-    if (tag === 'img') {
-      const asset = snapshot.assets.find(a => attrs.get('src') === assetPlaceholder(a.id));
-      if (asset) renderedImages.add(asset.id);
-    }
     append(`<${tag}${attributes}>`, source);
     if (!voidTags.has(tag)) {
       for (const child of node.childNodes) render(child, [...ancestors, tag], source);
@@ -509,14 +505,13 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
   for (const tag of ['restaurant-name','restaurant-description','restaurant-address','restaurant-contact','restaurant-hours','restaurant-menu']) {
     if (!seen.has(tag)) missing.push(`<div class="site-required-fact">${component(tag, new Map())}</div>`);
   }
-  for (const aid of imageIds) if (!renderedImages.has(aid)) missing.push(`<div class="site-required-image">${component('restaurant-image', new Map([['data-asset-id', aid]]))}</div>`);
   // 已开启订位的餐厅即使模型没写组件，也在页面补一个真实入口，避免网站没有订位方式。
   if (r.reservation_enabled && !seen.has('restaurant-reservation')) missing.push(`<div class="site-required-fact">${component('restaurant-reservation', new Map())}</div>`);
   if (missing.length) {
     report('WARNING_FACT_FALLBACK');
     append(`<footer class="site-required">${missing.join('')}</footer>`);
   }
-  const base = '*,*::before,*::after{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;min-height:100vh;color:#242820;background:#fff;font-family:system-ui,sans-serif}img{max-width:100%;height:auto}a:focus-visible{outline:2px solid currentColor;outline-offset:4px}.site-required{padding:32px;max-width:1100px;margin:auto}.site-menu-category ul{list-style:none;padding:0}.site-menu-item{padding:14px 0;border-bottom:1px solid #e4e6e1}.site-menu-item-heading{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.site-menu-price{white-space:pre-wrap}.site-menu-description{font-size:14px;line-height:1.7}.site-hours{list-style:none;padding:0}.site-required-image img{max-height:520px;object-fit:cover}.site-service-note{padding:20px;text-align:center;font:12px system-ui;color:#585d54;border-top:1px solid #e4e6e1}.site-reservation{padding:44px 20px;margin:24px auto;max-width:720px;border-top:1px solid #e4e6e1;text-align:center}.site-reservation h2{font-size:22px;font-weight:500;margin:0 0 12px}.site-reservation-notice{color:#585d54;font-size:14px;line-height:1.7;margin:0 0 20px}.site-reservation-link{display:inline-block;padding:12px 22px;border:1px solid currentColor;color:inherit;text-decoration:none}.site-reservation-link:focus-visible{outline:2px solid currentColor;outline-offset:4px}';
+  const base = '*,*::before,*::after{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;min-height:100vh;color:#242820;background:#fff;font-family:system-ui,sans-serif}img{max-width:100%;height:auto}a:focus-visible{outline:2px solid currentColor;outline-offset:4px}.site-required{padding:32px;max-width:1100px;margin:auto}.site-menu-category ul{list-style:none;padding:0}.site-menu-item{padding:14px 0;border-bottom:1px solid #e4e6e1}.site-menu-item-heading{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.site-menu-price{white-space:pre-wrap}.site-menu-description{font-size:14px;line-height:1.7}.site-hours{list-style:none;padding:0}.site-service-note{padding:20px;text-align:center;font:12px system-ui;color:#585d54;border-top:1px solid #e4e6e1}.site-reservation{padding:44px 20px;margin:24px auto;max-width:720px;border-top:1px solid #e4e6e1;text-align:center}.site-reservation h2{font-size:22px;font-weight:500;margin:0 0 12px}.site-reservation-notice{color:#585d54;font-size:14px;line-height:1.7;margin:0 0 20px}.site-reservation-link{display:inline-block;padding:12px 22px;border:1px solid currentColor;color:inherit;text-decoration:none}.site-reservation-link:focus-visible{outline:2px solid currentColor;outline-offset:4px}';
   const motion = '@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}';
   const note = r.reservation_enabled
     ? generic('Reservation requests are confirmed by the restaurant.', '订位申请由餐厅确认。')

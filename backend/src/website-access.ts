@@ -6,6 +6,7 @@ import { ApiError, invalid } from './errors.js';
 import type { WebsiteSnapshot } from './website-html.js';
 import { readMenuDraft, menuItemCount } from './menu-access.js';
 import type { WebsiteAgentProgress, WebsiteAgentEvent } from './website-agent-types.js';
+import { PLATFORM_RESERVATION_PRIVACY_VERSION } from './reservation-privacy.js';
 
 export interface WebsiteSettings {
   apiKey?: string; baseUrl: string; model: string; publicOrigin: string;
@@ -180,5 +181,5 @@ export async function readPublicWebsite(db: Database, slug: string, mode: 'local
   const row = (await db.query<PublicWebsite>(WEBSITE_PUBLIC_READ_QUERY, [slug, mode])).rows[0];
   if (!row) return null;
   verifyWebsiteVersion(row);
-  return row;
+  return { ...row, privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION };
 }

@@ -603,6 +603,170 @@ test('真实 preview transport + SSR：照片实际嵌入网页，原图/PDF 下
   assert.equal(liveUrls.size, 3); h.click('Close preview'); assert.equal(liveUrls.size, 0);
 });
 
+const PREVIEW_RESERVE_TOKEN = '__SITE_RESERVE__';
+const PREVIEW_ACTIVE_TITLE = 'Opens reservations for the currently published website';
+const PREVIEW_DISABLED_TITLE = 'Publish the website before taking reservation requests';
+const PREVIEW_ACTIVE_NOTE = 'Preview only. Request a table opens reservations for the currently published website, not this draft.';
+const PREVIEW_DISABLED_NOTE = 'Preview only. Publish the website before taking reservation requests.';
+const PUBLISHED_VID = `wsv_${'p'.repeat(24)}`;
+const HOSTED_SITE = 'https://sites.fixture.invalid/s/fixture-dining';
+const LOCAL_SITE = 'http://localhost:4000/s/fixture-dining';
+function previewPublication(overrides = {}) {
+  return Object.freeze({ revision: 4, published_version_id: PUBLISHED_VID, slug: 'fixture-dining',
+    url: HOSTED_SITE, deployment_mode: 'hosted', ...overrides });
+}
+function bookingPreviewPage() {
+  return `<!doctype html><html><head><title>真实预约草稿</title></head><body>` +
+    `<nav><a href="#menu" target="_self" rel="author">Menu</a><a href="#">Top</a></nav>` +
+    `<p id="literal">${PREVIEW_RESERVE_TOKEN}</p><script>const token = '${PREVIEW_RESERVE_TOKEN}';</script>` +
+    `<img id="photo" src="__SITE_ASSET_${AID}__" alt="商家餐厅">` +
+    `<a id="pdf" href="__SITE_ASSET_${BID}__" download="original.pdf" rel="noopener">菜单原文件</a>` +
+    `<a id="booking" class="reservation-cta" href="${PREVIEW_RESERVE_TOKEN}" target="_self" TARGET=parent rel="opener" REL=unsafe title="old" role="button" aria-disabled="false" download="old">Request a table</a>` +
+    `<h2 id="menu">Menu</h2></body></html>`;
+}
+function previewNode(doc, id) {
+  const matches = nodes(doc, node => attr(node, 'id') === id); assert.equal(matches.length, 1, `应存在唯一预览节点 ${id}`); return matches[0];
+}
+function checkBookingPreview(html, target) {
+  const doc = documentOf(html), booking = previewNode(doc, 'booking');
+  assert.equal(attr(booking, 'href'), target ?? undefined); assert.notEqual(attr(booking, 'href'), '#');
+  assert.equal(attr(booking, 'target'), target ? '_blank' : undefined);
+  assert.equal(attr(booking, 'rel'), target ? 'noopener noreferrer' : undefined);
+  assert.equal(attr(booking, 'title'), target ? PREVIEW_ACTIVE_TITLE : PREVIEW_DISABLED_TITLE);
+  assert.equal(attr(booking, 'role'), target ? undefined : 'link'); assert.equal(attr(booking, 'aria-disabled'), target ? undefined : 'true');
+  assert.equal(attr(booking, 'download'), undefined); assert.equal(attr(booking, 'class'), 'reservation-cta');
+  assert.equal(text(booking), 'Request a table');
+  const tag = html.match(/<a\b[^>]*\bid="booking"[^>]*>/)[0];
+  for (const name of ['href', 'target', 'rel', 'title']) {
+    assert.equal((tag.match(new RegExp(`\\s${name}(?=\\s|=|/?>)`, 'gi')) ?? []).length,
+      name === 'title' || target ? 1 : 0, `${name} 不得保留可覆盖安全属性的重复值`);
+  }
+  assert.equal(tag.includes(PREVIEW_RESERVE_TOKEN), false);
+  const note = nodes(doc, node => node.tagName === 'aside' && attr(node, 'class') === 'site-preview-reservation-note');
+  assert.equal(note.length, 1); assert.equal(text(note[0]), target ? PREVIEW_ACTIVE_NOTE : PREVIEW_DISABLED_NOTE);
+  assert.equal(attr(note[0], 'hidden'), undefined); assert.equal(attr(note[0], 'aria-hidden'), undefined);
+  assert.doesNotMatch(attr(note[0], 'style') ?? '', /display\s*:\s*none|visibility\s*:\s*hidden/i);
+  assert.ok(html.endsWith('</aside></body></html>'), '可见说明必须位于 body 结束之前');
+  assert.ok(html.includes('<nav><a href="#menu" target="_self" rel="author">Menu</a><a href="#">Top</a></nav>'));
+  assert.equal(text(previewNode(doc, 'literal')), PREVIEW_RESERVE_TOKEN);
+  assert.ok(html.includes(`<script>const token = '${PREVIEW_RESERVE_TOKEN}';</script>`));
+  for (const directive of ["script-src 'none'", "form-action 'none'", "connect-src 'none'", "frame-src 'none'", "base-uri 'none'"]) assert.ok(html.includes(directive), directive);
+  assert.equal(nodes(doc, node => node.tagName === 'form').length, 0, '预约不能引入表单');
+  return doc;
+}
+async function managedPreview({ publication, reservationEnabled = true, compact = true, photoBytes = 'JPEG', previewResponse } = {}) {
+  const photo = asset({ size_bytes: Buffer.byteLength(photoBytes) });
+  const pdf = asset({ id: BID, kind: 'menu_source', mime_type: 'application/pdf', original_filename: '菜单.pdf' });
+  const draft = Object.freeze({ ...version([AID, BID]), version_number: 2 });
+  const published = Object.freeze({ ...version([]), id: PUBLISHED_VID, version_number: 1 });
+  const current = state({ versions: [draft, published], publication });
+  const page = bookingPreviewPage(), snapshot = JSON.stringify(current);
+  panelResponses({ items: [photo, pdf], extra: call => {
+    if (call.url === `${BASE}/versions/${VID}/preview`) return previewResponse ? previewResponse(call) : response({ html: page,
+      checksum: draft.checksum, assets: [photo, pdf].map(item => ({ id: item.id, content_url: item.content_url, mime_type: item.mime_type })) });
+    if (call.url === photo.content_url) return contentResponse(photo, photoBytes);
+    if (call.url === pdf.content_url) return contentResponse(pdf, '%PDF');
+    throw new Error(`未预期预约预览接口 ${call.url}`);
+  } });
+  const h = panelHarness({ restaurant: Object.freeze(restaurant({ reservation_enabled: reservationEnabled })),
+    managedState: current, compact, active: false });
+  if (!compact) { h.tree.props.onPreview(draft); h.commit(); }
+  h.setProps({ active: true });
+  for (let turn = 0; turn < 6; turn += 1) await h.settle();
+  return { h, photo, pdf, draft, current, page, snapshot, photoBytes };
+}
+async function managedPreviewOutputs(fixture, target, reduced = false) {
+  const { h, photo, pdf, draft, current, page, snapshot, photoBytes } = fixture;
+  const before = calls.length, markup = documentOf(h.markup()); assert.equal(calls.length, before, 'SSR 不发额外请求');
+  const iframes = nodes(markup, node => node.tagName === 'iframe'); assert.equal(iframes.length, 1, '必须显示真实隔离预览');
+  const iframe = iframes[0]; assert.equal(attr(iframe, 'referrerpolicy'), 'no-referrer');
+  assert.equal(attr(iframe, 'sandbox'), 'allow-popups allow-popups-to-escape-sandbox allow-downloads');
+  assert.equal(attr(iframe, 'srcdoc'), undefined);
+  assert.ok(attr(iframe, 'src').startsWith('data:text/html;charset=utf-8,'));
+  const inlineHtml = decodeURIComponent(attr(iframe, 'src').slice('data:text/html;charset=utf-8,'.length));
+  assert.ok(attr(iframe, 'src').length <= load('website-preview.ts').PREVIEW_DOCUMENT_LIMIT);
+  const fullLinks = nodes(markup, node => node.tagName === 'a' && text(node) === 'Open full preview'); assert.equal(fullLinks.length, 1);
+  assert.equal(attr(fullLinks[0], 'target'), '_blank'); assert.equal(attr(fullLinks[0], 'rel'), 'noopener noreferrer');
+  const full = created.find(item => item.url === attr(fullLinks[0], 'href')); assert.ok(full);
+  assert.equal(full.blob.type, 'text/html;charset=utf-8');
+  const fullHtml = await full.blob.text(), inlineDoc = checkBookingPreview(inlineHtml, target), fullDoc = checkBookingPreview(fullHtml, target);
+  assert.deepEqual(previewNode(inlineDoc, 'booking').attrs, previewNode(fullDoc, 'booking').attrs, 'iframe 与 full blob 的预约属性必须完全一致');
+  const photoBlob = created.find(item => item.blob.type === 'image/jpeg'), pdfBlob = created.find(item => item.blob.type === 'application/pdf');
+  assert.ok(photoBlob); assert.ok(pdfBlob); assert.equal(await photoBlob.blob.text(), photoBytes); assert.equal(await pdfBlob.blob.text(), '%PDF');
+  assert.equal(attr(previewNode(fullDoc, 'photo'), 'src'), photoBlob.url);
+  assert.equal(attr(previewNode(fullDoc, 'pdf'), 'href'), pdfBlob.url);
+  assert.equal(attr(previewNode(inlineDoc, 'photo'), 'src'), reduced ? load('website-preview.ts').PREVIEW_PLACEHOLDER_IMAGE : 'data:image/jpeg;base64,SlBFRw==');
+  assert.equal(attr(previewNode(inlineDoc, 'pdf'), 'href'), load('website-preview.ts').textDataUrl('Download the original menu PDF below the preview.'));
+  for (const doc of [inlineDoc, fullDoc]) {
+    assert.equal(attr(previewNode(doc, 'photo'), 'alt'), '商家餐厅');
+    assert.equal(attr(previewNode(doc, 'pdf'), 'download'), 'original.pdf'); assert.equal(attr(previewNode(doc, 'pdf'), 'rel'), 'noopener');
+  }
+  const downloads = nodes(markup, node => node.tagName === 'a' && attr(node, 'download'));
+  assert.equal(attr(downloads.find(node => attr(node, 'download') === 'image-1.jpg'), 'href'), photoBlob.url);
+  assert.equal(attr(downloads.find(node => attr(node, 'download') === `menu-${BID}.pdf`), 'href'), pdfBlob.url);
+  assert.equal(calls.filter(call => call.url === BASE).length, 0, 'managedState 不能被面板自行 GET 的状态覆盖');
+  assert.equal(calls.filter(call => call.url.endsWith('/preview')).length, 1, '只读指定草稿一次');
+  assert.equal(calls.find(call => call.url.endsWith('/preview')).url, `${BASE}/versions/${draft.id}/preview`);
+  checkTransport(calls.find(call => call.url.endsWith('/preview')), 'GET');
+  assert.equal(contentCalls().length, 2); checkTransport(contentCalls().find(call => call.url === photo.content_url), 'GET', undefined, KEY, 'image/jpeg');
+  checkTransport(contentCalls().find(call => call.url === pdf.content_url), 'GET', undefined, KEY, 'application/pdf');
+  assert.equal(writes().length, 0, '预览不生成、发布或提交预约');
+  assert.equal(JSON.stringify(current), snapshot, 'managedState 与当前 publication 不得改写'); assert.equal(page, bookingPreviewPage());
+  if (target) { assert.notEqual(current.publication.published_version_id, draft.id, '正在预览的草稿不是发布指针'); assert.equal(inlineHtml.includes(draft.id), false); }
+  if (reduced) assert.ok(h.text().includes('1 images could not fit'));
+  assert.equal(liveUrls.size, 3); h.click('Close preview'); assert.equal(liveUrls.size, 0);
+  return { inlineHtml, fullHtml };
+}
+
+for (const compact of [true, false]) for (const [label, publication, target] of [
+  ['本地', previewPublication({ url: LOCAL_SITE, deployment_mode: 'local' }), `${LOCAL_SITE}/go/reserve`],
+  ['托管', previewPublication(), `${HOSTED_SITE}/go/reserve`],
+]) test(`WebsitePanel：${compact ? '紧凑' : '工作台'} managedState ${label}的草稿 iframe/full blob 使用当前已发布预约目标`, async () => {
+  const fixture = await managedPreview({ publication, compact }); await managedPreviewOutputs(fixture, target);
+});
+
+for (const [label, publication, reservationEnabled] of [
+  ['预约关闭但托管已发布', previewPublication(), false],
+  ['预约关闭但本地已发布', previewPublication({ url: LOCAL_SITE, deployment_mode: 'local' }), false],
+  ['发布未配置', previewPublication({ published_version_id: null, slug: null, url: null, deployment_mode: 'unconfigured' }), true],
+  ['托管尚未发布', previewPublication({ published_version_id: null, url: null }), true],
+  ['本地尚未发布', previewPublication({ published_version_id: null, url: null, deployment_mode: 'local' }), true],
+  ['已知发布指针但没有安全 URL', previewPublication({ url: null }), true],
+]) test(`WebsitePanel：managedState ${label}，两个预览都禁用预约、无 # 或假活动链接`, async () => {
+  const fixture = await managedPreview({ publication, reservationEnabled });
+  const { inlineHtml, fullHtml } = await managedPreviewOutputs(fixture, null);
+  for (const html of [inlineHtml, fullHtml]) assert.equal(html.includes('/go/reserve'), false);
+});
+
+test('WebsitePanel：图片超过 data 文档预算，预约目标仍与原图 full blob 相等且原始字节不变', async () => {
+  const fixture = await managedPreview({ publication: previewPublication(), photoBytes: 'J'.repeat(760_000) });
+  await managedPreviewOutputs(fixture, `${HOSTED_SITE}/go/reserve`, true);
+});
+
+test('WebsitePanel：读取草稿期间 managedState 发布指针更新，两个出口取 stateRef 当前发布而不是旧状态', async () => {
+  const late = deferred();
+  const fixture = await managedPreview({ publication: previewPublication({ published_version_id: null, url: null }), previewResponse: () => late.promise });
+  assert.equal(fixture.h.elements(node => node.type === 'iframe').length, 0, '真实预览回包前不能伪造 iframe');
+  const latest = state({ ...fixture.current, publication: previewPublication({ revision: 5, url: LOCAL_SITE, deployment_mode: 'local' }) });
+  const latestSnapshot = JSON.stringify(latest);
+  fixture.h.setProps({ managedState: latest });
+  late.resolve(response({ html: fixture.page, checksum: fixture.draft.checksum,
+    assets: [fixture.photo, fixture.pdf].map(item => ({ id: item.id, content_url: item.content_url, mime_type: item.mime_type })) }));
+  for (let turn = 0; turn < 6; turn += 1) await fixture.h.settle();
+  await managedPreviewOutputs({ ...fixture, current: latest, snapshot: latestSnapshot }, `${LOCAL_SITE}/go/reserve`);
+  assert.equal(JSON.stringify(fixture.current), fixture.snapshot, '旧 managedState 不能被补写为新 publication');
+});
+
+test('WebsitePanel：managedState 同源托管地址拒绝预览，不产生 iframe/full blob 或残留资产 URL', async () => {
+  const fixture = await managedPreview({ publication: previewPublication({ url: 'https://localhost:5173/s/fixture-dining' }) });
+  const { h, current, snapshot } = fixture, markup = documentOf(h.markup());
+  assert.equal(nodes(markup, node => node.tagName === 'iframe').length, 0);
+  assert.equal(nodes(markup, node => node.tagName === 'a' && text(node) === 'Open full preview').length, 0);
+  assert.ok(h.markup().includes('RESPONSE_INVALID')); assert.equal(created.filter(item => item.blob.type.startsWith('text/html')).length, 0);
+  assert.equal(contentCalls().length, 2); assert.equal(liveUrls.size, 0); assert.equal(writes().length, 0);
+  assert.equal(JSON.stringify(current), snapshot);
+});
+
 for (const [label, item, props] of [
   ['inactive', asset(), { active: false }], ['unselected', asset(), { selected: false }],
   ['other restaurant', asset({ restaurant_id: 'restaurant_other_0000001' }), {}],

@@ -90,7 +90,7 @@ function event(overrides = {}) {
 }
 function detail(overrides = {}) { return { reservation: record(overrides), events: [event()] }; }
 function settings(overrides = {}) {
-  return { restaurant_revision: 7, enabled: false, notice: null, privacy_notice_version: null, timezone: null, intervals: [], ...overrides };
+  return { restaurant_revision: 7, enabled: false, notice: null, privacy_notice_version: 'reservation-privacy-v1', timezone: null, intervals: [], ...overrides };
 }
 function pageItems() {
   return Array.from({ length: 20 }, (_, index) => record({
@@ -377,12 +377,15 @@ for (const method of ['decide', 'cancel', 'updateSettings']) {
   });
 }
 
-test('settings GET 保留 null，PATCH 使用共享 restaurant revision 精确 +1', async () => {
-  onlyResponse(settings());
-  assert.deepEqual(await reservations.reservationsClient.settings(RID), settings());
-  assert.equal(calls[0].url, `${BASE}/settings`); checkTransport(calls[0], 'GET');
-  const input = { enabled: true, notice: null, privacy_notice_version: 'fixture-v1', expected_revision: 7 };
-  const data = settings({ restaurant_revision: 8, enabled: true, privacy_notice_version: 'fixture-v1', timezone: 'UTC',
+test('settings GET 兼容平台默认隐私版本和 null，PATCH 不发送版本并使用共享 revision 精确 +1', async () => {
+  for (const privacy_notice_version of ['reservation-privacy-v1', null]) {
+    const current = settings({ privacy_notice_version });
+    onlyResponse(current);
+    assert.deepEqual(await reservations.reservationsClient.settings(RID), current);
+    assert.equal(calls.at(-1).url, `${BASE}/settings`); checkTransport(calls.at(-1), 'GET');
+  }
+  const input = { enabled: true, notice: null, expected_revision: 7 };
+  const data = settings({ restaurant_revision: 8, enabled: true, timezone: 'UTC',
     intervals: [{ weekday: 7, opens_at_local: '22:00', closes_at_local: '02:00', closes_day_offset: 1, accepts_requests: true }] });
   onlyResponse(data);
   assert.deepEqual(await reservations.reservationsClient.updateSettings(RID, input, KEY), data);
@@ -787,11 +790,24 @@ function operationResponses(writeResponse, { list = { items: [record()], next_cu
     throw new Error(`未预期接口 ${call.url}`);
   });
 }
-async function prepareAction(h, action = 'confirm', reason = '') {
+async function selectReservation(h) {
   await h.settle();
   const rows = h.elements(node => node.type === 'button' && node.props.className?.startsWith('rs-row'));
   assert.equal(rows.length, 1); rows[0].props.onClick(); h.commit(); await h.settle();
+}
+function assertNoConfirmReview(h) {
+  assert.equal(h.elements(node => node.props.id?.endsWith('-reason')).length, 0);
+  assert.equal(h.elements(node => node.props.className === 'rs-editor' || node.props.className === 'rs-confirmation').length, 0);
+  assert.doesNotMatch(h.text(), /Review decision|Confirm this change|Yes, confirm reservation|Discard decision draft/);
+}
+async function prepareAction(h, action = 'confirm', reason = '') {
+  await selectReservation(h);
   h.click(action === 'cancel' ? 'Cancel reservation' : action === 'decline' ? 'Decline' : 'Confirm');
+  if (action === 'confirm') {
+    assert.equal(reason, '', '直接确认不接收原因');
+    assertNoConfirmReview(h); await h.settle();
+    return;
+  }
   if (reason) h.change('-reason', reason);
   h.click('Review decision'); await h.settle();
   assert.ok(h.text().includes('Confirm this change'));
@@ -807,6 +823,142 @@ function frozenRequest(h) {
   assert.equal(body.length, 1); assert.equal(uuid.length, 1);
   return { body: JSON.parse(body[0]), key: uuid[0] };
 }
+
+test('hooks：Confirm 单击直接 POST，无原因、review 或二次确认，成功刷新真实详情及列表状态', async t => {
+  const uuid = t.mock.method(crypto, 'randomUUID', () => KEY);
+  const pending = deferred(); let acknowledged = false;
+  const refreshed = record({ status: 'confirmed', revision: 6, guest_name: 'Refreshed Fixture Guest' });
+  fakeFetch(call => {
+    if (call.options.method === 'POST') return pending.promise;
+    if (call.url === `${BASE}/${ID}`) return response(acknowledged ? { reservation: refreshed, events: [event()] } : detail({ revision: 4 }));
+    if (call.url.startsWith(`${BASE}?`)) return response({ items: [acknowledged ? refreshed : record()], next_cursor: null });
+    throw new Error(`未预期接口 ${call.url}`);
+  });
+  const h = operationHarness(); await selectReservation(h);
+  assert.equal(writes().length, 0);
+  assertNoConfirmReview(h);
+  h.click('Confirm');
+  assert.deepEqual(h.busy, [true]); assert.deepEqual(h.dirty, [true]);
+  assertNoConfirmReview(h);
+  const attempt = h.slots.find(slot => slot.kind === 'ref' && slot.value.current?.kind === 'decision').value.current;
+  assert.deepEqual(attempt, { kind: 'decision', restaurantId: RID, targetId: ID, reference: 'RABCDEFGH', key: KEY,
+    body: { expected_revision: 4, decision: 'confirm' } });
+  assert.ok(Object.isFrozen(attempt)); assert.ok(Object.isFrozen(attempt.body));
+  await h.settle();
+  assert.equal(writes().length, 1); assert.equal(uuid.mock.callCount(), 1);
+  assert.equal(writes()[0].url, `${BASE}/${ID}/decision`);
+  checkTransport(writes()[0], 'POST', attempt.body, KEY);
+  assert.equal(calls.filter(call => call.url === `${BASE}/${ID}`).length, 1, '确认前不能增加 review GET');
+  assert.equal(h.button('Retry exact request').props.disabled, true);
+  acknowledged = true;
+  pending.resolve(response(record({ status: 'confirmed', revision: 5 }))); await h.settle();
+  const rows = h.elements(node => node.type === 'button' && node.props.className?.startsWith('rs-row'));
+  assert.equal(rows.length, 1); assert.match(h.content(rows[0]), /Refreshed Fixture GuestConfirmed/);
+  const current = h.elements(node => node.props.className === 'rs-detail-content');
+  assert.equal(current.length, 1); assert.match(h.content(current[0]), /Refreshed Fixture GuestConfirmed/);
+  assert.match(h.content(current[0]), /Revision6/);
+  assert.equal(calls.filter(call => call.url === `${BASE}/${ID}`).length, 2);
+  assert.equal(calls.filter(call => call.url.startsWith(`${BASE}?`)).length, 2);
+  assert.equal(h.elements(node => node.props.className === 'rs-attempt').length, 0);
+  assert.equal(h.elements(node => node.type === 'button' && h.content(node) === 'Confirm').length, 0);
+  assertNoConfirmReview(h); assert.deepEqual(h.busy, [true, false]); assert.deepEqual(h.dirty, [true, false]);
+  await h.settle(); assert.equal(writes().length, 1); assert.equal(uuid.mock.callCount(), 1);
+});
+
+for (const status of ['confirmed', 'declined', 'cancelled']) test(`hooks：Confirm 旧点击闭包使用刷新的 ${status} 状态，不得重新确认`, async t => {
+  const uuid = t.mock.method(crypto, 'randomUUID', () => KEY);
+  operationResponses(() => assert.fail('最终状态不得 POST'));
+  const h = operationHarness(); await selectReservation(h);
+  const confirm = h.button('Confirm').props.onClick;
+  fakeFetch(call => {
+    assert.equal(call.url, `${BASE}/${ID}`);
+    return response(detail({ status, revision: 2 }));
+  });
+  h.click('Refresh details'); confirm(); h.commit(); await h.settle();
+  confirm(); h.commit(); await h.settle();
+  assert.equal(writes().length, 0); assert.equal(uuid.mock.callCount(), 0);
+  assert.equal(h.elements(node => node.type === 'button' && h.content(node) === 'Confirm').length, 0);
+  assertNoConfirmReview(h); assert.deepEqual(h.busy, []); assert.deepEqual(h.dirty, []);
+});
+
+for (const gate of ['busy', 'paused', 'loading', 'failed']) test(`hooks：Confirm 保留 ${gate} 阻断及同步 ref 检查`, async t => {
+  const uuid = t.mock.method(crypto, 'randomUUID', () => KEY);
+  operationResponses(() => assert.fail('阻断期间不得 POST'));
+  const h = operationHarness(); await selectReservation(h);
+  const confirm = h.button('Confirm').props.onClick;
+  const read = deferred();
+  if (gate === 'busy') h.setProps({ busy: true });
+  else if (gate === 'paused') h.setProps({ active: false });
+  else {
+    fakeFetch(call => { assert.equal(call.url, `${BASE}/${ID}`); return read.promise; });
+    h.click('Refresh details');
+    if (gate === 'failed') { read.reject(new TypeError('夹具详情读取失败')); await h.settle(); }
+  }
+  confirm(); confirm(); h.commit(); await h.settle();
+  assert.equal(writes().length, 0); assert.equal(uuid.mock.callCount(), 0);
+  assertNoConfirmReview(h); assert.deepEqual(h.busy, []); assert.deepEqual(h.dirty, []);
+  if (gate === 'loading') { read.resolve(response(detail())); await h.settle(); }
+});
+
+for (const status of [401, 403, 409, 412, 422, 429]) test(`hooks：Confirm 首次 ${status} 拒绝标记详情 stale，无草稿或自动重放，刷新前不能再写`, async t => {
+  const uuid = t.mock.method(crypto, 'randomUUID', () => KEY);
+  operationResponses(() => rejection(status, status === 403 ? 'CSRF_INVALID' : 'REQUEST_FAILED',
+    status === 401 ? { 'WWW-Authenticate': 'Session' } : {}));
+  const h = operationHarness(); await selectReservation(h);
+  const confirm = h.button('Confirm').props.onClick;
+  h.click('Confirm'); await h.settle();
+  assert.equal(writes().length, 1); checkTransport(writes()[0], 'POST', { expected_revision: 1, decision: 'confirm' }, KEY);
+  assert.equal(h.elements(node => node.props.className === 'rs-attempt').length, 0);
+  assert.match(h.text(), /details need to be refreshed/); assert.equal(h.button('Confirm').props.disabled, true);
+  assertNoConfirmReview(h); assert.deepEqual(h.busy, [true, false]); assert.deepEqual(h.dirty, [true, false]);
+  confirm(); confirm(); h.commit(); await h.settle();
+  assert.equal(writes().length, 1); assert.equal(uuid.mock.callCount(), 1);
+  assert.equal(calls.filter(call => call.url === '/api/v1/auth/csrf').length, [401, 403].includes(status) ? 2 : 1);
+  h.click('Refresh details'); await h.settle(); assert.equal(h.button('Confirm').props.disabled, false);
+  assert.equal(calls.filter(call => call.url === `${BASE}/${ID}`).length, 2);
+  assert.equal(writes().length, 1); assertNoConfirmReview(h);
+});
+
+for (const retryStatus of ['success', 409, 412, 429]) test(`hooks：Confirm 网络未知只允许手动精确 retry ${retryStatus}，冻结同一 attempt/body/UUID 并禁止新写入`, async t => {
+  const uuid = t.mock.method(crypto, 'randomUUID', () => KEY);
+  let round = 0;
+  operationResponses(() => ++round === 1 ? Promise.reject(new TypeError('夹具未知网络结果'))
+    : retryStatus === 'success' ? response(record({ status: 'confirmed', revision: 2 })) : rejection(retryStatus, 'REQUEST_FAILED'));
+  const h = operationHarness(); await selectReservation(h);
+  h.click('Refresh settings'); await h.settle();
+  const confirm = h.button('Confirm').props.onClick, decline = h.button('Decline').props.onClick;
+  const cancel = h.button('Cancel reservation').props.onClick, edit = h.button('Edit request settings').props.onClick;
+  const select = h.elements(node => node.type === 'button' && node.props.className?.startsWith('rs-row'))[0].props.onClick;
+  h.click('Confirm'); await h.settle();
+  const original = frozenRequest(h);
+  const attemptRef = h.slots.find(slot => slot.kind === 'ref' && slot.value.current?.kind === 'decision').value;
+  const originalAttempt = attemptRef.current;
+  assert.deepEqual(original, { body: { expected_revision: 1, decision: 'confirm' }, key: KEY });
+  assert.ok(Object.isFrozen(originalAttempt)); assert.ok(Object.isFrozen(originalAttempt.body));
+  assert.match(h.text(), /original result is still unknown/); assertNoConfirmReview(h);
+  confirm(); decline(); cancel(); edit(); select(); h.commit(); await h.settle();
+  assert.equal(writes().length, 1); assert.equal(writes('PATCH').length, 0);
+  assert.equal(h.button('Edit request settings').props.disabled, true);
+  h.click('Refresh to verify'); await h.settle();
+  assert.equal(attemptRef.current, originalAttempt); assert.deepEqual(frozenRequest(h), original);
+  confirm(); decline(); cancel(); edit(); h.commit(); await h.settle();
+  assert.equal(writes().length, 1); assert.equal(writes('PATCH').length, 0); assertNoConfirmReview(h);
+  h.click('Retry exact request'); await h.settle();
+  assert.equal(writes().length, 2); assert.equal(writes()[1].url, writes()[0].url);
+  assert.equal(writes()[1].options.body, writes()[0].options.body);
+  for (const call of writes()) checkTransport(call, 'POST', original.body, original.key);
+  assert.equal(uuid.mock.callCount(), 1); assert.deepEqual(h.busy, [true, false, true, false]);
+  if (retryStatus === 'success') {
+    assert.equal(attemptRef.current, null); assert.equal(h.dirty.at(-1), false);
+    assert.match(h.text(), /update was acknowledged/);
+  } else {
+    assert.equal(attemptRef.current, originalAttempt); assert.deepEqual(frozenRequest(h), original);
+    assert.match(h.text(), /original result is still unknown/); assert.equal(h.dirty.at(-1), true);
+    const uncertain = h.slots.find(slot => slot.kind === 'ref' && slot.value.current instanceof WeakSet).value.current;
+    assert.ok(uncertain.has(originalAttempt));
+  }
+  assertNoConfirmReview(h); await h.settle(); assert.equal(writes().length, 2);
+});
 
 for (const status of [412, 429]) test(`hooks：首次 POST 网络未知→相同 key/body retry ${status} 仍保留 attempt`, async () => {
   let round = 0;
@@ -830,35 +982,47 @@ for (const status of [412, 429]) test(`hooks：首次 POST 网络未知→相同
   assert.equal(h.dirty.at(-1), true);
 });
 
-test('hooks：确定的首次 412 拒绝不冒充未知结果，草稿保留且必须重新 review', async () => {
+test('hooks：确定的首次 412 拒绝不冒充未知结果，decline 草稿保留且必须重新 review', async () => {
   operationResponses(() => rejection(412, 'REVISION_CONFLICT'));
-  const h = operationHarness(); await prepareAction(h);
-  h.click('Yes, confirm reservation'); await h.settle();
+  const h = operationHarness(); await prepareAction(h, 'decline', 'Fixture reason');
+  h.click('Yes, decline reservation'); await h.settle();
   assert.equal(h.elements(node => node.props.className === 'rs-attempt').length, 0);
   assert.ok(h.text().includes('Review decision'));
-  assert.ok(h.text().includes('Confirm reservation'));
+  assert.ok(h.text().includes('Decline request'));
+  assert.equal(h.elements(node => node.type === 'textarea' && node.props.id?.endsWith('-reason'))[0].props.value, 'Fixture reason');
+  assert.doesNotMatch(h.text(), /Confirm this change/);
   assert.equal(writes().length, 1); assert.equal(h.dirty.at(-1), true);
 });
 
-for (const action of ['confirm', 'cancel']) test(`hooks：${action} 同步 doubleclick 仅发 1 POST，retry doubleclick 也只有 1`, async () => {
+for (const action of ['confirm', 'cancel']) test(`hooks：${action} 同步 doubleclick 仅发 1 POST，retry doubleclick 也只有 1`, async t => {
+  const uuid = t.mock.method(crypto, 'randomUUID', () => KEY);
   const pending = deferred(); let round = 0;
   operationResponses(() => ++round === 1 ? pending.promise : Promise.reject(new TypeError('夹具未知')));
-  const h = operationHarness(); await prepareAction(h, action);
-  const handler = h.button(`Yes, ${action} reservation`).props.onClick;
+  const h = operationHarness();
+  if (action === 'confirm') await selectReservation(h);
+  else await prepareAction(h, action);
+  const handler = h.button(action === 'confirm' ? 'Confirm' : `Yes, ${action} reservation`).props.onClick;
   handler(); handler(); h.commit(); await h.settle();
   assert.equal(writes().length, 1); assert.deepEqual(h.busy, [true]);
+  assert.equal(uuid.mock.callCount(), 1);
   const original = frozenRequest(h);
+  checkTransport(writes()[0], 'POST', original.body, original.key);
+  if (action === 'confirm') {
+    assertNoConfirmReview(h);
+    assert.deepEqual(original, { body: { expected_revision: 1, decision: 'confirm' }, key: KEY });
+  }
   pending.reject(new TypeError('夹具未知')); await h.settle();
   const retry = h.button('Retry exact request').props.onClick;
   retry(); retry(); h.commit(); await h.settle();
   assert.equal(writes().length, 2); assert.deepEqual(frozenRequest(h), original);
+  checkTransport(writes()[1], 'POST', original.body, original.key);
+  assert.equal(uuid.mock.callCount(), 1);
   assert.deepEqual(h.busy, [true, false, true, false]);
 });
 
 for (const late of ['success', 'failure']) test(`hooks：active 暂停后 POST 晚 ${late} 不 setState、不 replay，恢复只读列表`, async () => {
   const pending = deferred(); operationResponses(() => pending.promise);
   const h = operationHarness(); await prepareAction(h);
-  h.click('Yes, confirm reservation'); await h.settle();
   assert.equal(writes().length, 1); const original = frozenRequest(h), write = writes()[0];
   h.setProps({ active: false }); assert.ok(write.options.signal.aborted);
   const updates = h.updates.length, busy = [...h.busy], readsBefore = calls.filter(call => call.options.method === 'GET').length;
@@ -890,7 +1054,7 @@ test('hooks：active 暂停期间列表晚成功不 setState，恢复重新请�
 test('hooks：旧请求 finally 不能释放暂停恢复后新 retry 的 busy 锁，卸载晚回包不 set', async () => {
   const first = deferred(), second = deferred(); let round = 0;
   operationResponses(() => ++round === 1 ? first.promise : second.promise);
-  const h = operationHarness(); await prepareAction(h); h.click('Yes, confirm reservation'); await h.settle();
+  const h = operationHarness(); await prepareAction(h);
   h.setProps({ active: false }); h.setProps({ active: true }); await h.settle();
   h.click('Retry exact request'); await h.settle(); const updates = h.updates.length, busy = [...h.busy];
   first.resolve(response(record({ revision: 2, status: 'confirmed' }))); await h.settle();
@@ -903,7 +1067,7 @@ test('hooks：旧请求 finally 不能释放暂停恢复后新 retry 的 busy �
 
 test('hooks：放弃 tracking 须显式二次确认，Keep tracking 和刷新均不会清除 UUID 或发新 POST', async () => {
   operationResponses(() => Promise.reject(new TypeError('夹具未知')));
-  const h = operationHarness(); await prepareAction(h); h.click('Yes, confirm reservation'); await h.settle();
+  const h = operationHarness(); await prepareAction(h);
   const original = frozenRequest(h);
   assert.equal(h.elements(node => node.type === 'button' && h.content(node) === 'Abandon request tracking').length, 0);
   h.click('Refresh to verify'); await h.settle(); assert.deepEqual(frozenRequest(h), original);
@@ -914,6 +1078,32 @@ test('hooks：放弃 tracking 须显式二次确认，Keep tracking 和刷新均
   assert.equal(h.elements(node => node.props.className === 'rs-attempt').length, 0);
   assert.match(h.text(), /This does not undo a server-side change/); assert.equal(h.dirty.at(-1), false);
   assert.equal(writes().length, 1);
+});
+
+for (const action of ['decline', 'cancel']) test(`hooks：${action} 保留原因、详情 review 和 Yes 流程，草稿及 busy 禁止绕过确认`, async () => {
+  operationResponses(() => response(record({ status: action === 'decline' ? 'declined' : 'cancelled', revision: 2 })));
+  const h = operationHarness(); await selectReservation(h);
+  const confirm = h.button('Confirm').props.onClick;
+  h.click(action === 'decline' ? 'Decline' : 'Cancel reservation');
+  assert.equal(h.elements(node => node.type === 'textarea' && node.props.id?.endsWith('-reason')).length, 1);
+  assert.doesNotMatch(h.text(), /Confirm this change/); assert.equal(writes().length, 0);
+  confirm(); h.commit(); assert.equal(writes().length, 0, '已有其他操作草稿不能直接确认');
+  h.change('-reason', '  Fixture reason  '); h.click('Review decision'); await h.settle();
+  assert.match(h.text(), /Confirm this change/); assert.equal(writes().length, 0);
+  assert.equal(calls.filter(call => call.url === `${BASE}/${ID}`).length, 2);
+  const yes = h.button(`Yes, ${action} reservation`).props.onClick;
+  h.setProps({ busy: true }); assert.equal(h.button(`Yes, ${action} reservation`).props.disabled, true);
+  yes(); h.commit(); await h.settle(); assert.equal(writes().length, 0);
+  h.setProps({ busy: false, active: false }); yes(); h.commit(); await h.settle(); assert.equal(writes().length, 0);
+  h.setProps({ active: true }); await h.settle();
+  assert.equal(h.button(`Yes, ${action} reservation`).props.disabled, true, '恢复后仍需新鲜详情');
+  yes(); h.commit(); assert.equal(writes().length, 0);
+  h.click('Refresh details'); await h.settle();
+  h.click(`Yes, ${action} reservation`); await h.settle(); assert.equal(writes().length, 1);
+  const call = writes()[0]; assert.equal(call.url, `${BASE}/${ID}/${action === 'cancel' ? 'cancel' : 'decision'}`);
+  checkTransport(call, 'POST', { expected_revision: 1, reason: 'Fixture reason', ...(action === 'decline' ? { decision: 'decline' } : {}) },
+    call.options.headers.get('Idempotency-Key'));
+  assert.deepEqual(h.busy, [true, false]); assert.equal(h.dirty.at(-1), false);
 });
 
 test('hooks：空 decline reason 不能进入确认或发 POST，review 读取实际详情', async () => {
@@ -966,6 +1156,111 @@ test('hooks：settings 共享 revision 改变保留草稿，明确选新 revisio
   h.click('Refresh to verify'); await h.settle(); assert.deepEqual(frozenRequest(h), original);
   h.click('Retry exact request'); await h.settle(); assert.deepEqual(frozenRequest(h), original);
   assert.equal(writes('PATCH').length, 2); assert.equal(h.saved.length, 0);
+});
+
+for (const privacy_notice_version of ['reservation-privacy-v1', null, '']) test(`hooks：settings 隐私版本 ${JSON.stringify(privacy_notice_version)} 不展示、不入草稿、不阻止显式开启`, async () => {
+  const currentSettings = settings({ privacy_notice_version, timezone: 'UTC', intervals: [
+    { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
+  ] });
+  const saved = { ...currentSettings, enabled: true, notice: 'Fixture notice', restaurant_revision: 8 };
+  operationResponses(() => response(saved), { currentSettings });
+  const h = operationHarness(); await h.settle(); h.click('Refresh settings'); await h.settle();
+  assert.doesNotMatch(h.text(), /Privacy notice version|reservation-privacy-v1/);
+  for (const label of ['TimezoneUTC', 'Restaurant revision7', 'Accepts requests']) assert.ok(h.text().includes(label), label);
+  h.click('Edit request settings');
+  assert.equal(h.elements(node => node.props.id?.endsWith('-privacy')).length, 0);
+  assert.doesNotMatch(h.text(), /privacy|64 characters|existing version/i);
+  const draft = h.slots.find(slot => slot.kind === 'ref' && slot.value.current?.reviewed === false);
+  assert.deepEqual(Object.keys(draft.value.current).sort(), ['enabled', 'notice', 'reviewed', 'revision']);
+  const checkbox = h.elements(node => node.type === 'input' && node.props.type === 'checkbox')[0];
+  assert.equal(checkbox.props.checked, false);
+  checkbox.props.onChange({ target: { checked: true } }); h.commit();
+  h.change('-notice', '  Fixture notice  ');
+  assert.equal(h.dirty.at(-1), true); assert.equal(writes('PATCH').length, 0);
+  h.click('Review settings save'); await h.settle();
+  assert.match(h.text(), /Save these settings\?/); assert.equal(writes('PATCH').length, 0);
+  h.click('Yes, save request settings'); await h.settle();
+  assert.equal(writes('PATCH').length, 1);
+  const write = writes('PATCH')[0];
+  checkTransport(write, 'PATCH', { enabled: true, notice: 'Fixture notice', expected_revision: 7 }, write.options.headers.get('Idempotency-Key'));
+  assert.deepEqual(h.saved, [saved]); assert.deepEqual(h.busy, [true, false]);
+  assert.equal(h.dirty.at(-1), false); assert.match(h.text(), /Reservation settings saved/);
+});
+
+for (const [label, overrides, message] of [
+  ['缺时区', { timezone: null }, /Set a timezone/],
+  ['无允许申请营业段', { intervals: [{ weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: false }] }, /At least one opening-hours interval must accept requests/],
+]) test(`hooks：settings 移除隐私检查后仍阻止${label}时开启，但允许显式停订`, async () => {
+  const currentSettings = settings({ timezone: 'UTC', intervals: [
+    { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
+  ], ...overrides });
+  operationResponses(() => response({ ...currentSettings, restaurant_revision: 8 }), { currentSettings });
+  const h = operationHarness(); await h.settle(); h.click('Refresh settings'); await h.settle(); h.click('Edit request settings');
+  const checkbox = () => h.elements(node => node.type === 'input' && node.props.type === 'checkbox')[0];
+  checkbox().props.onChange({ target: { checked: true } }); h.commit();
+  h.click('Review settings save'); await h.settle();
+  assert.match(h.text(), message); assert.doesNotMatch(h.text(), /Save these settings\?/); assert.equal(writes('PATCH').length, 0);
+  checkbox().props.onChange({ target: { checked: false } }); h.commit();
+  h.click('Review settings save'); await h.settle(); h.click('Yes, save request settings'); await h.settle();
+  assert.equal(writes('PATCH').length, 1); assert.equal(h.dirty.at(-1), false);
+  assert.deepEqual(JSON.parse(writes('PATCH')[0].options.body), { enabled: false, notice: null, expected_revision: 7 });
+});
+
+for (const privacy_notice_version of ['reservation-privacy-v1', null, '']) test(`hooks：ReservationSettingsPanel 隐私版本 ${JSON.stringify(privacy_notice_version)} 无输入、可开启且 PATCH 不发送版本`, async () => {
+  const currentSettings = settings({ privacy_notice_version, timezone: 'UTC', intervals: [
+    { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
+  ] });
+  operationResponses(() => response({ ...currentSettings, enabled: true, notice: 'Fixture notice', restaurant_revision: 8 }), { currentSettings });
+  const h = hooksHarness('ReservationSettingsPanel.tsx', { restaurantId: RID, active: true }, { select: exports => exports.ReservationSettingsPanel });
+  await h.settle();
+  assert.equal(h.elements(node => node.type === 'input').length, 1);
+  assert.doesNotMatch(h.text(), /隐私|privacy|必须与网站展示/);
+  assert.equal(h.elements(node => node.props.id?.endsWith('-privacy')).length, 0);
+  const checkbox = h.elements(node => node.type === 'input' && node.props.type === 'checkbox')[0];
+  assert.equal(checkbox.props.checked, false);
+  checkbox.props.onChange({ target: { checked: true } }); h.commit();
+  h.change('-notice', '  Fixture notice  ');
+  assert.equal(writes('PATCH').length, 0); assert.equal(h.button('保存订位设置').props.disabled, false);
+  h.click('保存订位设置'); await h.settle();
+  assert.equal(writes('PATCH').length, 1);
+  const write = writes('PATCH')[0];
+  assert.equal(write.url, `${BASE}/settings`);
+  assert.deepEqual(JSON.parse(write.options.body), { enabled: true, notice: 'Fixture notice', expected_revision: 7 });
+  assert.equal(write.options.headers.get('X-CSRF-Token'), CSRF);
+  assert.match(h.text(), /已保存。餐厅版本已更新/);
+});
+
+for (const [label, overrides, message] of [
+  ['缺时区', { timezone: null }, /时区/],
+  ['无允许申请营业段', { intervals: [{ weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: false }] }, /至少一个“允许申请”的营业段/],
+]) test(`hooks：ReservationSettingsPanel ${label}仍阻止开启，但不阻止停订`, async () => {
+  const currentSettings = settings({ timezone: 'UTC', intervals: [
+    { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
+  ], ...overrides });
+  operationResponses(() => response({ ...currentSettings, restaurant_revision: 8 }), { currentSettings });
+  const h = hooksHarness('ReservationSettingsPanel.tsx', { restaurantId: RID, active: true }, { select: exports => exports.ReservationSettingsPanel });
+  await h.settle();
+  const checkbox = () => h.elements(node => node.type === 'input' && node.props.type === 'checkbox')[0];
+  checkbox().props.onChange({ target: { checked: true } }); h.commit();
+  assert.match(h.text(), message); assert.doesNotMatch(h.text(), /隐私/);
+  assert.equal(h.button('保存订位设置').props.disabled, true); assert.equal(writes('PATCH').length, 0);
+  checkbox().props.onChange({ target: { checked: false } }); h.commit();
+  h.click('保存订位设置'); await h.settle();
+  assert.deepEqual(JSON.parse(writes('PATCH')[0].options.body), { enabled: false, notice: null, expected_revision: 7 });
+});
+
+test('hooks：ReservationSettingsPanel revision 冲突保留说明草稿、不自动重试且可重新读取', async () => {
+  let revision = 7;
+  operationResponses(() => rejection(412, 'REVISION_CONFLICT'), { currentSettings: () => settings({ restaurant_revision: revision }) });
+  const h = hooksHarness('ReservationSettingsPanel.tsx', { restaurantId: RID, active: true }, { select: exports => exports.ReservationSettingsPanel });
+  await h.settle(); h.change('-notice', '  Fixture draft  '); h.click('保存订位设置'); await h.settle();
+  assert.equal(writes('PATCH').length, 1); assert.match(h.text(), /餐厅资料已被其他窗口更新/);
+  assert.equal(h.elements(node => node.type === 'textarea')[0].props.value, '  Fixture draft  ');
+  await h.settle(); assert.equal(writes('PATCH').length, 1);
+  revision = 8; h.click('重新读取'); await h.settle();
+  h.click('保存订位设置'); await h.settle();
+  assert.equal(writes('PATCH').length, 2);
+  assert.deepEqual(JSON.parse(writes('PATCH')[1].options.body), { enabled: false, notice: null, expected_revision: 8 });
 });
 
 const SECOND_RID = 'restaurant_fixture_000002';
@@ -1134,9 +1429,9 @@ for (const balanceResult of ['success', 'failure', 'development_test', 'negative
   const token = hooksHarness('TokenBalance.tsx', { userId: UID, active: true, refreshKey: '/app', busy: false,
     navigate(path) { navigations.push(path); },
   });
-  const h = operationHarness(); await prepareAction(h);
+  const h = operationHarness(); await selectReservation(h);
   assert.deepEqual(h.busy, [], '余额读取不得锁住另一页面的业务写入');
-  h.click('Yes, confirm reservation'); await h.settle(); assert.equal(writes().length, 1); assert.deepEqual(h.busy, [true]);
+  h.click('Confirm'); await h.settle(); assert.equal(writes().length, 1); assert.deepEqual(h.busy, [true]);
   token.setProps({ busy: true });
   const link = token.elements(node => node.type === 'a' && node.props.href === '/account/usage'); assert.equal(link.length, 1);
   assert.equal(link[0].props['aria-disabled'], true); let prevented = 0;
@@ -1304,7 +1599,7 @@ test('Dashboard：真实 settings PATCH 成功经 onSettingsSaved 更新所选�
   onlyResponse(restaurantList()); const h = dashboardHarness({ mode: 'reservations', routePath: '/app/reservations' });
   await h.settle(); openRestaurant(h);
   const page = childComponent(h, 'ReservationsPage'), untouched = cachedRestaurants(h).items[1];
-  const currentSettings = settings({ timezone: 'UTC', privacy_notice_version: 'fixture-v1', intervals: [
+  const currentSettings = settings({ timezone: 'UTC', intervals: [
     { weekday: 1, opens_at_local: '10:00', closes_at_local: '12:00', closes_day_offset: 0, accepts_requests: true },
   ] });
   const saved = { ...currentSettings, restaurant_revision: 8, enabled: true };

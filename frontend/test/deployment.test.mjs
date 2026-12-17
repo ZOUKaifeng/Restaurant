@@ -171,7 +171,7 @@ test('Caddy 关闭自动 TLS 与管理接口，健康检查独立返回 200，AP
   assert.match(caddy, /:\{\$PORT:8080\} \{/);
   assert.match(caddy, /root \* \/srv/);
   assert.match(caddy, /handle \/healthz \{\s*respond "ok" 200\s*\}/);
-  assert.match(caddy, /handle \/api\/\* \{\s*reverse_proxy \{\$BACKEND_UPSTREAM\}\s*\}/);
+  assert.match(caddy, /handle \/api\/\* \{\s*reverse_proxy \{\$BACKEND_UPSTREAM\} \{\s*flush_interval -1\s*\}\s*\}/);
   assert.equal((caddy.match(/reverse_proxy/g) ?? []).length, 1);
   assert.ok(caddy.indexOf('handle /healthz') < caddy.indexOf('handle /api/*'));
   assert.ok(caddy.indexOf('handle /api/*') < caddy.indexOf('handle {'));

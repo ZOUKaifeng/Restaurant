@@ -1,4 +1,6 @@
 import { ApiError } from './api.js';
+import { safePublicationUrl } from './website-api.js';
+import type { WebsitePublication } from './website-types.js';
 
 // 隔离预览使用 data: 文档而不是 srcdoc：srcdoc 没有自身 URL，网页里的 #menu
 // 会被浏览器解析成父页面地址并拒绝加载，导航菜单因此完全点不动。
@@ -25,10 +27,32 @@ function resourceUrl(value: string | undefined): string {
   return value;
 }
 
-export function rewriteWebsitePreview(html: string, urls: ReadonlyMap<string, string>): string {
+function mapPreviewTags(html: string, rewrite: (tag: string) => string): string {
+  // Preserve comments and raw-text elements verbatim: their contents are not HTML tags.
+  return html.replace(/<!--[\s\S]*?(?:-->|$)|<(script|style|textarea|title)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>|<\/?[a-z][a-z0-9:-]*(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi,
+    (tag, raw: string | undefined) => raw || tag.startsWith('<!--') ? tag : rewrite(tag));
+}
+
+export function rewriteWebsitePreview(html: string, urls: ReadonlyMap<string, string>, publication?: WebsitePublication | null): string {
+  const siteUrl = publication?.published_version_id
+    ? safePublicationUrl(publication.url, publication.slug, publication.deployment_mode) : null;
+  if (publication?.url && !siteUrl) throw invalid();
+  const bookingUrl = siteUrl ? `${siteUrl}/go/reserve` : null;
+  let hasReservation = false;
   // 只改写完整 src/href 保留占位符，不替换文本、样式或任意 URL。
-  const rewritten = html.replace(/<[a-z][a-z0-9:-]*(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi, tag =>
-    tag.replace(/(\s)([a-z_:][a-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
+  const rewritten = mapPreviewTags(html, tag => {
+    const booking = /^<a(?:\s|>)/i.test(tag) && /\shref\s*=\s*(?:"__SITE_RESERVE__"|'__SITE_RESERVE__'|__SITE_RESERVE__(?=\s|>))/i.test(tag);
+    if (booking) {
+      hasReservation = true;
+      // No '#' fallback: an unavailable booking control must not pretend to be a link.
+      const clean = tag.replace(/\s([a-z_:][a-z0-9_.:-]*)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?/gi,
+        (match, name: string) => ['href', 'target', 'rel', 'download', 'title', 'role', 'aria-disabled'].includes(name.toLowerCase()) ? '' : match);
+      const attrs = bookingUrl
+        ? ` href="${bookingUrl}" target="_blank" rel="noopener noreferrer" title="Opens reservations for the currently published website"`
+        : ' role="link" aria-disabled="true" title="Publish the website before taking reservation requests"';
+      return clean.replace(/>$/, `${attrs}>`);
+    }
+    return tag.replace(/(\s)([a-z_:][a-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
       (match, space: string, attribute: string, doubleQuoted: string | undefined, singleQuoted: string | undefined, unquoted: string | undefined) => {
         if (!['src', 'href'].includes(attribute.toLowerCase())) return match;
         const token = /^__SITE_ASSET_([A-Za-z0-9_-]{16,64})__$/.exec(doubleQuoted ?? singleQuoted ?? unquoted ?? '');
@@ -36,13 +60,24 @@ export function rewriteWebsitePreview(html: string, urls: ReadonlyMap<string, st
         const url = urls.get(token[1]);
         if (!url) throw invalid();
         return `${space}${attribute}="${resourceUrl(url)}"`;
-      }));
-  if (!/<head(?:\s[^>]*)?>/i.test(rewritten)) throw invalid();
+      });
+  });
   const csp = "default-src 'none'; img-src blob: data:; style-src 'unsafe-inline'; frame-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; script-src 'none'";
   // 在服务端安全文档的 head 起始处加同等或更严格的约束，后续策略不能放宽。
-  // 订位入口由站点服务在发布时替换；隔离预览没有真实订位页，避免跳到不存在的相对地址。
-  return rewritten.replace(/<head(?:\s[^>]*)?>/i, match => `${match}<meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer">`)
-    .replaceAll('__SITE_RESERVE__', '#');
+  const note = hasReservation ? `<aside class="site-preview-reservation-note" style="padding:16px;text-align:center;font:13px/1.6 system-ui;color:#555;background:#fff;border-top:1px solid #eee">${bookingUrl
+    ? 'Preview only. Request a table opens reservations for the currently published website, not this draft.'
+    : 'Preview only. Publish the website before taking reservation requests.'}</aside>` : '';
+  let hasHead = false, hasBodyEnd = false;
+  const document = mapPreviewTags(rewritten, tag => {
+    if (!hasHead && /^<head(?:\s|>)/i.test(tag)) {
+      hasHead = true;
+      return `${tag}<meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer">`;
+    }
+    if (!hasBodyEnd && /^<\/body\s*>$/i.test(tag)) { hasBodyEnd = true; return `${note}${tag}`; }
+    return tag;
+  });
+  if (!hasHead) throw invalid();
+  return document;
 }
 
 export function previewDocumentUrl(html: string): string {
@@ -78,17 +113,18 @@ export async function previewImageUrl(blob: Blob): Promise<string> {
 }
 
 // 单张图片降为占位，而不是让整个 iframe 因 data: 文档过长被浏览器拒绝加载。
-export function buildPreviewDocument(html: string, urls: Map<string, string>, images: Array<{ id: string; length: number }>) {
+export function buildPreviewDocument(html: string, urls: Map<string, string>, images: Array<{ id: string; length: number }>, publication?: WebsitePublication | null) {
   const candidates = [...images].sort((left, right) => right.length - left.length);
+  const inlineUrls = new Map(urls);
   let reducedImages = 0;
   for (;;) {
-    const rewritten = rewriteWebsitePreview(html, urls);
+    const rewritten = rewriteWebsitePreview(html, inlineUrls, publication);
     try { return { documentUrl: previewDocumentUrl(rewritten), reducedImages }; }
     catch (error) {
       if (!(error instanceof ApiError) || error.code !== 'PREVIEW_DOCUMENT_TOO_LARGE') throw error;
-      const next = candidates.find(item => urls.get(item.id) !== PREVIEW_PLACEHOLDER_IMAGE);
+      const next = candidates.find(item => inlineUrls.get(item.id) !== PREVIEW_PLACEHOLDER_IMAGE);
       if (!next) throw error;
-      urls.set(next.id, PREVIEW_PLACEHOLDER_IMAGE);
+      inlineUrls.set(next.id, PREVIEW_PLACEHOLDER_IMAGE);
       reducedImages += 1;
     }
   }

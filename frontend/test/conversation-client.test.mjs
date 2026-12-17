@@ -39,7 +39,10 @@ before(() => {
     module._compile(resolved, filename);
   };
   Module._extensions['.ts'] = compile; Module._extensions['.tsx'] = compile; Module._extensions['.css'] = () => {};
-  transport = require(resolve(root, 'src/api.ts')); client = require(resolve(root, 'src/conversation-client.ts'));
+  transport = require(resolve(root, 'src/api.ts'));
+  const filename = resolve(root, 'src/conversation-client.ts'), isolated = new Module(filename);
+  isolated.filename = filename; isolated.paths = Module._nodeModulePaths(dirname(filename));
+  compile(isolated, filename); client = isolated.exports;
 });
 beforeEach(() => {
   calls = []; timers = new Map(); counter = 0;
@@ -133,6 +136,128 @@ test('预取消读取不访问网络，不遗留计时器', async () => {
   const controller = new AbortController(); controller.abort();
   await assert.rejects(client.conversationClient.get(RID, '0', controller.signal), { name: 'AbortError' }); assert.equal(calls.length, 0);
 });
+const streamPayload = (overrides = {}) => ({ turn_id: TID, status: 'running', preview: '累计预览', reply: null, ...overrides });
+const frame = (value, event = 'reply') => `event: ${event}\ndata: ${JSON.stringify(value)}\n\n`;
+function streamResponse(chunks = [], { close = true, mime = 'text/event-stream; charset=utf-8' } = {}) {
+  let source, cancelled = 0;
+  const body = new ReadableStream({ start(controller) {
+    source = controller; for (const chunk of chunks) controller.enqueue(typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk);
+    if (close) controller.close();
+  }, cancel() { cancelled++; } });
+  return { response: new Response(body, { headers: { 'Content-Type': mime } }), get cancelled() { return cancelled; },
+    push(chunk) { source.enqueue(new TextEncoder().encode(chunk)); }, close() { source.close(); } };
+}
+test('SSE只发同源只读GET，无CSRF、20秒超时或自动重放', async () => {
+  const result = streamResponse([frame(streamPayload())]); responder = () => result.response;
+  const updates = []; await client.conversationClient.stream(RID, TID, value => updates.push(value));
+  assert.deepEqual(updates, [streamPayload()]); assert.equal(calls.length, 1); assert.equal(counter, 0);
+  const { url, options } = calls[0]; assert.equal(url, `/api/v1/restaurants/${RID}/conversation/turns/${TID}/stream`);
+  assert.equal(options.method, 'GET'); assert.equal(options.credentials, 'same-origin'); assert.equal(options.cache, 'no-store'); assert.equal(options.redirect, 'error');
+  assert.equal(options.headers.get('Accept'), 'text/event-stream'); assert.equal(options.headers.has('X-CSRF-Token'), false); assert.equal(options.body, undefined);
+});
+test('SSE在连接关闭前提前回调，取消未完成读取释放reader与信号监听且不取消任务', async () => {
+  const result = streamResponse([frame(streamPayload())], { close: false }), controller = new AbortController(); responder = () => result.response;
+  let notify, settled = false, listeners = 0;
+  const early = new Promise(resolve => { notify = resolve; });
+  const add = controller.signal.addEventListener.bind(controller.signal), remove = controller.signal.removeEventListener.bind(controller.signal);
+  controller.signal.addEventListener = (...args) => { listeners++; return add(...args); };
+  controller.signal.removeEventListener = (...args) => { listeners--; return remove(...args); };
+  const reading = client.conversationClient.stream(RID, TID, notify, controller.signal);
+  const observed = reading.then(() => { settled = true; }, error => { settled = true; throw error; });
+  assert.deepEqual(await early, streamPayload()); assert.equal(settled, false); assert.equal(counter, 0);
+  controller.abort(); await assert.rejects(observed, { name: 'AbortError' });
+  assert.equal(result.cancelled, 1); assert.equal(result.response.body.locked, false); assert.equal(listeners, 0);
+  assert.equal(calls.length, 1); assert.ok(calls.every(call => call.options.method === 'GET'));
+});
+test('SSE支持UTF8字节分块、CR/CRLF/LF、多行data和keepalive，不依赖ids或deltas', async () => {
+  const payload = streamPayload({ preview: '完整中文累计预览', reply: '可空回复' });
+  const multiline = JSON.stringify(payload, null, 2).split('\n').map(line => `data: ${line}`).join('\r\n');
+  const encoded = new TextEncoder().encode(`\ufeff: keepalive\r\nevent: reply\r\n${multiline}\r\n\r\n: ping\r\revent: terminal\ndata: ${JSON.stringify(streamPayload({ status: 'succeeded', preview: null, reply: '完成' }))}\n\n`);
+  responder = () => streamResponse([...encoded].map(byte => Uint8Array.of(byte))).response;
+  const updates = []; await client.conversationClient.stream(RID, TID, value => updates.push(value));
+  assert.deepEqual(updates, [payload, streamPayload({ status: 'succeeded', preview: null, reply: '完成' })]);
+});
+for (const status of ['queued', 'running', 'waiting_confirmation', 'succeeded', 'failed', 'cancelled']) test(`SSE严格接受合法reply状态${status}及空字段`, async () => {
+  const payload = streamPayload({ status, preview: null }); responder = () => streamResponse([frame(payload)]).response;
+  const updates = []; await client.conversationClient.stream(RID, TID, value => updates.push(value)); assert.deepEqual(updates, [payload]);
+});
+for (const status of ['waiting_confirmation', 'succeeded', 'failed', 'cancelled']) test(`SSE终态${status}回调后立即释放连接，不等服务端close或处理后续帧`, async () => {
+  const payload = streamPayload({ status, preview: null, reply: '服务器终态' });
+  const result = streamResponse([frame(payload, 'terminal') + frame(streamPayload())], { close: false }); responder = () => result.response;
+  const updates = []; await client.conversationClient.stream(RID, TID, value => updates.push(value));
+  assert.deepEqual(updates, [payload]); assert.equal(result.cancelled, 1); assert.equal(result.response.body.locked, false);
+});
+test('SSE字段8000边界有效，JSON转义后仍按真实字符串长度校验', async () => {
+  const payload = streamPayload({ preview: '\n'.repeat(8000), reply: '中'.repeat(8000) });
+  responder = () => streamResponse([frame(payload)]).response;
+  const updates = []; await client.conversationClient.stream(RID, TID, value => updates.push(value)); assert.deepEqual(updates, [payload]);
+});
+for (const [name, payload, event = 'reply'] of [
+  ['错误轮次', streamPayload({ turn_id: `ctn_${'x'.repeat(24)}` })],
+  ['额外字段', { ...streamPayload(), secret: '不能透传' }],
+  ['缺少字段', { turn_id: TID, status: 'running', preview: null }],
+  ['未知状态', streamPayload({ status: 'done' })],
+  ['非字符串预览', streamPayload({ preview: 12 })],
+  ['非字符串回复', streamPayload({ reply: {} })],
+  ['超长预览', streamPayload({ preview: 'x'.repeat(8001) })],
+  ['超长回复', streamPayload({ reply: 'x'.repeat(8001) })],
+  ['NUL预览', streamPayload({ preview: '\0' })],
+  ['queued预览', streamPayload({ status: 'queued' })],
+  ...['waiting_confirmation', 'succeeded', 'failed', 'cancelled'].map(status => [`${status}残留预览`, streamPayload({ status })]),
+  ['running终态', streamPayload(), 'terminal'],
+  ['queued终态', streamPayload({ status: 'queued', preview: null }), 'terminal'],
+  ['未知事件', streamPayload(), 'delta'],
+  ['无命名事件', streamPayload(), ''],
+  ['数组负载', [streamPayload()]],
+  ['空负载', null],
+  ['不安全错误码', { code: 'secret <html>' }, 'error'],
+  ['错误事件额外字段', { code: 'SERVER_ERROR', message: '不能透传' }, 'error'],
+  ['错误事件缺少code', {}, 'error'],
+]) test(`SSE拒绝无效负载并清理连接：${name}`, async () => {
+  const result = streamResponse([frame(payload, event)], { close: false }); responder = () => result.response;
+  let count = 0; await assert.rejects(client.conversationClient.stream(RID, TID, () => { count++; }), { code: 'RESPONSE_INVALID' });
+  assert.equal(count, 0); assert.equal(result.cancelled, 1); assert.equal(result.response.body.locked, false); assert.equal(calls.length, 1);
+});
+for (const [name, data] of [
+  ['非法JSON', 'event: reply\ndata: {invalid}\n\n'],
+  ['无限制单行', `data: ${'x'.repeat(128001)}`],
+  ['无限制多行', `event: reply\n${'data: x\n'.repeat(64001)}`],
+  ['非法UTF8', Uint8Array.from([0xff, 0xfe, 0xff])],
+]) test(`SSE拒绝${name}并释放reader`, async () => {
+  const result = streamResponse([data], { close: false }); responder = () => result.response;
+  await assert.rejects(client.conversationClient.stream(RID, TID, () => assert.fail('无效内容不得回调')), { code: 'RESPONSE_INVALID' });
+  assert.equal(result.cancelled, 1); assert.equal(result.response.body.locked, false);
+});
+test('SSE安全error仅抛出码，不能伪造HTTP401通知', async () => {
+  let expired = 0; const unsubscribe = transport.onSessionExpired(() => { expired++; });
+  const result = streamResponse([frame({ code: 'SESSION_EXPIRED' }, 'error')], { close: false }); responder = () => result.response;
+  try { await assert.rejects(client.conversationClient.stream(RID, TID, () => assert.fail()), { status: 502, code: 'SESSION_EXPIRED' }); assert.equal(expired, 0); }
+  finally { unsubscribe(); }
+  assert.equal(result.cancelled, 1);
+});
+test('SSE实际HTTP401即使响应不是JSON也通知会话过期，不调用回复', async () => {
+  let expired = 0; const unsubscribe = transport.onSessionExpired(() => { expired++; });
+  responder = () => new Response('Unauthorized', { status: 401 });
+  try { await assert.rejects(client.conversationClient.stream(RID, TID, () => assert.fail()), { status: 401, code: 'REQUEST_FAILED' }); assert.equal(expired, 1); }
+  finally { unsubscribe(); }
+  assert.equal(calls.length, 1);
+});
+for (const mime of ['application/json', 'text/html', 'text/event-stream-fake', '']) test(`SSE必须返回正确MIME：${mime || '缺少MIME'}`, async () => {
+  responder = () => streamResponse([frame(streamPayload())], { mime }).response;
+  await assert.rejects(client.conversationClient.stream(RID, TID, () => assert.fail()), { code: 'RESPONSE_INVALID' });
+});
+test('SSE提前取消及非法ID不访问网络', async () => {
+  const controller = new AbortController(); controller.abort();
+  await assert.rejects(client.conversationClient.stream(RID, TID, () => assert.fail(), controller.signal), { name: 'AbortError' });
+  await assert.rejects(client.conversationClient.stream(RID, 'not-a-turn', () => assert.fail()), { code: 'REQUEST_INVALID' }); assert.equal(calls.length, 0);
+});
+test('SSE有限连接关闭或读取网络失败只结束当前GET，由工作区决定只读重连', async () => {
+  responder = () => streamResponse([frame(streamPayload()) + 'event: reply\ndata: {unfinished']).response;
+  const updates = []; await client.conversationClient.stream(RID, TID, value => updates.push(value)); assert.deepEqual(updates, [streamPayload()]); assert.equal(calls.length, 1);
+  responder = () => new Response(new ReadableStream({ start(controller) { controller.error(new Error('连接断开')); } }), { headers: { 'Content-Type': 'text/event-stream' } });
+  await assert.rejects(client.conversationClient.stream(RID, TID, () => assert.fail()), { status: 0, code: 'NETWORK_ERROR' }); assert.equal(calls.length, 2);
+});
+
 test('空餐厅SSR只显示一条英文指南和聊天输入，没有内部tab或右栏占位', () => {
   const AgentWorkspace = require(resolve(root, 'src/AgentWorkspace.tsx')).default;
   const html = renderToStaticMarkup(React.createElement(AgentWorkspace, { id: RID, active: true, locales: ['en'], busy: false, onBusyChange() {}, onDirtyChange() {}, onUpdated() {} }));

@@ -7,7 +7,7 @@ import { createApp } from '../src/app.js';
 import { loadConfig, type Config } from '../src/config.js';
 import { assertAppDatabase, id } from '../src/db.js';
 import { runMailBatch } from '../src/mail-worker.js';
-import { renderAccountMail } from '../src/mail-templates.js';
+import { renderAccountMail, renderReservationConfirmedMail } from '../src/mail-templates.js';
 import { digest, encryptAction, FLOW_COOKIE, secret } from '../src/security.js';
 import { migrate } from '../scripts/migrate.js';
 import { createTestDatabasePools, readTestDatabaseScope } from './database-scope.js';
@@ -82,12 +82,12 @@ function assertRequest(fake: ReturnType<typeof mockedFetch>, row: Outbox, subjec
   const body = JSON.parse(String(init.body));
   assert.deepEqual(body, {
     From: from, To: row.recipient_email, Subject: subject ?? body.Subject, TextBody: text ?? body.TextBody,
-    ...(['verify_email', 'reset_password'].includes(row.template_key) ? { HtmlBody: body.HtmlBody } : {}),
+    ...(['verify_email', 'reset_password', 'reservation_confirmed'].includes(row.template_key) ? { HtmlBody: body.HtmlBody } : {}),
     Headers: [{ Name: 'Message-ID', Value: `<${row.id}@localhost>` }],
     MessageStream: 'outbound', TrackOpens: false, TrackLinks: 'None',
   });
   assert.equal(String(init.body).includes(serverToken), false, '供应商令牌不得进入邮件正文');
-  if (['verify_email', 'reset_password'].includes(row.template_key)) {
+  if (['verify_email', 'reset_password', 'reservation_confirmed'].includes(row.template_key)) {
     assert.equal(typeof body.HtmlBody, 'string');
     assert.match(body.HtmlBody, /<html lang="en">/);
     assert.match(body.HtmlBody, /Table Folk/);
@@ -604,8 +604,15 @@ describe('Postmark 邮件队列真实 PostgreSQL 集成', { concurrency: false }
       assert.equal(seen.has(initial.id), false);
       seen.add(initial.id);
       const template = reservationTemplates.find(value => value.key === initial.template_key)!;
-      assertRequest({ fetcher: fake.fetcher, calls: [call] }, initial, `${template.subject} (MAIL2026)`,
-        `${template.intro}\nReference: MAIL2026\nDate/time: 2026-12-24 18:30\nParty size: 4\nUse the link in your confirmation email to view status.\nIf you did not make this request, please ignore this email.`);
+      if (initial.template_key === 'reservation_confirmed') {
+        const expected = renderReservationConfirmedMail(initial.payload as typeof fixture.payload, null);
+        const body = assertRequest({ fetcher: fake.fetcher, calls: [call] }, initial, expected.subject, expected.text);
+        assert.equal(body.HtmlBody, expected.html);
+      } else {
+        const body = assertRequest({ fetcher: fake.fetcher, calls: [call] }, initial, `${template.subject} (MAIL2026)`,
+          `${template.intro}\nReference: MAIL2026\nDate/time: 2026-12-24 18:30\nParty size: 4\nUse the link in your confirmation email to view status.\nIf you did not make this request, please ignore this email.`);
+        assert.equal(Object.hasOwn(body, 'HtmlBody'), false);
+      }
       await assertAccepted(initial);
     }
     assert.equal(seen.size, 4);
@@ -613,6 +620,129 @@ describe('Postmark 邮件队列真实 PostgreSQL 集成', { concurrency: false }
     assert.equal(await runMailBatch(pool, config, fake.fetcher), 'idle');
     assert.equal(fake.calls.length, 4);
     assert.deepEqual(await Promise.all(rows.map(row => outbox(row.id))), accepted);
+  });
+
+  test('确认邮件无 token 时用冻结快照渲染 HTML，无伪造 CTA、链接或追踪，不生成管理令牌', async () => {
+    const fixture = await reservationFixture();
+    const initial = await reservationOutbox(fixture, 'reservation_confirmed');
+    assert.equal(initial.sensitive_payload_ciphertext, null);
+    assert.deepEqual(initial.payload, fixture.payload);
+    await owner.query('UPDATE restaurants SET name=$1 WHERE id=$2', ['更名后的餐厅', fixture.rid]);
+    const fake = mockedFetch();
+    assert.equal(await runMailBatch(pool, config, fake.fetcher), 'accepted');
+    const expected = renderReservationConfirmedMail(fixture.payload, null);
+    const body = assertRequest(fake, initial, expected.subject, expected.text);
+    assert.equal(body.HtmlBody, expected.html);
+    assert.match(body.TextBody, /Date: Thursday, December 24, 2026\nTime: 6:30 PM\nGuests: 4\nReference: MAIL2026/);
+    assert.match(body.TextBody, /All times shown are local to the restaurant\./);
+    assert.match(body.TextBody, /private link in your original request email/);
+    assert.doesNotMatch(body.Subject + body.TextBody + body.HtmlBody, /更名后的餐厅|https?:\/\/|\/r\/|View reservation/);
+    assert.doesNotMatch(body.HtmlBody!, /<a\b|\b(?:href|src)\s*=|<img\b|<script\b|<form\b|tracking|pixel/i);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservation_access_tokens')).rows[0].n, 0);
+    const accepted = await assertAccepted(initial);
+    assert.equal(await runMailBatch(pool, config, fake.fetcher), 'idle');
+    assert.equal(fake.calls.length, 1);
+    assert.deepEqual(await outbox(initial.id), accepted);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservation_access_tokens')).rows[0].n, 0);
+  });
+
+  for (const validOrigin of [true, false]) {
+    test(`确认邮件已有真实 token，${validOrigin ? '经验证的站点 URL 在纯文本和 HTML 一致' : '未验证站点 origin 时省略 URL 和 CTA'}，不轮换或重发`, async () => {
+      const fixture = await reservationFixture(), token = secret();
+      await owner.query(`INSERT INTO reservation_access_tokens(id,restaurant_id,reservation_id,token_hash,expires_at)
+        VALUES($1,$2,$3,$4,now()+interval '120 days')`,
+      [id('rtk'), fixture.rid, fixture.reservationId, digest(config, token, 'reservation_manage')]);
+      const originalTokens = (await owner.query('SELECT * FROM reservation_access_tokens WHERE reservation_id=$1', [fixture.reservationId])).rows;
+      const read = await request('GET', `/public/reservations/${token}`);
+      assert.equal(read.statusCode, 200, read.body);
+      assert.equal(read.json().reservation.reference, fixture.payload.reference);
+      const initial = await reservationOutbox(fixture, 'reservation_confirmed', token);
+      assert.ok(initial.sensitive_payload_ciphertext);
+      assert.equal(JSON.stringify(initial.payload).includes(token), false);
+      const workerConfig: Config = validOrigin ? config
+        : { ...config, website: { ...config.website!, publicOrigin: config.appOrigin } };
+      const url = validOrigin ? new URL(`/r/${encodeURIComponent(token)}`, config.website!.publicOrigin) : null;
+      const fake = mockedFetch();
+      assert.equal(await runMailBatch(pool, workerConfig, fake.fetcher), 'accepted');
+      const expected = renderReservationConfirmedMail(fixture.payload, url);
+      const body = assertRequest(fake, initial, expected.subject, expected.text);
+      assert.equal(body.HtmlBody, expected.html);
+      if (url) {
+        assert.deepEqual(body.TextBody.match(/https?:\/\/\S+/g), [url.href]);
+        assert.deepEqual([...body.HtmlBody!.matchAll(/href="([^"]+)"/g)].map(match => match[1]), [url.href]);
+        assert.match(body.HtmlBody!, />View reservation<\/a>/);
+        assert.match(body.HtmlBody!, /rel="noopener noreferrer" referrerpolicy="no-referrer"/);
+        assert.equal(url.origin, config.website!.publicOrigin);
+        assert.equal(url.pathname, `/r/${token}`);
+        assert.equal(url.search, '');
+        assert.equal(url.hash, '');
+        assert.equal(url.username, '');
+        assert.equal(url.password, '');
+      } else {
+        assert.equal((body.TextBody + body.HtmlBody).includes(token), false);
+        assert.doesNotMatch(body.TextBody + body.HtmlBody, /https?:\/\/|\/r\/|View reservation/);
+        assert.doesNotMatch(body.HtmlBody!, /<a\b|\bhref\s*=/i);
+      }
+      assert.equal((body.TextBody + body.HtmlBody).includes(config.appOrigin), false);
+      assert.doesNotMatch(body.HtmlBody!, /<img\b|<script\b|<form\b|tracking|pixel/i);
+      const accepted = await assertAccepted(initial);
+      assert.equal(await runMailBatch(pool, workerConfig, fake.fetcher), 'idle');
+      assert.equal(fake.calls.length, 1);
+      assert.deepEqual(await outbox(initial.id), accepted);
+      assert.deepEqual((await owner.query('SELECT * FROM reservation_access_tokens WHERE reservation_id=$1', [fixture.reservationId])).rows, originalTokens);
+      assert.equal((await request('GET', `/public/reservations/${token}`)).statusCode, 200);
+    });
+  }
+
+  const invalidConfirmationPayloads: { name: string; patch: Record<string, unknown> }[] = [
+    { name: '缺失餐厅名称', patch: { restaurant_name: null } },
+    { name: '空白餐厅名称', patch: { restaurant_name: '   ' } },
+    { name: '餐厅名称含控制字符', patch: { restaurant_name: '餐厅\u0001私密内容' } },
+    { name: '非法参考号', patch: { reference: 'invalid-reference' } },
+    { name: '不存在的日期', patch: { local_date: '2026-02-30' } },
+    { name: '非法本地时间', patch: { local_time: '24:00' } },
+    { name: '人数为字符串', patch: { party_size: '4' } },
+    { name: '人数超出上限', patch: { party_size: 21 } },
+  ];
+  for (const scenario of invalidConfirmationPayloads) {
+    test(`确认邮件${scenario.name} 在发送前拒绝，仅保存安全错误码且后续批次不改变失败快照`, async () => {
+      const fixture = await reservationFixture();
+      const queuedRow = await reservationOutbox(fixture, 'reservation_confirmed');
+      const privateValue = `${serverToken} ${fixture.recipient} ${secret()}`;
+      await owner.query('UPDATE email_outbox SET payload=$1 WHERE id=$2',
+        [JSON.stringify({ ...fixture.payload, restaurant_name: privateValue, ...scenario.patch }), queuedRow.id]);
+      const initial = await outbox(queuedRow.id), fake = forbiddenFetch();
+      assert.equal(await runMailBatch(pool, config, fake.fetcher), 'failed');
+      assert.equal(fake.calls.length, 0);
+      const failed = await assertFailed(initial, 'INVALID_ENCRYPTED_PAYLOAD');
+      for (const value of [serverToken, fixture.recipient, privateValue, JSON.stringify(initial.payload)]) {
+        assert.equal(failed.last_error_code!.includes(value), false);
+      }
+      assert.equal(await runMailBatch(pool, config, fake.fetcher), 'idle');
+      assert.equal(fake.calls.length, 0);
+      assert.deepEqual(await outbox(initial.id), failed);
+      assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservation_access_tokens')).rows[0].n, 0);
+    });
+  }
+
+  test('旧确认邮件 failed 快照不修改或重发，新确认邮件仍可正常渲染并接受', async () => {
+    const legacy = await reservationOutbox(await reservationFixture(), 'reservation_confirmed');
+    await owner.query(`UPDATE email_outbox SET status='failed',attempt_count=1,
+      last_error_code='DELIVERY_UNKNOWN' WHERE id=$1`, [legacy.id]);
+    const legacyBefore = await outbox(legacy.id);
+    const fixture = await reservationFixture();
+    const initial = await reservationOutbox(fixture, 'reservation_confirmed');
+    const fake = mockedFetch();
+    assert.equal(await runMailBatch(pool, config, fake.fetcher), 'accepted');
+    const expected = renderReservationConfirmedMail(fixture.payload, null);
+    const body = assertRequest(fake, initial, expected.subject, expected.text);
+    assert.equal(body.HtmlBody, expected.html);
+    const accepted = await assertAccepted(initial);
+    assert.deepEqual(await outbox(legacy.id), legacyBefore);
+    assert.equal(await runMailBatch(pool, config, fake.fetcher), 'idle');
+    assert.equal(fake.calls.length, 1);
+    assert.deepEqual(await outbox(initial.id), accepted);
+    assert.deepEqual(await outbox(legacy.id), legacyBefore);
   });
 
   test('订位 received 密文正确绑定 outbox ID，生成独立站状态链接并在接受后清除', async () => {

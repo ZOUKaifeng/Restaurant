@@ -19,7 +19,7 @@ type ActionDraft = {
   action: Action; targetId: string; reference: string; revision: number; reason: string; reviewed: boolean;
 };
 type SettingsDraft = {
-  enabled: boolean; notice: string; privacy: string; basePrivacy: string | null; revision: number; reviewed: boolean;
+  enabled: boolean; notice: string; revision: number; reviewed: boolean;
 };
 type Attempt = Readonly<{
   kind: 'decision'; restaurantId: string; targetId: string; reference: string;
@@ -52,10 +52,7 @@ function reasonError(draft: ActionDraft): string | null {
 }
 function settingsDraftError(draft: SettingsDraft, settings: ReservationSettings): string | null {
   if (Array.from(draft.notice.trim()).length > 2000) return 'Use no more than 2,000 characters for the notice.';
-  if (Array.from(draft.privacy.trim()).length > 64) return 'Use no more than 64 characters for the privacy notice version.';
-  if (!draft.privacy.trim() && draft.basePrivacy !== null) return 'The privacy notice version cannot be cleared. Enter a version or discard your edits.';
   if (draft.enabled && !settings.timezone) return 'Set a timezone in restaurant details before enabling requests.';
-  if (draft.enabled && !draft.privacy.trim()) return 'A privacy notice version is required before enabling requests.';
   if (draft.enabled && !settings.intervals.some(interval => interval.accepts_requests)) return 'At least one opening-hours interval must accept requests.';
   return null;
 }
@@ -295,6 +292,15 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     if (!canRead() || propsRef.current.busy || writeFlight.current || attemptRef.current || actionRef.current ||
         !detailFresh.current || !current || !actionAllowed(current.status, action)) return;
     setMessage(null); setWriteError(null);
+    if (action === 'confirm') {
+      const next: Attempt = Object.freeze({
+        kind: 'decision', restaurantId: propsRef.current.restaurantId, targetId: current.id,
+        reference: current.reference, key: crypto.randomUUID(),
+        body: Object.freeze({ expected_revision: current.revision, decision: 'confirm' }),
+      });
+      putAttempt(next); void sendAttempt(next);
+      return;
+    }
     putAction({ action, targetId: current.id, reference: current.reference, revision: current.revision, reason: '', reviewed: false });
   }
   async function reviewAction() {
@@ -327,8 +333,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     const current = settingsRef.current;
     if (!canRead() || propsRef.current.busy || writeFlight.current || attemptRef.current || settingsDraftRef.current || !settingsFresh.current || !current) return;
     setWriteError(null); setMessage(null);
-    putSettingsDraft({ enabled: current.enabled, notice: current.notice ?? '', privacy: current.privacy_notice_version ?? '',
-      basePrivacy: current.privacy_notice_version, revision: current.restaurant_revision, reviewed: false });
+    putSettingsDraft({ enabled: current.enabled, notice: current.notice ?? '', revision: current.restaurant_revision, reviewed: false });
   }
   async function reviewSettings() {
     const draft = settingsDraftRef.current;
@@ -346,16 +351,14 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   function useSettingsRevision() {
     const draft = settingsDraftRef.current, current = settingsRef.current;
     if (!canRead() || propsRef.current.busy || writeFlight.current || attemptRef.current || !draft || !current || !settingsFresh.current) return;
-    putSettingsDraft({ ...draft, revision: current.restaurant_revision, basePrivacy: current.privacy_notice_version, reviewed: false });
+    putSettingsDraft({ ...draft, revision: current.restaurant_revision, reviewed: false });
     setWriteError(null); setMessage('Refreshed restaurant revision selected. Review your draft again before saving.');
   }
   function confirmSettings() {
     const draft = settingsDraftRef.current, current = settingsRef.current;
     if (!canRead() || propsRef.current.busy || !draft?.reviewed || !current || !settingsFresh.current || attemptRef.current || writeFlight.current ||
         draft.revision !== current.restaurant_revision || settingsDraftError(draft, current)) return;
-    const privacy = draft.privacy.trim();
-    const body = Object.freeze({ enabled: draft.enabled, notice: draft.notice.trim() || null, expected_revision: draft.revision,
-      ...(privacy && privacy !== draft.basePrivacy ? { privacy_notice_version: privacy } : {}) });
+    const body = Object.freeze({ enabled: draft.enabled, notice: draft.notice.trim() || null, expected_revision: draft.revision });
     const next: Attempt = Object.freeze({ kind: 'settings', restaurantId: propsRef.current.restaurantId, key: crypto.randomUUID(), body });
     putAttempt(next); void sendAttempt(next);
   }
@@ -516,7 +519,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
         {settingsLoading && <p className="rs-loading" role="status">Loading current settings…</p>}
         {settingsError && <p className="rs-error" role="alert">{settingsError}</p>}
         {settings && <><dl className="rs-settings-meta"><div><dt>Guest requests</dt><dd>{settings.enabled ? 'Enabled' : 'Disabled'}</dd></div><div><dt>Timezone</dt><dd>{settings.timezone ?? 'Not configured'}</dd></div>
-          <div><dt>Privacy notice version</dt><dd>{settings.privacy_notice_version ?? 'Not configured'}</dd></div><div><dt>Restaurant revision</dt><dd>{settings.restaurant_revision}</dd></div></dl>
+          <div><dt>Restaurant revision</dt><dd>{settings.restaurant_revision}</dd></div></dl>
           <section className="rs-note"><h4>Guest notice</h4><p>{settings.notice || 'No notice configured.'}</p></section>
           <details className="rs-hours"><summary>Opening-hours request availability</summary>
             {settings.intervals.length ? <ul>{settings.intervals.map((interval, index) => <li key={index}><span>{weekdays[interval.weekday - 1]} · {interval.opens_at_local}–{interval.closes_at_local}{interval.closes_day_offset ? ' (next day)' : ''}</span><span>{interval.accepts_requests ? 'Accepts requests' : 'Does not accept requests'}</span></li>)}</ul> : <p>No opening hours configured.</p>}
@@ -528,8 +531,6 @@ export default function ReservationsPage(props: ReservationsPageProps) {
           <label className="rs-checkbox"><input type="checkbox" checked={settingsDraft.enabled} disabled={editDisabled || settingsLoading || settingsDraft.reviewed} onChange={event => putSettingsDraft({ ...settingsDraft, enabled: event.target.checked, reviewed: false })} />Accept guest reservation requests</label>
           <label htmlFor={`${fieldId}-notice`}>Guest notice<textarea id={`${fieldId}-notice`} rows={4} value={settingsDraft.notice} disabled={editDisabled || settingsLoading || settingsDraft.reviewed} onChange={event => putSettingsDraft({ ...settingsDraft, notice: event.target.value, reviewed: false })} /></label>
           <p className="rs-muted">Up to 2,000 characters. Saving an empty notice removes it.</p>
-          <label htmlFor={`${fieldId}-privacy`}>Privacy notice version<input id={`${fieldId}-privacy`} type="text" value={settingsDraft.privacy} disabled={editDisabled || settingsLoading || settingsDraft.reviewed} onChange={event => putSettingsDraft({ ...settingsDraft, privacy: event.target.value, reviewed: false })} /></label>
-          <p className="rs-muted">Up to 64 characters. Required to enable requests. An existing version cannot be cleared here.</p>
           {settingsMismatch && <div className="rs-notice"><p>Your draft uses restaurant revision {settingsDraft.revision}; refreshed settings use {settings?.restaurant_revision}. Your edits have been kept.</p>
             <button className="rs-button" type="button" disabled={editDisabled || settingsLoading || settingsStale} onClick={useSettingsRevision}>Use refreshed revision, keep draft</button></div>}
           {settingsDraft.reviewed && <div className="rs-confirmation"><h4>Save these settings?</h4><p>Requests will be {settingsDraft.enabled ? 'enabled' : 'disabled'}. Restaurant revision {settingsDraft.revision} will be used.</p>
