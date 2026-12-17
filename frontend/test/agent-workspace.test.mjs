@@ -115,6 +115,14 @@ function snapshot({ profile = {}, intervals = [], draft = null, jobs = [], asset
     website: { agent: { id: null, revision: 0, messages: [], design_brief: '' }, versions: [], jobs: [], publication: { revision: 0, slug: null, url: null, published_version_id: null, deployment_mode: 'unconfigured' },
       model: 'website-model', model_configured: true, menu_recognition_enabled: true, menu: { revision: draft?.revision ?? 0, status: draft?.status ?? 'empty', item_count: draft?.data.categories.reduce((n, c) => n + c.items.length, 0) ?? 0 } } };
 }
+function snapshotWithPreview(options) {
+  const current = snapshot(options);
+  current.website.versions = [websiteVersion()];
+  return current;
+}
+async function refreshFromPreview(h) {
+  h.child('WebsitePanel').props.onRefreshState(); h.commit(); await h.settle();
+}
 function menuDraft(revision = 1) { return { revision, status: 'draft', data: menuData(), source_asset_ids: [], confirmed_at: null }; }
 function action(overrides = {}) { return { id: AID, action_index: 1, tool_name: 'update_restaurant_info', arguments: {}, status: 'pending', result: { needs_user_confirmation: true, expected_restaurant_revision: 7, expected_menu_revision: 0, changes: [{ field: 'name', before: 'Cedar', after: 'Maple' }] }, ...overrides }; }
 function turn(overrides = {}) { return { id: TID, restaurant_id: RID, requesting_user_id: UID, message: 'Please update my restaurant', asset_ids: [], image_consent: false, public_assets_confirmed: false,
@@ -277,6 +285,25 @@ test('初始明确名称仅聊天；输入、普通AI文字及无写入读取不
   state = conversation([turn({ status: 'succeeded', actions: [], reply: '<b>Only a reply</b>' })]); h.setProps({ active: false }); h.setProps({ active: true }); await h.settle();
   assert.equal(h.elements(n => n.type === 'aside').length, 0); assert.equal(writes().length, 0); assert.ok(h.text().includes('<b>Only a reply</b>'));
 });
+test('聊天底部不显示常驻结果检查或模型用量，只在读取失败时允许只读恢复', async () => {
+  const state = { ...conversation([turn({ status: 'succeeded', actions: [], reply: 'Saved candidate is ready.' })]),
+    usage: { calls: 2, known_calls: 1, unknown_calls: 1, total_tokens: 1234 } };
+  responses(() => snapshot(), () => state);
+  const read = responder;
+  let failReading = false;
+  responder = (url, options) => failReading && url.startsWith(`${BASE}/conversation?`)
+    ? json({ code: 'SERVICE_UNAVAILABLE' }, 503) : read(url, options);
+  const h = workspace(); await h.settle();
+  assert.ok(composer(h)); assert.match(h.text(), /Saved candidate is ready/);
+  assert.doesNotMatch(h.text(), /Check result|Recorded model usage|1234 known tokens/);
+  failReading = true;
+  h.setProps({ active: false }); h.setProps({ active: true }); await h.settle();
+  assert.ok(h.button('Check result'));
+  failReading = false;
+  h.click('Check result'); await h.settle();
+  assert.doesNotMatch(h.text(), /Check result|Recorded model usage/);
+  assert.equal(writes().length, 0);
+});
 test('已有真实网站但仅名称：默认Preview可切Info编辑名称，无网站时仍不展示右栏', async () => {
   const current = snapshot({ profile: { timezone: null } });
   current.website.versions = [{ id: `wsv_${'v'.repeat(24)}`, restaurant_id: RID, version_number: 1, summary: 'Saved draft', checksum: 'a'.repeat(64), asset_ids: [], created_at: DATE }];
@@ -296,18 +323,18 @@ test('已有真实网站但仅名称：默认Preview可切Info编辑名称，无
   assert.equal(empty.elements(n => n.type === 'aside').length, 0); assert.equal(empty.elements(n => typeof n.type === 'function' && n.type.name === 'AgentInfoPanel').length, 0);
 });
 test('既有非平凡Info保持开放：Agent已提交新名称同步干净子编辑器', async () => {
-  let current = snapshot({ profile: { description: 'Existing facts' } }), state = conversation([turn({ status: 'succeeded', actions: [] })]); responses(() => current, () => state);
+  let current = snapshot({ profile: { description: 'Existing facts' } }), state = conversation([turn({ status: 'running', actions: [] })]); responses(() => current, () => state);
   const parent = workspace(); await parent.settle(); const child = hooks('AgentInfoPanel.tsx', parent.child('AgentInfoPanel').props);
   current = snapshot({ profile: { name: 'Maple', description: 'Existing facts', revision: 8 } });
   state = conversation([turn({ status: 'succeeded', actions: [action({ status: 'succeeded', result: { changed_blocks: ['restaurant'], restaurant_revision: 8 } })] })], [{ sequence: '1', type: 'tool_succeeded', turn_id: TID, payload: { action_id: AID, tool_name: 'update_restaurant_info', changed_blocks: ['restaurant'] } }]);
-  parent.click('Check result'); await parent.settle(); child.setProps(parent.child('AgentInfoPanel').props); parent.commit();
+  assert.equal(runTimers(2000), 1); await parent.settle(); child.setProps(parent.child('AgentInfoPanel').props); parent.commit();
   assert.equal(child.input('agent-name').props.value, 'Maple'); assert.equal(parent.dirty.at(-1), false); assert.equal(child.button('Save details').props.disabled, true); assert.equal(writes().length, 0);
 });
 test('父子即时dirty：晚服务端版本不覆盖编辑，必须显式刷新确认后才采用', async () => {
-  let current = snapshot({ profile: { description: 'Existing facts' } }); responses(() => current, () => conversation([turn({ status: 'succeeded', actions: [] })]));
+  let current = snapshotWithPreview({ profile: { description: 'Existing facts' } }); responses(() => current, () => conversation([turn({ status: 'succeeded', actions: [] })]));
   const parent = workspace(); await parent.settle(); const child = hooks('AgentInfoPanel.tsx', parent.child('AgentInfoPanel').props);
   child.change('agent-name', 'Local name', false); parent.commit(); assert.equal(parent.dirty.at(-1), true);
-  current = snapshot({ profile: { name: 'Server name', description: 'Existing facts', revision: 8 } }); parent.click('Check result'); await parent.settle();
+  current = snapshotWithPreview({ profile: { name: 'Server name', description: 'Existing facts', revision: 8 } }); await refreshFromPreview(parent);
   child.commit(); child.setProps(parent.child('AgentInfoPanel').props);
   assert.equal(child.input('agent-name').props.value, 'Local name'); assert.equal(parent.child('AgentInfoPanel').props.stale, true);
   child.elements(n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} }); child.commit(); assert.equal(writes().length, 0);
@@ -792,7 +819,7 @@ test('恢复cancel预检缺失原turn不取消其他turn且保留可核查的原
   h.click('Retry original cancel'); await h.settle(); assert.equal(writes().length, 0); assert.equal(storage.size, 1); assert.equal(h.button('Retry original cancel').props.disabled, false);
 });
 for (const tool of ['save_menu_draft', 'confirm_menu']) test(`${tool}仍须核对当前精确菜单修订且勾选review，不因附件许可被绕过`, async () => {
-  let current = snapshot({ draft: menuDraft() });
+  let current = snapshotWithPreview({ draft: menuDraft() });
   const pendingAction = action({ tool_name: tool, arguments: tool === 'save_menu_draft' ? { data: menuData() } : {},
     result: { needs_user_confirmation: true, expected_restaurant_revision: 7, expected_menu_revision: 1 } });
   let state = conversation([turn({ actions: [pendingAction] })]);
@@ -803,10 +830,10 @@ for (const tool of ['save_menu_draft', 'confirm_menu']) test(`${tool}仍须核�
   const h = workspace(); await h.settle(); h.click('Review menu'); assert.equal(h.button('Confirm changes').props.disabled, true);
   const checkbox = () => h.elements(n => n.type === 'input' && n.props.type === 'checkbox')[0];
   checkbox().props.onChange({ target: { checked: true } }); h.commit(); assert.equal(h.button('Confirm changes').props.disabled, false); assert.equal(writes().length, 0);
-  current = snapshot({ draft: menuDraft(2) });
-  h.click('Check result'); await h.settle(); assert.equal(h.button('Confirm changes').props.disabled, true); assert.equal(checkbox().props.disabled, true);
+  current = snapshotWithPreview({ draft: menuDraft(2) });
+  await refreshFromPreview(h); assert.equal(h.button('Confirm changes').props.disabled, true); assert.equal(checkbox().props.disabled, true);
   state = conversation([turn({ actions: [{ ...pendingAction, result: { ...pendingAction.result, expected_menu_revision: 2 } }] })]);
-  h.click('Check result'); await h.settle(); assert.equal(h.button('Confirm changes').props.disabled, true, '已打开的审核不会复用勾选确认新的提案回执');
+  await refreshFromPreview(h); assert.equal(h.button('Confirm changes').props.disabled, true, '已打开的审核不会复用勾选确认新的提案回执');
   h.click('Keep reviewing'); h.click('Review menu');
   assert.equal(h.button('Confirm changes').props.disabled, true); checkbox().props.onChange({ target: { checked: true } }); h.commit(); h.click('Confirm changes'); await h.settle();
   assert.equal(writes().length, 1); assert.equal(turnPosts().length, 0); assert.equal(uploads().length, 0);
@@ -927,13 +954,13 @@ test('切换活动轮次取消旧连接，旧回调不串入新轮次', async ()
 });
 
 test('待审餐厅资料仍因真实餐厅修订变化而过期，旧勾选不能提交', async () => {
-  let current = snapshot({ draft: menuDraft() });
+  let current = snapshotWithPreview({ draft: menuDraft() });
   responses(() => current, () => conversation([turn()]));
   const h = workspace(); await h.settle(); h.click('Review changes');
   const checkbox = () => h.elements(n => n.type === 'input' && n.props.type === 'checkbox')[0];
   checkbox().props.onChange({ target: { checked: true } }); h.commit(); assert.equal(h.button('Confirm changes').props.disabled, false);
-  current = snapshot({ profile: { revision: 8 }, draft: menuDraft() });
-  h.click('Check result'); await h.settle();
+  current = snapshotWithPreview({ profile: { revision: 8 }, draft: menuDraft() });
+  await refreshFromPreview(h);
   assert.equal(h.button('Confirm changes').props.disabled, true); assert.equal(checkbox().props.disabled, true); assert.equal(writes().length, 0);
 });
 
