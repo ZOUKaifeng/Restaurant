@@ -210,14 +210,6 @@ export default function Dashboard({ user, locales, mode = 'restaurants', routePa
         {mode === 'restaurants' && <button type="button" className="primary-button" disabled={busy || loading || !list} onClick={() => choose('create')}>Create restaurant</button>}
       </div>}
     </header>}
-    {mode !== 'restaurants' && selected && !creating && <div className="operations-restaurant-selector">
-      <label htmlFor="operations-restaurant">Restaurant</label>
-      <select id="operations-restaurant" value={selected} disabled={busy || !active} onChange={event => choose(event.target.value)}>
-        {list?.items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-        {!list?.items.some(item => item.id === selected) && <option value={selected}>Selected restaurant</option>}
-      </select>
-      {list?.has_more && <span className="micro">Back to restaurants to load more.</span>}
-    </div>}
 
     {nextSelection && <section className="notice dashboard-switch-confirmation" aria-labelledby="switch-title">
       <h2 id="switch-title">Discard unsaved changes?</h2>

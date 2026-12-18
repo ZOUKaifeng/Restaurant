@@ -584,9 +584,85 @@ test('Attach直接打开原生JPG/PNG多选：无附件类型、弹窗、上传�
   attach(h, [imageFile()]); await h.settle();
   assert.equal(h.elements(n => n.type === 'input' && n.props.type === 'checkbox').length, 0);
   assert.doesNotMatch(h.text(), /Upload files|Attachment type|Website permissions|I authorize|I own or have permission|Without image consent|PDF/);
-  assert.match(h.text(), /room\.jpg · Pending/); assert.equal(writes().length, 0); assert.equal(storage.size, 0);
+  assert.match(h.text(), /room\.jpg/); assert.equal(writes().length, 0); assert.equal(storage.size, 0);
   assert.equal(h.elements(n => n.type === 'aside').length, 0); assert.equal(h.button('Send').props.disabled, false);
-  h.click('Remove'); assert.equal(h.button('Send').props.disabled, true);
+  h.click('×'); assert.equal(h.button('Send').props.disabled, true);
+});
+test('已有素材可在Attach里引用：不重复上传，历史ID作为本轮授权图片直接进入turn', async () => {
+  const saved = asset({ original_filename: 'dining-room.jpg' });
+  let state = conversation(); const current = snapshot({ assets: [saved] });
+  responses(() => current, () => state, (url, options) => {
+    assert.equal(url, `${BASE}/conversation/turns`);
+    const body = JSON.parse(options.body);
+    assert.deepEqual(body, { message: 'Read the attached images and help me set up my restaurant.', asset_ids: [ASSET], image_consent: true,
+      public_assets_confirmed: true, expected_restaurant_revision: 7, expected_menu_revision: 0 });
+    state = conversation([turn({ ...body, status: 'succeeded', actions: [] })]);
+    return json({ turn_id: TID, status: 'queued' }, 202);
+  });
+  const h = workspace(); await h.settle();
+  const input = h.elements(n => n.type === 'input' && n.props.type === 'file')[0]; let clicks = 0;
+  input.props.ref.current = { click() { clicks++; } };
+  assert.equal(h.elements(n => n.props.className === 'agent-saved-assets').length, 0);
+  h.click('Attach'); assert.equal(clicks, 0, '有已保存素材时先展示素材，不直接打开系统选择器');
+  assert.equal(h.elements(n => n.props.className === 'agent-saved-assets').length, 1);
+  assert.equal(h.elements(n => n.props.className === 'agent-saved-assets-head').length, 0, '面板不显示标题或说明');
+  assert.doesNotMatch(h.text(), /Photos and files|Uploaded|Pending/);
+  assert.ok(h.button('Choose from computer'));
+  const thumb = () => h.elements(n => n.type === 'button' && n.props['aria-label'] === 'Use dining-room.jpg')[0];
+  assert.ok(thumb()); assert.equal(thumb().props['aria-pressed'], false);
+  thumb().props.onClick(); h.commit();
+  assert.equal(thumb().props['aria-pressed'], true); assert.match(h.text(), /dining-room\.jpg/);
+  assert.equal(h.button('Send').props.disabled, false);
+  send(h); await h.settle();
+  assert.equal(uploads().length, 0, '引用已上传素材不产生新的上传写入'); assert.equal(turnPosts().length, 1);
+  assert.equal(h.elements(n => n.props.className === 'agent-attachments').length, 0);
+  assert.equal(h.elements(n => n.props.className === 'agent-saved-assets').length, 0, 'Send后面板收起');
+  h.click('Attach'); assert.equal(thumb().props['aria-pressed'], false, 'Send后待发送列表清空，缩略图回到未选中');
+  thumb().props.onClick(); h.commit(); assert.equal(thumb().props['aria-pressed'], true, '同一素材可再次引用');
+});
+test('已有素材时Choose from computer仍走原生选择器，空素材库Attach行为不变', async () => {
+  responses(() => snapshot({ assets: [asset()] }), () => conversation());
+  const h = workspace(); await h.settle();
+  const input = h.elements(n => n.type === 'input' && n.props.type === 'file')[0]; let clicks = 0;
+  input.props.ref.current = { click() { clicks++; } };
+  h.click('Attach'); h.click('Choose from computer'); assert.equal(clicks, 1);
+  assert.equal(h.elements(n => n.props.className === 'agent-saved-assets').length, 0);
+  responses(() => snapshot(), () => conversation()); const empty = workspace(); await empty.settle();
+  const emptyInput = empty.elements(n => n.type === 'input' && n.props.type === 'file')[0]; let emptyClicks = 0;
+  emptyInput.props.ref.current = { click() { emptyClicks++; } };
+  empty.click('Attach'); assert.equal(emptyClicks, 1); assert.equal(empty.elements(n => n.props.className === 'agent-saved-assets').length, 0);
+});
+test('Attach小面板：无标题与状态文案、选中态细黑边、文件名+×待发送、Esc/外部点击/Send关闭', async () => {
+  const saved = asset({ original_filename: 'dining-room.jpg' });
+  let state = conversation();
+  responses(() => snapshot({ assets: [saved] }), () => state, () => {
+    state = conversation([turn({ asset_ids: [ASSET], status: 'succeeded', actions: [] })]);
+    return json({ turn_id: TID, status: 'queued' }, 202);
+  });
+  const h = workspace(); await h.settle();
+  const panel = () => h.elements(n => n.props.className === 'agent-saved-assets');
+  const thumb = () => h.elements(n => n.type === 'button' && n.props['aria-label'] === 'Use dining-room.jpg')[0];
+  h.click('Attach'); assert.equal(panel().length, 1);
+  assert.equal(h.elements(n => n.props.className === 'agent-saved-assets-head').length, 0);
+  assert.doesNotMatch(h.text(), /Photos and files|Saved photos/);
+  assert.equal(h.button('Choose from computer').props.disabled, false);
+  assert.equal(h.elements(n => n.props.className === 'agent-chat agent-chat-empty agent-chat-picker-open').length, 1);
+  thumb().props.onClick(); h.commit();
+  assert.equal(thumb().props.className, 'agent-saved-asset selected');
+  assert.equal(h.elements(n => n.props.className === 'agent-attachment-name').map(content).join(''), 'dining-room.jpg');
+  assert.equal(h.button('×').props['aria-label'], 'Remove dining-room.jpg');
+  assert.doesNotMatch(h.text(), /Uploaded|Pending|Upload unconfirmed/);
+  document.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' })); h.commit();
+  assert.equal(panel().length, 0, 'Esc收起面板');
+  assert.equal(h.elements(n => n.props.className === 'agent-attachment-name').length, 1, '收起面板不移除待发送附件');
+  h.click('Attach'); assert.equal(panel().length, 1);
+  document.dispatchEvent(new Event('pointerdown')); h.commit();
+  assert.equal(panel().length, 0, '点面板外收起');
+  h.click('Attach'); assert.equal(panel().length, 1);
+  send(h); await h.settle();
+  assert.equal(panel().length, 0, 'Send成功收起面板');
+  assert.equal(h.elements(n => n.props.className === 'agent-attachments').length, 0);
+  assert.match(h.text(), /dining-room\.jpg/, 'Send后消息列出附件名留痕');
 });
 for (const method of ['picker', 'drop', 'paste']) test(`${method}图片仅选择不上传，图片单独Send使用中性消息及明确处理许可`, async () => {
   let current = snapshot(), state = conversation(); const file = imageFile('menu.png', 'image/png');
@@ -624,7 +700,7 @@ test('两张图片串行各上传一次，重复Send不重复写入，发送捕�
   assert.equal(messageInput(h).props.disabled, true); assert.equal(h.button('Sending…').props.disabled, true);
   firstReply.resolve(uploadResponse(first)); await h.settle(); assert.equal(uploads().length, 2); assert.equal(turnPosts().length, 0);
   assert.equal(uploads()[1].options.body, second); assert.notEqual(uploads()[0].options.headers.get('Idempotency-Key'), uploads()[1].options.headers.get('Idempotency-Key'));
-  assert.match(h.text(), /room\.jpg · Uploaded/); assert.equal(h.elements(n => n.type === 'aside').length, 0);
+  assert.match(h.text(), /room\.jpg/); assert.equal(h.elements(n => n.type === 'aside').length, 0);
   current = snapshot({ profile: { revision: 8 }, draft: menuDraft(2), assets: [uploaded(first), uploaded(second, secondId)] });
   secondReply.resolve(uploadResponse(second, secondId)); await h.settle();
   assert.equal(uploads().length, 2); assert.equal(turnPosts().length, 1); assert.equal(h.elements(n => n.props.className === 'agent-attachments').length, 0);
@@ -643,7 +719,7 @@ for (const failure of ['lost-response', 'timeout']) test(`未知上传${failure}
   const h = workspace(); await h.settle(); enterMessage(h, 'Original request'); attach(h, [file]); send(h); await h.settle();
   if (failure === 'timeout') { assert.equal(runTimers(90000), 1); await h.settle(); }
   assert.equal(uploads().length, 1); assert.equal(turnPosts().length, 0); assert.equal(storage.size, 0);
-  assert.match(h.text(), /Upload unconfirmed/); assert.equal(h.button('Send').props.disabled, false); assert.equal(messageInput(h).props.disabled, true);
+  assert.match(h.text(), /room\.jpg/); assert.doesNotMatch(h.text(), /Upload unconfirmed| · (Uploaded|Pending|Uploading…)/); assert.equal(h.button('Send').props.disabled, false); assert.equal(messageInput(h).props.disabled, true);
   const key = uploads()[0].options.headers.get('Idempotency-Key');
   current = snapshot({ profile: { revision: 8 }, draft: menuDraft(2) }); h.setProps({ active: false }); h.setProps({ active: true }); await h.settle();
   assert.equal(uploads().length, 1, '恢复和轮询只读，不自动重放上传'); fail = false; send(h); await h.settle();
@@ -665,10 +741,10 @@ for (const status of [403, 413, 422]) for (const recovery of ['text', 'new-file'
   });
   const h = workspace(); await h.settle(); enterMessage(h, 'Original request'); attach(h, [file]); send(h); await h.settle();
   assert.equal(turnPosts().length, 0); assert.equal(uploads().length, 1); assert.equal(storage.size, 0);
-  assert.match(h.text(), /room\.jpg · Pending/); assert.equal(messageInput(h).props.disabled, false);
-  assert.equal(h.button('Remove').props.disabled, false); assert.equal(h.button('Attach').props.disabled, false);
+  assert.match(h.text(), /room\.jpg/); assert.equal(messageInput(h).props.disabled, false);
+  assert.equal(h.button('×').props.disabled, false); assert.equal(h.button('Attach').props.disabled, false);
   const key = uploads()[0].options.headers.get('Idempotency-Key'); await h.settle(); assert.equal(uploads().length, 1);
-  if (recovery !== 'same-file') h.click('Remove');
+  if (recovery !== 'same-file') h.click('×');
   enterMessage(h, 'Edited after rejection'); if (recovery === 'new-file') attach(h, [replacement]);
   h.setProps({ active: false }); h.setProps({ active: true }); await h.settle();
   assert.equal(writes().length, 1, '编辑、移除、重新选择及读取不发起写请求'); fail = false; send(h); await h.settle();
@@ -679,8 +755,8 @@ for (const rejection of [{ status: 502, code: 'UPLOAD_REJECTED' }, { status: 409
   responses(() => snapshot(), () => conversation(), () => json({ code: rejection.code }, rejection.status));
   const h = workspace(); await h.settle(); const file = imageFile(); attach(h, [file]); send(h); await h.settle();
   assert.equal(turnPosts().length, 0); assert.equal(uploads().length, 1); assert.equal(h.button('Send').props.disabled, false);
-  assert.match(h.text(), /room\.jpg · Upload unconfirmed/); assert.equal(storage.size, 0); const key = uploads()[0].options.headers.get('Idempotency-Key');
-  assert.equal(messageInput(h).props.disabled, true); assert.equal(h.button('Remove').props.disabled, true); assert.equal(h.button('Attach').props.disabled, true);
+  assert.match(h.text(), /room\.jpg/); assert.equal(storage.size, 0); const key = uploads()[0].options.headers.get('Idempotency-Key');
+  assert.equal(messageInput(h).props.disabled, true); assert.equal(h.button('×').props.disabled, true); assert.equal(h.button('Attach').props.disabled, true);
   attach(h, [imageFile('not-selected.png', 'image/png')]); assert.doesNotMatch(h.text(), /not-selected/);
   await h.settle(); assert.equal(uploads().length, 1); send(h); await h.settle();
   assert.equal(turnPosts().length, 0); assert.equal(uploads().length, 2); assert.equal(uploads()[1].options.body, file); assert.equal(uploads()[1].options.headers.get('Idempotency-Key'), key);
@@ -698,8 +774,8 @@ test('第二张明确上传拒绝后手动Send：成功资产不重传，失败�
   });
   const h = workspace(); await h.settle(); attach(h, [first, second]); send(h); await h.settle();
   assert.equal(uploads().length, 2); assert.equal(turnPosts().length, 0); const secondKey = uploads()[1].options.headers.get('Idempotency-Key');
-  assert.match(h.text(), /room\.jpg · Uploaded/); assert.match(h.text(), /menu\.png · Pending/); assert.equal(messageInput(h).props.disabled, false);
-  assert.ok(h.elements(n => n.type === 'button' && content(n) === 'Remove').every(n => !n.props.disabled));
+  assert.match(h.text(), /room\.jpg/); assert.match(h.text(), /menu\.png/); assert.equal(messageInput(h).props.disabled, false);
+  assert.ok(h.elements(n => n.type === 'button' && content(n) === '×').every(n => !n.props.disabled));
   enterMessage(h, 'Edited request'); await h.settle(); assert.equal(uploads().length, 2);
   fail = false; send(h); await h.settle(); assert.equal(uploads().length, 3); assert.equal(turnPosts().length, 1);
   assert.equal(uploads().filter(call => call.options.body === first).length, 1); assert.equal(uploads()[2].options.body, second);
@@ -722,7 +798,7 @@ test('真实PNG字节伪装JPG被上传接口明确422拒绝：保留成功资�
   });
   const h = workspace(); await h.settle(); attach(h, [first, bad, later]); assert.equal(writes().length, 0); send(h); await h.settle();
   assert.equal(uploads().length, 2); assert.equal(turnPosts().length, 0); assert.equal(storage.size, 0);
-  assert.match(h.text(), /room\.jpg · Uploaded/); assert.match(h.text(), /bad\.jpg · Pending/); assert.match(h.text(), /later\.jpg · Pending/);
+  assert.match(h.text(), /room\.jpg/); assert.match(h.text(), /bad\.jpg/); assert.match(h.text(), /later\.jpg/);
   assert.equal(messageInput(h).props.disabled, false);
   for (const name of ['bad.jpg', 'later.jpg']) {
     const remove = h.elements(n => n.type === 'button' && n.props['aria-label'] === `Remove ${name}`)[0];
@@ -740,8 +816,8 @@ test('上传成功后的明确turn拒绝不清成功资产，编辑后新turn使
     state = conversation([turn({ ...body, status: 'succeeded', actions: [] })]); return json({ turn_id: TID, status: 'queued' }, 202);
   });
   const h = workspace(); await h.settle(); attach(h, [file]); send(h); await h.settle();
-  assert.equal(uploads().length, 1); assert.equal(turnPosts().length, 1); assert.equal(storage.size, 0); assert.match(h.text(), /room\.jpg · Uploaded/);
-  assert.equal(messageInput(h).props.disabled, false); assert.equal(h.button('Remove').props.disabled, false);
+  assert.equal(uploads().length, 1); assert.equal(turnPosts().length, 1); assert.equal(storage.size, 0); assert.match(h.text(), /room\.jpg/);
+  assert.equal(messageInput(h).props.disabled, false); assert.equal(h.button('×').props.disabled, false);
   const key = turnPosts()[0].options.headers.get('Idempotency-Key'); enterMessage(h, 'New turn after rejection'); await h.settle();
   assert.equal(turnPosts().length, 1); fail = false; send(h); await h.settle();
   assert.equal(uploads().length, 1); assert.equal(turnPosts().length, 2); assert.notEqual(turnPosts()[1].options.headers.get('Idempotency-Key'), key);
@@ -780,7 +856,7 @@ test('未知turn保留精确body和key，只手动核查后重发turn，已上�
   const h = workspace(); await h.settle(); enterMessage(h, 'Build my website'); attach(h, [file]); send(h); await h.settle();
   assert.equal(uploads().length, 1); assert.equal(turnPosts().length, 1); const original = turnPosts()[0], retained = JSON.parse(storage.get(`conversation-attempt:${RID}`));
   assert.equal(retained.key, original.options.headers.get('Idempotency-Key')); assert.deepEqual(retained.body, JSON.parse(original.options.body));
-  assert.match(h.text(), /room\.jpg · Uploaded/); assert.equal(h.button('Send').props.disabled, true);
+  assert.match(h.text(), /room\.jpg/); assert.equal(h.button('Send').props.disabled, true);
   await h.settle(); assert.equal(turnPosts().length, 1); current = snapshot({ profile: { revision: 8 }, draft: menuDraft(2), assets: [uploaded(file)] });
   fail = false; const before = calls.length; h.click('Retry original request'); await h.settle();
   assert.ok(calls[before].url.endsWith('/conversation?after=0')); assert.equal(uploads().length, 1); assert.equal(turnPosts().length, 2);

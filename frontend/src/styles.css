@@ -336,7 +336,7 @@ input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px;
 .restaurant-topbar button { background: transparent; border: 0; padding: 5px 0; min-height: 32px; color: #555; font-size: 12px; white-space: nowrap; }
 .restaurant-topbar button:disabled { opacity: .45; cursor: not-allowed; }
 .restaurant-topbar :focus-visible { outline: 2px solid #161616; outline-offset: 3px; }
-.management-body > main { width: 100%; max-width: 1360px; margin: 0 auto; padding: 48px clamp(24px, 3.3vw, 56px) 70px; flex: 1; }
+.management-body > main { width: 100%; max-width: 1360px; margin: 0 auto; padding: 14px clamp(24px, 3.3vw, 56px) 70px; flex: 1; }
 .management-body > main.restaurant-workspace-main { padding-top: 14px; padding-bottom: 40px; }
 .management-footer { padding: 20px 44px; border-top: 1px solid var(--line); color: #737373; font-size: 10px; display: flex; justify-content: space-between; gap: 18px; }
 .account-settings > .muted { margin-top: 15px; }

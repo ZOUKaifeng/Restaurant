@@ -1624,14 +1624,13 @@ test('Dashboard：dirty 切店须先确认，Keep editing 保留原选择，disc
   onlyResponse(restaurantList()); const h = dashboardHarness({ mode: 'reservations', routePath: '/app/reservations' });
   await h.settle(); openRestaurant(h);
   childComponent(h, 'ReservationsPage').props.onDirtyChange(true); h.commit();
-  h.change('operations-restaurant', SECOND_RID);
+  openRestaurant(h, SECOND_RID);
   assert.match(h.text(), /Discard unsaved changes/);
   assert.equal(childComponent(h, 'ReservationsPage').props.restaurantId, RID);
-  assert.equal(h.elements(node => node.type === 'select')[0].props.value, RID);
   h.click('Keep editing'); assert.equal(h.dirtyChanges.at(-1), true);
   assert.doesNotMatch(h.text(), /Discard unsaved changes/);
   assert.equal(childComponent(h, 'ReservationsPage').props.restaurantId, RID);
-  h.change('operations-restaurant', SECOND_RID); h.click('Discard and continue');
+  openRestaurant(h, SECOND_RID); h.click('Discard and continue');
   assert.equal(childComponent(h, 'ReservationsPage').props.restaurantId, SECOND_RID);
   assert.equal(childComponent(h, 'ReservationsPage').key, `reservations-${SECOND_RID}`);
   assert.equal(h.dirtyChanges.at(-1), false); assert.doesNotMatch(h.text(), /Discard unsaved changes/);

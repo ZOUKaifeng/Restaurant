@@ -99,7 +99,7 @@ function restoreAttempt(id: string): ConversationAttempt | null {
   } catch { /* 无效本地记录不会触发写请求。 */ }
   return null;
 }
-type Attachment = { file: File; attempt: AssetUploadAttempt | null; asset: Asset | null };
+type Attachment = { file: File | null; attempt: AssetUploadAttempt | null; asset: Asset | null };
 type PendingSend = { request: Extract<ConversationAttempt, { kind: 'turn' }>; attachments: Attachment[] };
 export default function AgentWorkspace({ id, active = true, busy, onBusyChange, onDirtyChange, onUpdated }: AgentWorkspaceProps) {
   const [snapshot, setSnapshot] = useState<AgentSnapshot | null>(null), [conversation, setConversation] = useState<ConversationState | null>(null);
@@ -107,7 +107,7 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
   const streamFlight = useRef<AbortController | null>(null), disabledStreams = useRef({ id, turns: new Set<string>() });
   const [legacyWebsiteJobs, setLegacyWebsiteJobs] = useState(() => new Map<string, LegacyWebsiteJob>());
   const legacyWebsiteJobsRef = useRef(legacyWebsiteJobs);
-  const [message, setMessage] = useState(''), [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [message, setMessage] = useState(''), [attachments, setAttachments] = useState<Attachment[]>([]), [savedPickerOpen, setSavedPickerOpen] = useState(false);
   const [attempt, setAttempt] = useState<ConversationAttempt | null>(() => restoreAttempt(id));
   const [pending, setPending] = useState(false), [uploading, setUploading] = useState(false), [error, setError] = useState<unknown>(null), [readError, setReadError] = useState<unknown>(null);
   const [reading, setReading] = useState(true), [expired, setExpired] = useState(false), [visible, setVisible] = useState(() => typeof document === 'undefined' || !document.hidden);
@@ -123,7 +123,7 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
   const context = useRef({ id, active, visible, expired }); context.current = { id, active, visible, expired };
   const callbacks = useRef({ onBusyChange, onDirtyChange, onUpdated }); callbacks.current = { onBusyChange, onDirtyChange, onUpdated };
   const readFlight = useRef<AbortController | null>(null), writeFlight = useRef<AbortController | null>(null), mounted = useRef(false), needsRefresh = useRef(new Set<string>());
-  const picker = useRef<HTMLInputElement>(null), bottom = useRef<HTMLDivElement>(null), initiallyLoaded = useRef(false), lastWebsite = useRef<string | null>(null);
+  const picker = useRef<HTMLInputElement>(null), composer = useRef<HTMLFormElement>(null), bottom = useRef<HTMLDivElement>(null), initiallyLoaded = useRef(false), lastWebsite = useRef<string | null>(null);
   const pendingSend = useRef<PendingSend | null>(null);
   const ownBusy = pending || uploading || manualBusy || websiteBusy;
   const locked = !active || !visible || expired || busy || ownBusy;
@@ -392,7 +392,7 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
           if (!current()) return;
           const item = sending.attachments[i];
           if (item.asset) continue;
-          const uploadAttempt = item.attempt ?? { file: item.file, kind: 'restaurant_photo' as const, rights: true, key: crypto.randomUUID() };
+          const uploadAttempt = item.attempt ?? { file: item.file!, kind: 'restaurant_photo' as const, rights: true, key: crypto.randomUUID() };
           sending.attachments = sending.attachments.map((entry, index) => index === i ? { ...entry, attempt: uploadAttempt } : entry);
           attachmentsRef.current = sending.attachments; setAttachments(sending.attachments);
           const result = await assetApi.upload(id, uploadAttempt, controller.signal);
@@ -420,7 +420,7 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
       if (request.kind === 'turn') {
         const accepted = await conversationClient.turn(id, request.body, request.key, controller.signal);
         if (!current()) return;
-        ackRef.current = accepted.turn_id; setAcknowledged(accepted.turn_id); keepAttempt(null); setMessage(''); attachmentsRef.current = []; setAttachments([]); pendingSend.current = null;
+        ackRef.current = accepted.turn_id; setAcknowledged(accepted.turn_id); keepAttempt(null); setMessage(''); attachmentsRef.current = []; setAttachments([]); setSavedPickerOpen(false); pendingSend.current = null;
       } else if (request.kind === 'confirm') {
         await conversationClient.confirm(id, request.turnId, request.body, controller.signal);
         if (!current()) return;
@@ -450,7 +450,7 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
     try {
       const files = pendingSend.current?.attachments ?? attachmentsRef.current;
       if (files.length > 8) throw new ApiError(422, 'ATTACHMENT_LIMIT');
-      files.forEach(item => assetFileMime(item.file, 'restaurant_photo'));
+      files.forEach(item => { if (item.file) assetFileMime(item.file, 'restaurant_photo'); });
       const sending = pendingSend.current ?? { attachments: files, request: { kind: 'turn' as const, restaurantId: id, key: crypto.randomUUID(), body: validateConversationInput({
         message: message.trim() ? message : 'Read the attached images and help me set up my restaurant.', asset_ids: [], image_consent: files.length > 0,
         public_assets_confirmed: true, expected_restaurant_revision: snapshot.restaurant.data.revision, expected_menu_revision: snapshot.menu.draft?.revision ?? 0,
@@ -475,9 +475,35 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
     || object(reviewCurrent.result)?.expected_restaurant_revision !== snapshot.restaurant.data.revision
     || (isMenuReview(reviewCurrent.tool_name) && object(reviewCurrent.result)?.expected_menu_revision !== (snapshot.menu.draft?.revision ?? 0));
   const attachmentLocked = locked || !!attempt || !!pendingSend.current;
+  const savedPhotos = (snapshot?.assets ?? []).filter(item => item.status === 'ready' && item.kind !== 'menu_source'
+    && (item.mime_type === 'image/jpeg' || item.mime_type === 'image/png') && !!item.rights_confirmed_at);
+  const pickerOpen = savedPickerOpen && savedPhotos.length > 0;
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setSavedPickerOpen(false); };
+    const outside = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && composer.current?.contains(target)) return;
+      setSavedPickerOpen(false);
+    };
+    document.addEventListener('keydown', escape); document.addEventListener('pointerdown', outside);
+    return () => { document.removeEventListener('keydown', escape); document.removeEventListener('pointerdown', outside); };
+  }, [pickerOpen]);
+  function useSavedAsset(item: Asset) {
+    if (attachmentLocked) return;
+    const selected = attachmentsRef.current.some(entry => entry.asset?.id === item.id);
+    const next = selected ? attachmentsRef.current.filter(entry => entry.asset?.id !== item.id)
+      : attachmentsRef.current.length >= 8 ? attachmentsRef.current
+        : [...attachmentsRef.current, { file: null, attempt: null, asset: item }];
+    attachmentsRef.current = next; setAttachments(next);
+  }
   if (expired) return <p role="alert">Session expired. Sign in again; no request will be replayed.</p>;
   return <section className={`agent-workspace${canShowRight && !collapsed ? ' agent-with-panel' : ''}`} aria-label="Restaurant agent workspace">
-    <div className={`agent-chat${conversation?.turns.length ? '' : ' agent-chat-empty'}`}>
+    {canShowRight && snapshot && <aside className="agent-right" hidden={collapsed} aria-label="Restaurant details and preview"><header className="agent-panel-header"><div role="group" aria-label="Panel view"><button type="button" aria-pressed={view === 'info'} onClick={() => setView('info')}>Info</button><button type="button" aria-pressed={view === 'preview'} disabled={!hasWebsite} onClick={() => setView('preview')}>Preview</button></div><button type="button" aria-label="Collapse panel" onClick={() => setCollapsed(true)}>Collapse</button></header>
+      {canShowRight && <div hidden={view !== 'info'}><AgentInfoPanel key={`${id}:${editorEpoch}`} snapshot={snapshot} active={active && visible && !expired} busy={pending || uploading || websiteBusy || !!attempt || !!activeTurn || hasJobs || (busy && !ownBusy)} stale={stale} onBusyChange={manualBusyChanged} onDirtyChange={manualDirtyChanged} onSaved={refreshSaved} onConflict={conflict} onRefresh={() => setDiscardPrompt(true)} /></div>}
+      {hasWebsite && <div hidden={view !== 'preview'}><WebsitePanel key={previewKey} compact managedState={panelWebsite} onRefreshState={checkResult} restaurant={snapshot.restaurant.data} active={active && visible && !expired} busy={pending || uploading || manualBusy || !!attempt || !!activeTurn || hasLegacyWebsiteJob || (busy && !ownBusy)} restaurantDirty={manualDirty || stale} onBusyChange={websiteBusyChanged} onJobsChange={() => {}} onDirtyChange={websiteDirtyChanged} onRestaurantConflict={conflict} /></div>}
+    </aside>}
+    <div className={`agent-chat${conversation?.turns.length ? '' : ' agent-chat-empty'}${pickerOpen ? ' agent-chat-picker-open' : ''}`}>
       {canShowRight && collapsed && <button type="button" className="agent-expand" onClick={() => setCollapsed(false)}>Open {view === 'preview' && hasWebsite ? 'Preview' : 'Info'}</button>}
       {!!conversation?.turns.length && <div className="agent-messages" role="log" aria-label="Conversation">
         {turnViews.map(({ turn, progress, menuStatus, jobStatus, receipt, websiteStatus, websiteMessage, legacyWebsite, replyPreview }) => <article className="agent-turn" key={turn.id}>
@@ -504,17 +530,16 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
         {acknowledged && <p className="agent-muted" role="status">Turn accepted. Reading its recorded status.</p>}
         {!reading && conversation && !conversation.model_configured && (conversation.turns.length > 0 || !!message.trim()) && <p className="agent-muted">AI is not configured. No simulated replies are available.</p>}
         {(backgroundMenuJobs.length > 0 || backgroundWebsiteJobs.length > 0) && <details className="agent-tool-progress"><summary>Background tools are working</summary>{backgroundMenuJobs.map(job => <p key={job.id}>Menu recognition · {job.status} · {job.id}</p>)}{backgroundWebsiteJobs.map(job => <p key={job.id}>Website generation · {job.status} · {job.id}</p>)}</details>}
-        <form className="agent-composer" onSubmit={send} onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { e.preventDefault(); selectFiles(Array.from(e.dataTransfer.files)); }}>
+        <form ref={composer} className="agent-composer" onSubmit={send} onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { e.preventDefault(); selectFiles(Array.from(e.dataTransfer.files)); }}>
           <textarea aria-label="Message your restaurant agent" rows={2} maxLength={8000} placeholder="Message your restaurant agent" value={attempt?.kind === 'turn' ? attempt.body.message : message} disabled={locked || !!attempt || !!pendingSend.current} onChange={e => setMessage(e.target.value)} onPaste={e => { const files = Array.from(e.clipboardData.files).filter(file => file.type.startsWith('image/')); if (files.length) { e.preventDefault(); selectFiles(files); } }} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
-          {attachments.length > 0 && <div className="agent-attachments"><ul>{attachments.map((item, index) => <li key={index}><span>{item.asset?.original_filename ?? item.file.name} · {item.asset ? 'Uploaded' : uploading && item.attempt ? 'Uploading…' : item.attempt ? 'Upload unconfirmed' : 'Pending'}</span><button type="button" disabled={attachmentLocked} aria-label={`Remove ${item.file.name}`} onClick={() => { const next = attachmentsRef.current.filter((_, i) => i !== index); attachmentsRef.current = next; setAttachments(next); }}>Remove</button></li>)}</ul></div>}
-          <div className="agent-composer-controls"><div className="agent-attach-controls"><input ref={picker} type="file" hidden multiple accept=".jpg,.jpeg,.png" onChange={e => { selectFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} /><button type="button" aria-label="Attach photos" disabled={attachmentLocked || attachments.length >= 8} onClick={() => picker.current?.click()}>Attach</button></div><button type="submit" className="agent-send" disabled={sendLocked || (!message.trim() && attachments.length === 0)}>{pending ? 'Sending…' : 'Send'}</button></div>
+          {attachments.length > 0 && <div className="agent-attachments"><ul>{attachments.map((item, index) => <li key={index}><span className="agent-attachment-name">{item.asset?.original_filename ?? item.file?.name ?? 'Saved file'}</span><button type="button" className="agent-attachment-remove" disabled={attachmentLocked} aria-label={`Remove ${item.asset?.original_filename ?? item.file?.name ?? 'file'}`} onClick={() => { const next = attachmentsRef.current.filter((_, i) => i !== index); attachmentsRef.current = next; setAttachments(next); }}>×</button></li>)}</ul></div>}
+          {pickerOpen && <div className="agent-saved-assets" aria-label="Saved photos">
+            <ul>{savedPhotos.slice(0, 8).map(item => { const selected = attachments.some(entry => entry.asset?.id === item.id); return <li key={item.id}><button type="button" className={`agent-saved-asset${selected ? ' selected' : ''}`} aria-pressed={selected} aria-label={`Use ${item.original_filename}`} disabled={attachmentLocked || (attachments.length >= 8 && !selected)} onClick={() => useSavedAsset(item)}><img src={item.content_url} alt="" /></button></li>; })}</ul>
+            <button type="button" className="agent-text-button" disabled={attachmentLocked || attachments.length >= 8} onClick={() => { setSavedPickerOpen(false); picker.current?.click(); }}>Choose from computer</button></div>}
+          <div className="agent-composer-controls"><div className="agent-attach-controls"><input ref={picker} type="file" hidden multiple accept=".jpg,.jpeg,.png" onChange={e => { selectFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} /><button type="button" aria-label="Attach photos" disabled={attachmentLocked || attachments.length >= 8} onClick={() => { if (savedPhotos.length) setSavedPickerOpen(value => !value); else picker.current?.click(); }}>Attach</button></div><button type="submit" className="agent-send" disabled={sendLocked || (!message.trim() && attachments.length === 0)}>{pending ? 'Sending…' : 'Send'}</button></div>
         </form>
       </div>
     </div>
-    {canShowRight && snapshot && <aside className="agent-right" hidden={collapsed} aria-label="Restaurant details and preview"><header className="agent-panel-header"><div role="group" aria-label="Right panel view"><button type="button" aria-pressed={view === 'info'} onClick={() => setView('info')}>Info</button><button type="button" aria-pressed={view === 'preview'} disabled={!hasWebsite} onClick={() => setView('preview')}>Preview</button></div><button type="button" aria-label="Collapse right panel" onClick={() => setCollapsed(true)}>Collapse</button></header>
-      {canShowRight && <div hidden={view !== 'info'}><AgentInfoPanel key={`${id}:${editorEpoch}`} snapshot={snapshot} active={active && visible && !expired} busy={pending || uploading || websiteBusy || !!attempt || !!activeTurn || hasJobs || (busy && !ownBusy)} stale={stale} onBusyChange={manualBusyChanged} onDirtyChange={manualDirtyChanged} onSaved={refreshSaved} onConflict={conflict} onRefresh={() => setDiscardPrompt(true)} /></div>}
-      {hasWebsite && <div hidden={view !== 'preview'}><WebsitePanel key={previewKey} compact managedState={panelWebsite} onRefreshState={checkResult} restaurant={snapshot.restaurant.data} active={active && visible && !expired} busy={pending || uploading || manualBusy || !!attempt || !!activeTurn || hasLegacyWebsiteJob || (busy && !ownBusy)} restaurantDirty={manualDirty || stale} onBusyChange={websiteBusyChanged} onJobsChange={() => {}} onDirtyChange={websiteDirtyChanged} onRestaurantConflict={conflict} /></div>}
-    </aside>}
     {reviewAction && <div className="agent-modal-backdrop"><section className="agent-modal" role="dialog" aria-modal="true" aria-label="Review agent changes"><h2>Review before confirming</h2><AgentConfirmationReview action={reviewAction.action} />{reviewAction.action.tool_name === 'confirm_menu' && snapshot?.menu.draft && <button type="button" onClick={() => { setView('info'); setCollapsed(false); setReviewAction(null); }}>Open saved menu</button>}{reviewStale && <p role="alert">This confirmation is no longer current. Check the saved result.</p>}<label className="agent-check"><input type="checkbox" checked={reviewed} disabled={locked || reviewStale} onChange={e => setReviewed(e.target.checked)} />I reviewed these exact changes{reviewAction.action.tool_name.includes('menu') ? ', including every dish, price, and warning' : ''}.</label><button type="button" disabled={locked || !!attempt || !reviewed || reviewStale} onClick={() => void execute({ kind: 'confirm', restaurantId: id, turnId: reviewAction.turnId, body: { action_id: reviewAction.action.id } })}>Confirm changes</button><button type="button" disabled={pending} onClick={() => setReviewAction(null)}>Keep reviewing</button></section></div>}
     {cancelTarget && <div className="agent-modal-backdrop"><section className="agent-modal" role="dialog" aria-modal="true" aria-label="Cancel this turn"><h2>Cancel this turn?</h2><p>Previously saved data is kept. Unfinished screenshot work stops. No new turn is started.</p><button type="button" disabled={locked || !!attempt} onClick={() => void execute({ kind: 'cancel', restaurantId: id, turnId: cancelTarget, body: {} })}>Confirm cancellation</button><button type="button" disabled={pending} onClick={() => setCancelTarget(null)}>Keep running</button></section></div>}
     {discardPrompt && <div className="agent-modal-backdrop"><section className="agent-modal" role="dialog" aria-modal="true" aria-label="Discard manual edits"><h2>Discard manual edits and reload?</h2><p>Unsaved Info edits will be replaced only after a validated read. Conversation requests are not replayed or discarded.</p><button type="button" disabled={locked || !!attempt || !!waitingTurn} onClick={() => { void refreshSaved().catch(caught => { if (mounted.current) setReadError(caught); }); }}>Discard and reload</button><button type="button" onClick={() => setDiscardPrompt(false)}>Keep editing</button></section></div>}

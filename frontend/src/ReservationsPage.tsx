@@ -459,9 +459,9 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   const filterChanged = filters.status !== (applied.status ?? '') || filters.from !== (applied.from ?? '') || filters.to !== (applied.to ?? '');
 
   return <section className="ops-page rs-page" aria-label="Reservations">
-    <header className="rs-header"><div><p className="rs-eyebrow">Guest requests</p><h1>Reservations</h1>
-      <p>Review requests, stay in touch, and make every decision deliberately.</p></div>
-      <button className="rs-button" type="button" disabled={readDisabled || listLoading} onClick={refreshList}>Refresh requests</button>
+    <header className="rs-header"><div><h1>Reservations</h1>
+      <p>Review requests and reply in one place. Every new request waits for your decision.</p></div>
+      <button className="rs-button rs-button-text" type="button" disabled={readDisabled || listLoading} onClick={refreshList}>Refresh requests</button>
     </header>
     {!active && <div className="rs-notice" role="status">This page is paused. Drafts and unverified requests remain in memory; no writes will be replayed. Unverified requests must be checked manually.</div>}
     {message && <p className="rs-notice" role="status">{message}</p>}
@@ -484,8 +484,8 @@ export default function ReservationsPage(props: ReservationsPageProps) {
       <div className="rs-section-heading"><label className="rs-checkbox"><input type="checkbox" checked={settings?.enabled ?? false}
         disabled={editDisabled || settingsLoading || settingsStale || !settings || !!enableBlocked} aria-describedby={`${fieldId}-availability`}
         onChange={event => toggleRequests(event.target.checked)} />Accept guest reservation requests</label>
-        <button className="rs-button" type="button" disabled={readDisabled || settingsLoading || !!attempt} onClick={() => { if (!attemptRef.current) void loadSettings(); }}>Refresh settings</button></div>
-      <p id={`${fieldId}-availability`} className="rs-muted" role="status">{settingsLoading ? 'Loading current settings…' : settingsStale ? 'Refresh settings before making a change.' : enableBlocked || (settings?.enabled ? 'Requests are enabled.' : 'Requests are disabled.')}</p>
+        <p id={`${fieldId}-availability`} className="rs-muted" role="status">{settingsLoading ? 'Loading current settings…' : settingsStale ? 'Refresh settings before making a change.' : enableBlocked || (settings?.enabled ? 'Requests are enabled.' : 'Requests are disabled.')}</p>
+        <button className="rs-button rs-button-text" type="button" disabled={readDisabled || settingsLoading || !!attempt} onClick={() => { if (!attemptRef.current) void loadSettings(); }}>Refresh settings</button></div>
       {settingsError && <p className="rs-error" role="alert">{settingsError}</p>}
     </section>
     <form className="rs-filters" onSubmit={event => { event.preventDefault(); applyFilters(); }}>
@@ -495,7 +495,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
       <label htmlFor={`${fieldId}-from`}>Requested date · from<input id={`${fieldId}-from`} type="date" value={filters.from} disabled={readDisabled} onChange={event => setFilters({ ...filters, from: event.target.value })} /></label>
       <label htmlFor={`${fieldId}-to`}>Requested date · to<input id={`${fieldId}-to`} type="date" value={filters.to} disabled={readDisabled} onChange={event => setFilters({ ...filters, to: event.target.value })} /></label>
       <button className="rs-button rs-button-primary" type="submit" disabled={readDisabled}>Apply filters</button>
-      <p className="rs-filter-help">Dates filter the stored local request date, not the date the request was created. Results are newest-created first.{filterChanged ? ' Changes are not applied yet.' : ''}</p>
+      <p className="rs-filter-help">Dates refer to the requested visit, not when the request was sent. Newest requests first.{filterChanged ? ' Changes are not applied yet.' : ''}</p>
       {filterError && <p className="rs-error" role="alert">{filterError}</p>}
     </form>
     <div className="rs-workspace">
