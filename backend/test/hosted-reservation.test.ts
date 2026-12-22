@@ -164,7 +164,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     assert.deepEqual((await owner.query('SELECT status,revision FROM reservations WHERE restaurant_id=$1', [fixture.rid])).rows,
       [{ status: 'pending', revision: 1 }]);
     const saved = await counts(fixture.rid);
-    assert.deepEqual(saved, { reservations: 1, events: 1, tokens: 1, mails: 1 });
+    assert.deepEqual(saved, { reservations: 1, events: 1, tokens: 1, mails: 2 });
     const replay = await submitForm(runtime, fixture, values, key);
     assert.equal(replay.statusCode, 200, replay.body);
     assertReferrerPolicy(replay, 'no-referrer');
@@ -203,7 +203,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     const replay = await submitForm(runtime, fixture, values, key);
     assert.equal(replay.statusCode, 200);
     assertReferrerPolicy(replay, 'no-referrer');
-    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 1 });
+    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 2 });
   });
 
   test('管理页与取消冲突 HTML 使用 origin；拒绝、无效令牌和取消重定向仍为 no-referrer', async () => {
@@ -248,7 +248,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     const repeated = await cancel(runtime.config.website!.publicOrigin, '2');
     assert.equal(repeated.statusCode, 303);
     assert.equal(repeated.headers['referrer-policy'], 'no-referrer');
-    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 2, tokens: 1, mails: 2 });
+    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 2, tokens: 1, mails: 3 });
     const missing = await siteGet(runtime, `/r/${'x'.repeat(43)}`);
     assert.equal(missing.statusCode, 404);
     assert.equal(missing.body, 'Reservation not found or link expired');
@@ -297,7 +297,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     assert.equal(rows.length, 2);
     for (const row of rows) assert.deepEqual(row, { source: 'website', website_version_id: fixture.vid, status: 'pending',
       revision: 1, timezone_snapshot: 'America/New_York', privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION });
-    assert.deepEqual(await counts(fixture.rid), { reservations: 2, events: 2, tokens: 2, mails: 2 });
+    assert.deepEqual(await counts(fixture.rid), { reservations: 2, events: 2, tokens: 2, mails: 4 });
     assert.deepEqual((await owner.query('SELECT DISTINCT status FROM email_outbox WHERE restaurant_id=$1', [fixture.rid])).rows,
       [{ status: 'queued' }]);
     assert.equal(json.headers['cache-control'], 'no-store');
@@ -342,7 +342,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     assert.equal(saved.row.privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
     await assert.rejects(owner.query('UPDATE reservations SET privacy_notice_version=$2 WHERE id=$1',
       [original.row.id, 'privacy-v2']), (error: unknown) => (error as { code?: string }).code === '23514');
-    assert.deepEqual(await counts(fixture.rid), { reservations: 2, events: 2, tokens: 2, mails: 2 });
+    assert.deepEqual(await counts(fixture.rid), { reservations: 2, events: 2, tokens: 2, mails: 4 });
   });
 
   test('空商家隐私列仍提供平台表单并接受正确版本，显式拒绝同意不能创建 JSON 预约', async () => {
@@ -362,7 +362,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     assert.equal((await submitJson(runtime, fixture)).statusCode, 201);
     assert.equal((await submitForm(runtime, fixture)).statusCode, 201);
     assert.equal((await owner.query('SELECT privacy_notice_version FROM restaurants WHERE id=$1', [fixture.rid])).rows[0].privacy_notice_version, null);
-    assert.deepEqual(await counts(fixture.rid), { reservations: 2, events: 2, tokens: 2, mails: 2 });
+    assert.deepEqual(await counts(fixture.rid), { reservations: 2, events: 2, tokens: 2, mails: 4 });
   });
 
   test('历史 DB 预约保留旧隐私快照，精确旧请求可幂等重放但不能创建新预约', async () => {
@@ -415,7 +415,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
       const conflict = await submitJson(runtime, fixture, input({ party_size: 3 }), key);
       assert.equal(conflict.statusCode, 409);
       assert.equal(conflict.json().code, 'IDEMPOTENCY_CONFLICT');
-      assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 1 });
+      assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 2 });
       assert.deepEqual((await owner.query('SELECT status,revision FROM reservations WHERE restaurant_id=$1', [fixture.rid])).rows,
         [{ status: 'pending', revision: 1 }]);
     } finally { await blocker.query('ROLLBACK'); blocker.release(); await Promise.allSettled(pending); }
@@ -464,7 +464,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
       assertReferrerPolicy(form, race.status === 201 ? 'no-referrer' : 'origin');
       if (race.code) assert.equal(json.json().code, race.code);
       const expected = race.status === 201 ? 2 : 0;
-      assert.deepEqual(await counts(fixture.rid), { reservations: expected, events: expected, tokens: expected, mails: expected });
+      assert.deepEqual(await counts(fixture.rid), { reservations: expected, events: expected, tokens: expected, mails: expected * 2 });
       if (race.status === 201) {
         assert.deepEqual((await owner.query('SELECT DISTINCT privacy_notice_version FROM reservations WHERE restaurant_id=$1', [fixture.rid])).rows,
           [{ privacy_notice_version: PLATFORM_RESERVATION_PRIVACY_VERSION }]);
@@ -540,7 +540,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     assert.equal((await siteGet(runtime, `/s/${fixture.slug}/reserve`)).statusCode, 404);
     const replay = await createReservation(pool, runtime.config, site, values, key, id('request'));
     assert.equal(replay.replay, true); assert.equal(replay.token, null);
-    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 1 });
+    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 2 });
     const read = await runtime.api.inject({ method: 'GET', url: `/api/v1/public/reservations/${token}`,
       headers: { origin: runtime.config.website!.publicOrigin } });
     assert.equal(read.statusCode, 200);
@@ -555,7 +555,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
     assert.equal(cancelledReplay.replay, true);
     assert.equal(cancelledReplay.reservation.status, 'cancelled');
     assert.equal(cancelledReplay.token, null);
-    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 2, tokens: 1, mails: 2 });
+    assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 2, tokens: 1, mails: 3 });
   });
 
   test('管理取消等待预约或令牌锁后重新检查令牌撤销与实际到期时间', async () => {
@@ -580,7 +580,7 @@ for (const mode of ['hosted', 'local'] as const) describe(`${mode} 预约真实 
         await blocker.query('COMMIT');
         assert.equal((await pending).statusCode, 404);
         assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1', [reservation.id])).rows[0].status, 'pending');
-        assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 1 });
+        assert.deepEqual(await counts(fixture.rid), { reservations: 1, events: 1, tokens: 1, mails: 2 });
       } finally { await blocker.query('ROLLBACK'); blocker.release(); if (pending) await Promise.allSettled([pending]); }
     }
   });

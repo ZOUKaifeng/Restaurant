@@ -39,7 +39,7 @@ export function hoursProblem(rows: OpeningInterval[]): string | null {
 export function AgentError({ error }: { error: unknown }) {
   if (!error) return null;
   const code = error instanceof ApiError && /^[A-Z0-9_]{1,150}$/.test(error.code) ? error.code : 'REQUEST_UNCONFIRMED';
-  return <p className="agent-error" role="alert">{error instanceof ApiError && error.status === 401 ? 'Session expired. Sign in again.' : 'Could not confirm the result. Check the latest saved data before continuing.'} <code>{code}</code></p>;
+  return <div className="agent-error" role="alert">{error instanceof ApiError && error.status === 401 ? 'Session expired. Sign in again.' : 'Could not confirm the result. Check the latest saved data before continuing.'} <details><summary>Diagnostic details</summary><code>{code}</code></details></div>;
 }
 function record(value: unknown): Record<string, unknown> | null { return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null; }
 function proposalMenu(action?: ConversationActionView): MenuData | null {
@@ -189,6 +189,14 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
     void run(async signal => { const next = await api.updateHours(restaurant.id, { intervals: rows }, baseline.hours.etag); if (mounted.current && !signal.aborted) setRows(structuredClone(next.data.intervals)); });
   }
   function changeMenu(next: MenuData) { menuRef.current = next; reportDirty(undefined, undefined, next); setMenu(next); setReviewed(false); }
+  function saveAll() {
+    if (locked || implicitClear || (hoursDirty && (problem || !draft.timezone)) || (menuDirty && menuDataProblem(menu))) return;
+    void run(signal => api.saveContent(restaurant.id, {
+      ...(profileDirty ? { restaurant_patch: patch } : {}),
+      ...(hoursDirty ? { opening_hours: rows } : {}),
+      ...(menuDirty ? { menu_data: menu, expected_menu_revision: baseline.menu.draft?.revision ?? 0 } : {}),
+    }, baseline.restaurant.etag, signal));
+  }
   return <section className="agent-info" aria-label="Saved restaurant information">
     {(stale || baselineStale) && <div className="agent-notice"><p>Saved data changed or a write needs checking. Your edits are retained.</p><button type="button" disabled={busy || pending || !active} onClick={onRefresh}>Discard and reload…</button></div>}
     <AgentError error={error} />
@@ -202,7 +210,7 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
       <button type="submit" disabled={!profileDirty || hoursDirty || menuDirty || implicitClear}>Save details</button>
     </fieldset></form></details>
     <details><summary>Opening hours · {snapshot.hours.data.timezone ?? 'Time zone not set'}</summary><form onSubmit={saveHours}><fieldset disabled={locked}>
-      <p>Use the restaurant’s IANA time zone. Unlisted days are closed.</p>
+      <p>Use the restaurant’s time zone. Guests can request a table during these opening hours; unlisted days are closed.</p>
       {rows.map((row, index) => <div className="agent-hour" key={index}>
         <label>Day<select value={row.weekday} onChange={e => changeRows(rows.map((r, i) => i === index ? { ...r, weekday: Number(e.target.value) } : r))}>{weekdays.map((day, i) => <option value={i + 1} key={day}>{day}</option>)}</select></label>
         <label>Opens<input type="time" required value={row.opens_at_local} onChange={e => changeRows(rows.map((r, i) => i === index ? { ...r, opens_at_local: e.target.value } : r))} /></label>
@@ -227,6 +235,6 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
       <button type="button" disabled={!reviewed || menuDirty || profileDirty || hoursDirty || snapshot.menu.draft?.status !== 'draft'} onClick={() => void run(signal => menuApi.confirm(restaurant.id, { expected_revision: baseline.menu.draft!.revision, confirmed: true }, signal))}>Confirm saved menu</button>
     </fieldset></details>
     <details onToggle={e => setAssetsOpen(e.currentTarget.open)}><summary>Photos and files</summary>{assetsOpen && <AssetsPanel compact active={active} restaurantId={restaurant.id} busy={locked} onBusyChange={onBusyChange} onDirtyChange={changeAssetsDirty} />}</details>
-    {(profileDirty || hoursDirty || menuDirty) && <div className="agent-notice"><p>Unsaved edits. Save one section at a time.</p><button type="button" disabled={busy || pending || !active} onClick={discard}>Discard manual edits</button></div>}
+    {(profileDirty || hoursDirty || menuDirty) && <div className="agent-notice agent-save-bar"><p>Unsaved changes. Save everything together; your website stays unchanged until you update its preview and publish.</p><button type="button" className="agent-send" disabled={locked || implicitClear || (hoursDirty && (!!problem || !draft.timezone)) || (menuDirty && !!menuDataProblem(menu))} onClick={saveAll}>{pending ? 'Saving…' : 'Save all changes'}</button><button type="button" disabled={busy || pending || !active} onClick={discard}>Discard manual edits</button></div>}
   </section>;
 }

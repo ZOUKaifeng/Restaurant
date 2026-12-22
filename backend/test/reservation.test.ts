@@ -228,6 +228,7 @@ test('平台隐私默认值：空旧列可开启，旧客户端字段仍校验�
   assert.equal(read.statusCode, 200, read.body);
   assert.equal(read.json().privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);
   await addHours(rid);
+  await owner.query('UPDATE restaurants SET reservation_enabled=false WHERE id=$1', [rid]);
   const noTimezone = await request('PATCH', `/restaurants/${rid}/reservations/settings`, operator,
     { enabled: true, expected_revision: 1 });
   assert.equal(noTimezone.statusCode, 422);
@@ -289,7 +290,7 @@ test('公开提交：营业时间、隐私版本、幂等与来源限制', async
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_events WHERE restaurant_id=$1`, [rid])).rows[0].n, 1);
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM reservation_access_tokens WHERE restaurant_id=$1`, [rid])).rows[0].n, 1);
   const outbox = (await owner.query(`SELECT template_key,payload,sensitive_payload_ciphertext,status FROM email_outbox
-    WHERE restaurant_id=$1`, [rid])).rows;
+    WHERE restaurant_id=$1 AND template_key='reservation_received'`, [rid])).rows;
   assert.equal(outbox.length, 1);
   assert.equal(outbox[0].template_key, 'reservation_received');
   assert.equal(outbox[0].status, 'queued');
@@ -488,7 +489,7 @@ test('商家处理：确认幂等、审计、跨店隔离与邮箱通知', async
   assert.equal(audits.rowCount, 1);
   assert.equal(audits.rows[0].action, 'reservation_decided');
   const mails = (await owner.query(`SELECT template_key,payload,sensitive_payload_ciphertext FROM email_outbox
-    WHERE restaurant_id=$1 ORDER BY created_at`, [rid])).rows;
+    WHERE restaurant_id=$1 AND template_key<>'reservation_owner_received' ORDER BY created_at`, [rid])).rows;
   assert.deepEqual(mails.map(row => row.template_key), ['reservation_received', 'reservation_confirmed']);
   // 状态通知复用顾客原管理链接，不再轮换令牌；SMTP未配置时不会让顾客失去查看入口。
   assert.equal(mails[1].sensitive_payload_ciphertext, null);
@@ -543,7 +544,7 @@ test('仅提供电话的顾客可无理由确认，同 key 重放不重复事件
   assert.deepEqual((await owner.query(`SELECT * FROM reservation_events
     WHERE reservation_id=$1 ORDER BY reservation_revision`, [reservation.id])).rows, events);
   assert.equal((await owner.query(`SELECT count(*)::int AS n FROM email_outbox
-    WHERE reservation_id=$1`, [reservation.id])).rows[0].n, 0);
+    WHERE reservation_id=$1 AND template_key<>'reservation_owner_received'`, [reservation.id])).rows[0].n, 0);
   assert.deepEqual((await owner.query('SELECT * FROM reservation_access_tokens WHERE reservation_id=$1', [reservation.id])).rows, originalTokens);
   const audits = (await owner.query(`SELECT action FROM audit_logs
     WHERE restaurant_id=$1 AND entity_id=$2`, [rid, reservation.id])).rows;
@@ -570,4 +571,65 @@ test('夏令时不存在/重复时间与原始事实不可改写', async () => {
   await assert.rejects(owner.query('DELETE FROM reservations WHERE id=$1', [row.id]));
   const version = await owner.query(`SELECT revision FROM reservations WHERE id=$1`, [row.id]);
   assert.equal(version.rows[0].revision, 1);
+});
+
+test('内部备注仅商家可写：重放、冲突、跨店隔离且不向顾客泄露', async () => {
+  const operator = await actor(`notes-${randomUUID()}@example.com`);
+  const outsider = await actor(`notes-other-${randomUUID()}@example.com`);
+  const store = await shop(operator, 'Notes Shop');
+  const created = await submit(store.slug, booking(store.slug));
+  const row = (await owner.query('SELECT id,revision FROM reservations WHERE restaurant_id=$1', [store.rid])).rows[0];
+  const path = `/restaurants/${store.rid}/reservations/${row.id}/note`;
+  const key = id('note');
+  const payload = { expected_revision: row.revision, note: 'Private team note' };
+  assert.equal((await request('PATCH', path, outsider, payload, { 'idempotency-key': key })).statusCode, 404);
+  const saved = await request('PATCH', path, operator, payload, { 'idempotency-key': key });
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal(saved.json().revision, row.revision + 1);
+  assert.equal((await request('PATCH', path, operator, payload, { 'idempotency-key': key })).statusCode, 200);
+  assert.equal((await request('PATCH', path, operator, { ...payload, note: 'Different' }, { 'idempotency-key': key })).statusCode, 409);
+  assert.equal((await request('PATCH', path, operator, payload, { 'idempotency-key': id('stale') })).statusCode, 409);
+  const events = (await owner.query("SELECT changes FROM reservation_events WHERE reservation_id=$1 AND event_type='details_updated'", [row.id])).rows;
+  assert.deepEqual(events, [{ changes: { internal_note_updated: true } }]);
+  const mails = (await owner.query('SELECT payload FROM email_outbox WHERE reservation_id=$1', [row.id])).rows;
+  assert.ok(!JSON.stringify(mails).includes('Private team note'));
+  assert.ok(!created.response.body.includes('Private team note'));
+  const cleared = await request('PATCH', path, operator, { expected_revision: row.revision + 1, note: '' }, { 'idempotency-key': id('clear') });
+  assert.equal(cleared.statusCode, 200, cleared.body);
+  assert.equal(cleared.json().note, null);
+});
+
+test('电话申请也通知已验证店主，精确重放不重复提醒且无顾客敏感信息', async () => {
+  const operator = await actor(`notify-${randomUUID()}@example.com`);
+  const store = await shop(operator, 'Owner Notifications');
+  const payload = booking(store.slug, { guest_email: null, note: 'Sensitive guest note' });
+  const first = await submit(store.slug, payload);
+  assert.equal(first.response.statusCode, 201, first.response.body);
+  await submit(store.slug, payload, first.key);
+  const mails = (await owner.query("SELECT recipient_email_normalized,payload,sensitive_payload_ciphertext FROM email_outbox WHERE restaurant_id=$1 AND template_key='reservation_owner_received'", [store.rid])).rows;
+  assert.equal(mails.length, 1);
+  assert.equal(mails[0].recipient_email_normalized, operator.email);
+  assert.equal(mails[0].sensitive_payload_ciphertext, null);
+  assert.deepEqual(Object.keys(mails[0].payload).sort(), ['version','reference','local_date','local_time','party_size','restaurant_name'].sort());
+});
+
+test('多区块保存原子提交：菜单版本冲突回滚资料与时段，成功保留菜单未确认状态', async () => {
+  const operator = await actor(`content-${randomUUID()}@example.com`);
+  const outsider = await actor(`content-other-${randomUUID()}@example.com`);
+  const rid = await createRestaurant(operator, 'Atomic original');
+  const initial = await request('GET', `/restaurants/${rid}`, operator);
+  const path = `/restaurants/${rid}/content`;
+  const data = { categories: [{ name: 'Main', items: [{ name: 'Soup', description: null, price_text: '$9', review_note: null }] }], warnings: [] };
+  const payload = { restaurant_patch: { name: 'Atomic saved', timezone: 'UTC' }, opening_hours: [{ weekday: 1, opens_at_local: '09:00', closes_at_local: '18:00', closes_day_offset: 0, accepts_requests: true, sort_order: 0 }], menu_data: data, expected_menu_revision: 99 };
+  const headers = { 'if-match': String(initial.headers.etag) };
+  assert.equal((await request('PATCH', path, outsider, payload, headers)).statusCode, 404);
+  const conflict = await request('PATCH', path, operator, payload, headers);
+  assert.equal(conflict.statusCode, 409, conflict.body);
+  assert.equal((await request('GET', `/restaurants/${rid}`, operator)).json().name, 'Atomic original');
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM opening_hours WHERE restaurant_id=$1', [rid])).rows[0].n, 0);
+  const saved = await request('PATCH', path, operator, { ...payload, expected_menu_revision: 0 }, headers);
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal(saved.json().name, 'Atomic saved');
+  assert.equal((await owner.query('SELECT status FROM menu_drafts WHERE restaurant_id=$1', [rid])).rows[0].status, 'draft');
+  assert.equal((await request('PATCH', path, operator, { restaurant_patch: { name: 'Stale overwrite' } }, headers)).statusCode, 412);
 });

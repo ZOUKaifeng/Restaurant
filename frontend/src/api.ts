@@ -221,6 +221,9 @@ export const api = {
     method: 'POST', body, csrf: true, session: true, headers: { 'Idempotency-Key': key },
   })),
   restaurant: async (id: string, signal?: AbortSignal) => restaurantResponse(await request<Restaurant>(restaurantPath(id), { session: true, signal }), id),
+  saveContent: async (id: string, body: { restaurant_patch?: RestaurantPatchInput; opening_hours?: OpeningHoursInput['intervals']; menu_data?: unknown; expected_menu_revision?: number }, etag: string, signal?: AbortSignal) => restaurantResponse(await request<Restaurant>(`${restaurantPath(id)}/content`, {
+    method: 'PATCH', body, headers: { 'If-Match': etag }, csrf: true, session: true, signal,
+  }), id),
   updateRestaurant: async (id: string, body: RestaurantPatchInput, etag: string) => restaurantResponse(await request<Restaurant>(restaurantPath(id), {
     method: 'PATCH', body, csrf: true, session: true, headers: { 'If-Match': etag },
   }), id),

@@ -280,7 +280,7 @@ test('Info干净采用后首次人工保存提交新强ETag和用户修改，而
 });
 test('初始明确名称仅聊天；输入、普通AI文字及无写入读取不能展开Info', async () => {
   const current = snapshot({ profile: { name: 'Explicit name' } }); let state = conversation(); responses(() => current, () => state);
-  const h = workspace(); await h.settle(); assert.equal(h.elements(n => n.type === 'aside').length, 0); assert.match(h.text(), /Share your restaurant name/);
+  const h = workspace(); await h.settle(); assert.equal(h.elements(n => n.type === 'aside').length, 0); assert.match(h.text(), /Start with your menu/);
   h.elements(n => n.type === 'textarea')[0].props.onChange({ target: { value: 'Please help' } }); h.commit(); assert.equal(h.elements(n => n.type === 'aside').length, 0);
   state = conversation([turn({ status: 'succeeded', actions: [], reply: '<b>Only a reply</b>' })]); h.setProps({ active: false }); h.setProps({ active: true }); await h.settle();
   assert.equal(h.elements(n => n.type === 'aside').length, 0); assert.equal(writes().length, 0); assert.ok(h.text().includes('<b>Only a reply</b>'));
@@ -473,7 +473,7 @@ test('截图建站同轮等待：入队只显示进度，真实候选出现后�
   let state = conversation([turn({ ...attachment, actions: [] })]);
   responses(() => current, () => state); const h = workspace(); await h.settle();
   const poll = async () => { assert.equal(runTimers(2000), 1); await h.settle(); };
-  assert.deepEqual(turnProgress(h), ['Reading screenshots…']); h.click('Collapse');
+  assert.deepEqual(turnProgress(h), ['Reading screenshots…']); h.click('Back to chat');
   state = conversation([turn({ ...attachment, actions: [websiteAction()] })]);
   await poll(); assert.deepEqual(turnProgress(h), ['Building website…']); assert.deepEqual(replies(h), []);
   assert.equal(h.child('WebsitePanel').key, old.id); assert.ok(h.button('Open Preview'));
@@ -1054,4 +1054,36 @@ test('最终网站发布仍由真实WebsitePanel保护：待确认菜单阻塞�
 test('待确认改名只显示必要review，未写入前不能伪造持久资料或Info', async () => {
   const current = snapshot(); responses(() => current, () => conversation([turn()])); const h = workspace(); await h.settle(); assert.equal(h.elements(n => n.type === 'aside').length, 0);
   h.click('Review changes'); assert.equal(h.elements(n => n.props.role === 'dialog').length, 1); assert.equal(h.button('Confirm changes').props.disabled, true); assert.equal(h.elements(n => n.type === 'aside').length, 0); assert.equal(writes().length, 0);
+});
+
+
+test('Info 同时修改资料和时段仍可原子保存，失败保留两份草稿', async () => {
+  const old = { weekday: 1, opens_at_local: '10:00', closes_at_local: '20:00', closes_day_offset: 0, accepts_requests: true, sort_order: 0 };
+  const initial = snapshot({ intervals: [old] }), h = info(initial);
+  h.change('agent-description', 'New description');
+  h.elements(n => n.type === 'input' && n.props.type === 'time')[0].props.onChange({ target: { value: '11:00' } }); h.commit();
+  assert.equal(h.button('Save details').props.disabled, true);
+  assert.equal(h.button('Save hours').props.disabled, true);
+  assert.equal(h.button('Save all changes').props.disabled, false);
+  responder = (url, options) => {
+    assert.equal(url, `${BASE}/content`); assert.equal(options.method, 'PATCH');
+    assert.equal(options.headers.get('If-Match'), initial.restaurant.etag);
+    assert.deepEqual(JSON.parse(options.body), { restaurant_patch: { description: 'New description' }, opening_hours: [{ ...old, opens_at_local: '11:00' }] });
+    return json({ code: 'REVISION_CONFLICT', message: 'Changed', details: [] }, 412);
+  };
+  h.click('Save all changes'); await h.settle();
+  assert.equal(writes().length, 1); assert.equal(h.conflicts.length, 1);
+  assert.equal(h.input('agent-description').props.value, 'New description');
+  assert.equal(h.elements(n => n.type === 'input' && n.props.type === 'time')[0].props.value, '11:00');
+});
+
+test('内容更新选中新候选后，后台同步不重挂预览面板', async () => {
+  const old = websiteVersion({ id: `wsv_${'o'.repeat(24)}` }), candidate = websiteVersion({ version_number: 2 });
+  const current = snapshot(); current.website.versions = [old];
+  responses(() => current, () => conversation()); const h = workspace(); await h.settle();
+  const key = h.child('WebsitePanel').key;
+  h.child('WebsitePanel').props.onContentVersionSelected(candidate.id);
+  current.website.versions = [candidate, old];
+  h.child('WebsitePanel').props.onContentSaved(); h.commit(); await h.settle();
+  assert.equal(h.child('WebsitePanel').key, key);
 });

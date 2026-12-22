@@ -261,7 +261,7 @@ test('正式Pricing公开路由不等待me，Billing路由在会话未确认前�
   window.location.pathname = '/account/billing'; assert.equal(routing.readRoute().page, 'billing');
   const App = load('App.tsx').default;
   const publicHtml = renderToStaticMarkup(React.createElement(App, { initialRoute: { page: 'pricing', path: '/pricing', token: null } }));
-  assert.match(publicHtml, /A plan for your next chapter/); assert.doesNotMatch(publicHtml, /Checking your account session/);
+  assert.match(publicHtml, /Explore Table Folk during testing/); assert.doesNotMatch(publicHtml, /Checking your account session/);
   assert.match(publicHtml, /href="\/pricing"/);
   const privateHtml = renderToStaticMarkup(React.createElement(App, { initialRoute: { page: 'billing', path: '/account/billing', token: null } }));
   assert.match(privateHtml, /Checking your account session/);

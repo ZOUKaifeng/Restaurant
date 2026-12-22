@@ -14,7 +14,7 @@ export interface MerchantReservationView extends PublicReservationView {
   decided_at: string | null; decided_by_user_id: string | null; updated_at: string;
 }
 export interface ReservationEvent {
-  event_type: 'created' | 'confirmed' | 'declined' | 'cancelled';
+  event_type: 'created' | 'confirmed' | 'declined' | 'cancelled' | 'details_updated';
   actor_type: ReservationActor; from_status: ReservationStatus | null; to_status: ReservationStatus;
   reservation_revision: number; created_at: string;
 }
@@ -31,6 +31,7 @@ export interface ReservationSettings {
 export interface ReservationDecisionInput {
   decision: 'confirm' | 'decline'; expected_revision: number; reason?: string;
 }
+export interface ReservationNoteInput { expected_revision: number; note: string }
 export interface ReservationCancelInput { expected_revision: number; reason?: string }
 export interface ReservationSettingsInput {
   enabled: boolean; notice: string | null; privacy_notice_version?: string; expected_revision: number;
@@ -147,10 +148,10 @@ function readDetail(value: unknown, expectedId: string): ReservationDetail {
   const events = data.events.map((value): ReservationEvent => {
     const event = object(value);
     const eventType = string(event.event_type, 20);
-    if (!['created', 'confirmed', 'declined', 'cancelled'].includes(eventType)) throw responseInvalid();
+    if (!['created', 'confirmed', 'declined', 'cancelled', 'details_updated'].includes(eventType)) throw responseInvalid();
     const from = event.from_status === null ? null : status(event.from_status);
     const to = status(event.to_status);
-    if ((eventType === 'created' && (from !== null || to !== 'pending')) ||
+    if ((eventType === 'details_updated' && (!from || from !== to)) || (eventType === 'created' && (from !== null || to !== 'pending')) ||
         ((eventType === 'confirmed' || eventType === 'declined') && (from !== 'pending' || to !== eventType)) ||
         (eventType === 'cancelled' && ((!from || !['pending', 'confirmed'].includes(from)) || to !== 'cancelled'))) throw responseInvalid();
     return { event_type: eventType as ReservationEvent['event_type'], actor_type: actor(event.actor_type),
@@ -252,6 +253,12 @@ export const reservationsClient = {
     const result = readReservation(data, reservationId);
     if (result.revision <= input.expected_revision) throw responseInvalid();
     return result;
+  },
+  async updateNote(restaurantId: string, reservationId: string, input: ReservationNoteInput, key: string, signal?: AbortSignal): Promise<void> {
+    expectedRevision(input.expected_revision);
+    if (typeof input.note !== 'string' || Array.from(input.note.trim()).length > 1000) throw inputInvalid();
+    const { data } = await merchantRequest<{ note: string | null; revision: number }>(`${recordPath(restaurantId, reservationId)}/note`, { method: 'PATCH', ...writeOptions(input, key, signal) });
+    if (!data || !Number.isSafeInteger(data.revision) || data.revision < input.expected_revision || (data.note !== null && typeof data.note !== 'string')) throw responseInvalid();
   },
   async cancel(restaurantId: string, reservationId: string, input: ReservationCancelInput, key: string, signal?: AbortSignal): Promise<MerchantReservationView> {
     const path = recordPath(restaurantId, reservationId);

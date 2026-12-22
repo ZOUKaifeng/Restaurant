@@ -96,7 +96,7 @@ test('homepage hero keeps only its headline, introduction, actions and device il
     for (const child of node.childNodes || []) { const result = byClass(child, name); if (result) return result; }
   }
   const copy = byClass(tree, 'tf-hero-copy');
-  assert.deepEqual(copy.childNodes.filter(node => node.tagName).map(node => node.tagName), ['h1', 'p', 'div']);
+  assert.deepEqual(copy.childNodes.filter(node => node.tagName).map(node => node.tagName), ['p', 'h1', 'p', 'div']);
   const hero = byClass(tree, 'tf-hero');
   assert.equal(hero.childNodes.filter(node => node.tagName).length, 2);
   const visual = byClass(tree, 'tf-hero-visual');

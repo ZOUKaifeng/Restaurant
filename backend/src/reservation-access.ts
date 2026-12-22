@@ -176,7 +176,7 @@ export function merchantView(row: ReservationRecord, restaurantName: string, tim
   };
 }
 export async function insertEvent(db: Database, input: {
-  restaurantId: string; reservationId: string; eventType: 'created' | 'confirmed' | 'declined' | 'cancelled';
+  restaurantId: string; reservationId: string; eventType: 'created' | 'confirmed' | 'declined' | 'cancelled' | 'details_updated';
   actorType: ReservationActor; actorUserId: string | null; fromStatus: ReservationStatus | null;
   toStatus: ReservationStatus; revision: number; requestId: string; fingerprint: string; changes?: Record<string, unknown>;
 }): Promise<void> {
@@ -206,6 +206,23 @@ export async function queueReservationMail(db: PoolClient, config: Config, reser
   [outboxId, reservation.restaurant_id, template, reservation.guest_email, reservation.guest_email_normalized,
     digest(config, reservation.guest_email_normalized, 'email'), reservation.id, JSON.stringify(payload),
     token ? encryptAction(config, outboxId, token) : null, `${template}:${reservation.id}:${reservation.revision}`]);
+}
+export async function queueOwnerReservationMail(db: PoolClient, config: Config, reservation: ReservationRecord, restaurantName: string): Promise<void> {
+  const owners = await db.query<{ email: string; email_normalized: string }>(`SELECT u.email,u.email_normalized
+    FROM restaurant_members m JOIN users u ON u.id=m.user_id
+    WHERE m.restaurant_id=$1 AND m.role='owner' AND m.status='active'
+      AND u.status='active' AND u.email_verified_at IS NOT NULL`, [reservation.restaurant_id]);
+  for (const owner of owners.rows) {
+    const payload = { version: 1, reference: reservation.public_reference, local_date: reservation.local_date,
+      local_time: reservation.local_time, party_size: reservation.party_size, restaurant_name: restaurantName };
+    await db.query(`INSERT INTO email_outbox(id,restaurant_id,category,template_key,template_version,recipient_email,
+      recipient_email_normalized,recipient_email_key,email_key_version,reservation_id,payload,
+      sensitive_payload_expires_at,dedupe_key)
+      VALUES($1,$2,'transactional','reservation_owner_received','v1',$3,$4,$5,1,$6,$7,now()+interval '1 day',$8)
+      ON CONFLICT(dedupe_key) DO NOTHING`, [id('mail'), reservation.restaurant_id, owner.email,
+      owner.email_normalized, digest(config, owner.email_normalized, 'email'), reservation.id, JSON.stringify(payload),
+      `reservation_owner_received:${reservation.id}:${digest(config, owner.email_normalized, 'email')}`]);
+  }
 }
 export async function reservationAudit(db: Database, userId: string, rid: string, action: string,
   reservationId: string, requestId: string): Promise<void> {
@@ -311,6 +328,7 @@ export async function createReservation(pool: Pool, config: Config, site: Public
       actorType: 'guest', actorUserId: null, fromStatus: null, toStatus: 'pending', revision: 1,
       requestId, fingerprint, changes: { party_size: input.party_size, local_date: input.local_date, local_time: input.local_time } });
     await queueReservationMail(db, config, inserted, 'reservation_received', token, current.restaurant_name);
+    await queueOwnerReservationMail(db, config, inserted, current.restaurant_name);
     return { reservation: inserted, token, replay: false };
   });
 }

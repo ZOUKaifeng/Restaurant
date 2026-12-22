@@ -58,10 +58,10 @@ export function WebsiteContentReviewPanel({ review }: { review: WebsiteContentRe
     <WebsiteDifferences differences={review.differences} />
   </section>;
 }
-export default function WebsiteWorkbench({ restaurantId, active, busy, restaurantDirty, selectedId, previewVersion, refreshToken, design, preview, status, publication,
+export default function WebsiteWorkbench({ restaurantId, active, busy, restaurantDirty, selectedId, previewVersion, refreshToken, design, preview, status, publication, contentOnly = false,
   onPreview, onReport, onSaved, onContentReview, onDirtyChange, onBusyChange }: {
   restaurantId: string; active: boolean; busy: boolean; restaurantDirty: boolean; selectedId: string | null; previewVersion?: { id: string; version_number: number }; refreshToken: string;
-  design: ReactNode; preview: ReactNode; status: ReactNode; publication: ReactNode;
+  design: ReactNode; preview: ReactNode; status: ReactNode; publication: ReactNode; contentOnly?: boolean;
   onPreview: (version: WebsiteContentVersion) => void; onReport: (report: WebsiteWorkbenchReport | null) => void;
   onSaved?: (content: WebsiteEditableContent) => void | Promise<void>; onContentReview?: (review: WebsiteContentReview | null) => void;
   onDirtyChange: (value: boolean) => void; onBusyChange: (value: boolean) => void;
@@ -69,8 +69,8 @@ export default function WebsiteWorkbench({ restaurantId, active, busy, restauran
   const [report, setReport] = useState<WebsiteWorkbenchReport | null>(null);
   const [baseline, setBaseline] = useState<WebsiteWorkbenchReport | null>(null);
   const [draft, setDraft] = useState<WebsiteContentDraft | null>(null);
-  const [editor, setEditor] = useState<'content' | 'design'>('design');
-  const [mobile, setMobile] = useState<'editor' | 'preview'>('preview');
+  const [editor, setEditor] = useState<'content' | 'design'>(contentOnly ? 'content' : 'design');
+  const [mobile, setMobile] = useState<'editor' | 'preview'>(contentOnly ? 'editor' : 'preview');
   const [history, setHistory] = useState(false);
   const [versions, setVersions] = useState<WebsiteContentVersion[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -145,7 +145,7 @@ export default function WebsiteWorkbench({ restaurantId, active, busy, restauran
       }
       if (!dirtyRef.current) { setBaseline(next); setDraft(contentDraft(next.content)); setReview(false); }
       if (!initialized.current) {
-        initialized.current = true; setEditor(next.latest_version ? 'content' : 'design');
+        initialized.current = true; setEditor(contentOnly || next.latest_version ? 'content' : 'design');
         if (!next.latest_version) setMobile('editor');
         if (next.editing_version) callbacks.current.onPreview(next.editing_version);
       }
@@ -229,7 +229,7 @@ export default function WebsiteWorkbench({ restaurantId, active, busy, restauran
   const publicUrl = report ? safePublicationUrl(report.publication.url, report.publication.slug, report.publication.deployment_mode) : null;
   const shownVersion = previewVersion ?? null;
   if (expired) return <p role="alert">Session expired. Sign in again.</p>;
-  return <section className="website-workbench" hidden={!active} aria-label="Website workbench">
+  return <section className={`website-workbench${contentOnly ? ' wb-content-only' : ''}`} hidden={!active} aria-label="Website workbench">
     <header className="wb-header"><div><p className="wb-label">Website</p><h2>{shownVersion ? `Preview · v${shownVersion.version_number}${shownVersion.id === report?.publication.published_version_id ? ' · Published' : ' · Saved, not published'}` : selectedId ? 'Loading saved preview' : 'Create your website'}</h2><p className="wb-small">{report?.published_version ? `Published · v${report.published_version.version_number}` : 'Not published'}{publicUrl && report?.publication.deployment_mode === 'hosted' && <span> · Public link ready</span>}{shownVersion && <span> · Preview ID: {shownVersion.id}</span>}</p></div>
       <div className="wb-actions">{publicUrl && <a href={publicUrl} target="_blank" rel="noopener noreferrer">{report?.publication.deployment_mode === 'local' ? 'Local test ↗' : 'Open website'}</a>}{report?.published_version && <button type="button" disabled={readPending || saving || !!attempt || dirty} onClick={() => callbacks.current.onPreview(report.published_version!)}>Published</button>}<button type="button" disabled={!active || historyPending} onClick={() => { if (history) setHistory(false); else void loadHistory(); }}>History</button><button type="button" disabled={readPending || saving} onClick={() => setReload(v => v + 1)}>Check result</button></div>
     </header>

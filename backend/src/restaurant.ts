@@ -6,7 +6,8 @@ import { audit, id, transaction, type Database } from './db.js';
 import { ApiError, invalid } from './errors.js';
 import { equal, lockAuthenticated, requireSession, requireWrite } from './security.js';
 import { contract, input, validateParameter, validTimezone, type Input } from './validation.js';
-import { applyRestaurantContent, normalizeOpeningHours, type RestaurantContentRow } from './restaurant-content.js';
+import { applyRestaurantContent, normalizeOpeningHours, requireContentIdle, type RestaurantContentRow } from './restaurant-content.js';
+import { applyMenuDraft } from './menu-content.js';
 
 const fields = Object.keys(contract.components.schemas.RestaurantCreateInput.properties) as string[];
 const select = `SELECT r.*,r.created_at::text AS cursor_created_at,m.role,
@@ -69,6 +70,27 @@ function readCursor(config: Config, token: string, userId: string, limit: number
   } catch { throw new ApiError(400); }
 }
 export function registerRestaurants(app: FastifyInstance, pool: Pool, config: Config): void {
+  app.patch('/api/v1/restaurants/:restaurantId/content', async (request, reply) => {
+    const session = (await requireWrite(pool, config, request))!;
+    const rid = restaurantId(request);
+    const body = input('RestaurantContentInput', request.body);
+    const row = await transaction(pool, async db => {
+      await lockAuthenticated(db, config, session);
+      const current = await owned(db, session.user.id, rid, true);
+      match(request, current);
+      await requireContentIdle(db, rid);
+      if (body.restaurant_patch !== undefined || body.opening_hours !== undefined) {
+        await applyRestaurantContent(db, rid, current as RestaurantContentRow, {
+          ...(body.restaurant_patch !== undefined ? { patch: input('RestaurantPatchInput', body.restaurant_patch) } : {}),
+          ...(body.opening_hours !== undefined ? { intervals: normalizeOpeningHours(body.opening_hours) } : {}),
+        }, request.id, session.user.id);
+      }
+      if (body.menu_data !== undefined) await applyMenuDraft(db, rid, body.menu_data,
+        body.expected_menu_revision as number, { actorId: session.user.id, requestId: request.id });
+      return owned(db, session.user.id, rid);
+    });
+    return reply.header('ETag', etag(row)).send(view(row));
+  });
   app.get('/api/v1/restaurants', async request => {
     const session = await requireSession(pool, config, request);
     const query = request.query as Record<string, unknown>;

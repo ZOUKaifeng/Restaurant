@@ -242,7 +242,7 @@ function waitForPoll(signal: AbortSignal): Promise<void> {
   });
 }
 
-export default function WebsitePanel({ restaurant, active, busy, restaurantDirty, onBusyChange, onJobsChange, onDirtyChange, onRestaurantConflict, onContentSaved, onContentDirtyChange, compact = false, managedState, onRefreshState }: {
+export default function WebsitePanel({ restaurant, active, busy, restaurantDirty, onBusyChange, onJobsChange, onDirtyChange, onRestaurantConflict, onContentSaved, onContentVersionSelected, onContentDirtyChange, compact = false, managedState, onRefreshState }: {
   restaurant: Restaurant;
   active: boolean;
   busy: boolean;
@@ -251,6 +251,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   onJobsChange: (busy: boolean) => void;
   onDirtyChange: (dirty: boolean) => void;
   onRestaurantConflict: () => void;
+  onContentVersionSelected?: (id: string) => void;
   onContentSaved?: (content: WebsiteEditableContent) => void | Promise<void>;
   onContentDirtyChange?: (value: boolean) => void;
   compact?: boolean;
@@ -944,7 +945,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   </>;
   const previewPanel = <>
     {previewPending && <p role="status">Loading the saved preview…</p>}<ErrorMessage error={previewError} readOnly />
-    {preview ? <section className="website-preview"><div className="row-heading"><h3>Preview v{preview.versionNumber}{preview.versionId === state?.publication.published_version_id ? " · Published" : " · Saved, not published"}</h3><div role="group" aria-label="Preview size"><button type="button" aria-pressed={viewport === "desktop"} onClick={() => setViewport("desktop")}>Desktop</button><button type="button" aria-pressed={viewport === "mobile"} onClick={() => setViewport("mobile")}>Mobile</button></div></div><p className="wb-small">Isolated saved preview. Scripts, forms, same-origin access and network connections are disabled.</p>
+    {preview ? <section className="website-preview"><div className="row-heading"><h3>Preview v{preview.versionNumber}{preview.versionId === state?.publication.published_version_id ? " · Published" : " · Saved, not published"}</h3><div role="group" aria-label="Preview size"><button type="button" aria-pressed={viewport === "desktop"} onClick={() => setViewport("desktop")}>Desktop</button><button type="button" aria-pressed={viewport === "mobile"} onClick={() => setViewport("mobile")}>Mobile</button></div></div><p className="wb-small">Saved preview. Changes appear on your public website only after publishing.</p>
       <div className={`website-preview-frame ${viewport}`}><iframe key={preview.versionId} src={preview.documentUrl} sandbox="allow-popups allow-popups-to-escape-sandbox allow-downloads" referrerPolicy="no-referrer" title={`Website preview: ${restaurant.name}`} /></div>
       <a href={preview.fullUrl} target="_blank" rel="noopener noreferrer">Open full preview</a>
       {preview.reducedImages > 0 && <p className="wb-small">{preview.reducedImages} images could not fit in the isolated preview. Open the full preview or download originals.</p>}
@@ -980,16 +981,21 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   if (expired) return <p role="alert">Session expired. Sign in again; original requests will not be replayed.</p>;
   if (compact) return <section className="agent-website" aria-label="Saved website preview">
     <header className="agent-website-header"><button type="button" disabled={!active || historyPending} aria-expanded={historyOpen} onClick={() => { setHistoryOpen(value => !value); if (!historyOpen) void readHistory(); }}>History</button>
-      {publicUrl ? <a href={publicUrl} target="_blank" rel="noopener noreferrer">Open website</a> : preview && <a href={preview.fullUrl} target="_blank" rel="noopener noreferrer">Open website preview</a>}
+      {publicUrl ? <><button type="button" disabled={!active} onClick={() => { void (navigator.clipboard ? navigator.clipboard.writeText(publicUrl) : Promise.reject(new Error('Clipboard unavailable'))).then(() => setNote('Website address copied.'), () => setNote('Copy was unavailable. Open the website and copy its address from your browser.')); }}>Copy website link</button><a href={publicUrl} target="_blank" rel="noopener noreferrer">Open website</a></> : preview && <a href={preview.fullUrl} target="_blank" rel="noopener noreferrer">Open website preview</a>}
     </header>
     {historyOpen && <section aria-label="Website history"><ErrorMessage error={historyError} readOnly /><ul className="agent-website-history">{historyVersions.map(version => <li key={version.id}><button type="button" disabled={!active || inputLocked} aria-pressed={selectedId === version.id} onClick={() => { selectVersion(version); setHistoryOpen(false); }}>Preview v{version.version_number} · {version.summary}</button></li>)}</ul>{historyCursor && <button type="button" disabled={historyPending || !active} onClick={() => void readHistory(true)}>More versions</button>}</section>}
     <ErrorMessage error={loadError} readOnly /><ErrorMessage error={error} submissionUnknown={!!attempt && isWebsiteWriteUncertain(error)} /><ErrorMessage error={cancelError} cancellation />
     {note && <p role="status" className="agent-muted">{note}</p>}
     {attempt && !pending && <div className="agent-notice"><p>Original publication request retained. Its target and review cannot be changed by selecting another preview.</p><button type="button" disabled={!active || busy} onClick={() => void run(attempt, true)}>Check / Retry original request</button><button type="button" disabled={discardDisabled} onClick={discardDraft}>Discard local request</button></div>}
     {jobsActive && <details className="agent-tool-progress"><summary>Website generation is working</summary>{activeJobs.map(job => <p key={job.id}>{job.kind} · {job.status} · {job.id}</p>)}</details>}
-    {previewPanel}{publicationPanel}
+    <details className="agent-content-editor"><summary>Update content · keep this design</summary><p>Use saved restaurant details or edit below. Save a new preview without AI, then review and publish.</p>
+      <WebsiteWorkbench contentOnly restaurantId={restaurant.id} active={active} busy={busy || pending !== null || !!attempt || reviewPending} restaurantDirty={restaurantDirty} selectedId={selectedId} previewVersion={preview ? { id: preview.versionId, version_number: preview.versionNumber } : undefined}
+        refreshToken={`${restaurant.revision}:${state?.menu.revision ?? 0}:${state?.publication.revision ?? 0}:${jobsActive}:${reload}`} design={null} preview={null} status={null} publication={null}
+        onPreview={version => { onContentVersionSelected?.(version.id); selectVersion(version); }} onReport={reportChanged} onSaved={onContentSaved} onContentReview={contentReviewChanged} onDirtyChange={contentChanged} onBusyChange={contentRequestChanged} />
+    </details>
+    {previewPanel}{contentReviewRef.current && contentReviewRef.current.version_id === preview?.versionId && <WebsiteContentReviewPanel review={contentReviewRef.current} />}{publicationPanel}
   </section>;
   return <WebsiteWorkbench restaurantId={restaurant.id} active={active} busy={busy || pending !== null || !!attempt || reviewPending} restaurantDirty={restaurantDirty} selectedId={selectedId} previewVersion={preview ? { id: preview.versionId, version_number: preview.versionNumber } : undefined}
     refreshToken={`${restaurant.revision}:${state?.menu.revision ?? 0}:${state?.publication.revision ?? 0}:${state?.publication.deployment_mode ?? 'unconfigured'}:${state?.publication.url ?? ''}:${jobsActive}:${reload}`} design={design} preview={previewPanel} status={status} publication={publicationPanel}
-    onPreview={selectVersion} onReport={reportChanged} onSaved={onContentSaved} onContentReview={contentReviewChanged} onDirtyChange={contentChanged} onBusyChange={contentRequestChanged} />;
+    onPreview={version => { onContentVersionSelected?.(version.id); selectVersion(version); }} onReport={reportChanged} onSaved={onContentSaved} onContentReview={contentReviewChanged} onDirtyChange={contentChanged} onBusyChange={contentRequestChanged} />;
 }

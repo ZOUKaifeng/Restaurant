@@ -20,9 +20,9 @@ type TrendSeries = { key: string; label: string; color: string; dash?: string };
 
 const numberFormat = new Intl.NumberFormat('en-US');
 const trafficSeries: TrendSeries[] = [
-  { key: 'page_views', label: 'Page views', color: '#555' },
-  { key: 'reservation_clicks', label: 'Reservation entry opens', color: '#888', dash: '6 3' },
-  { key: 'reservation_form_views', label: 'Reservation form views', color: '#666', dash: '2 3' },
+  { key: 'page_views', label: 'Page views', color: '#285f49' },
+  { key: 'reservation_clicks', label: 'Reservation entry opens', color: '#aa6420', dash: '6 3' },
+  { key: 'reservation_form_views', label: 'Reservation form views', color: '#5d58a0', dash: '2 3' },
 ];
 const reservationSeries: TrendSeries[] = [
   { key: 'requests', label: 'Requests', color: '#555' },
@@ -141,6 +141,11 @@ export function AnalyticsReportView({ report, reservationBasis = 'created', onRe
     && report.reservations.created.totals.requests === 0 && report.reservations.created.totals.party_size === 0
     && report.reservations.scheduled.totals.requests === 0 && report.reservations.scheduled.totals.party_size === 0;
   return <div className="an-page an-report-view">
+    <section className="an-section" aria-label="Reservation summary"><h2>Reservations at a glance</h2><p className="an-small">{displayDate(report.range.from)} – {displayDate(report.range.to)} · By scheduled visit date</p><dl className="an-metrics">
+      <Metric label="Waiting for a response" value={report.reservations.scheduled.totals.statuses.pending} note="Requests in this visit-date range that still need a decision." />
+      <Metric label="Confirmed reservations" value={report.reservations.scheduled.totals.statuses.confirmed} note="Accepted reservations, not measured arrivals." />
+      <Metric label="Total requests" value={report.reservations.scheduled.totals.requests} note="Includes declined and cancelled requests." />
+    </dl></section>
     <section className="an-report-meta" aria-label="Current report">
       <div>
         <p className="an-eyebrow">Current report · metric {report.metric_version}</p>

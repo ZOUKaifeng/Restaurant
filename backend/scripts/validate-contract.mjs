@@ -195,10 +195,10 @@ for (const [path, item] of Object.entries(api.paths)) {
 }
 const pathCount = Object.keys(api.paths).length;
 const schemaCount = Object.keys(api.components.schemas).length;
-check(operationCount === 17, '17 scoped operations');
-check(pathCount === 14, '14 scoped paths');
-check(schemaCount === 22, '22个限定schema');
-check(resourceETagResponseCount === 5, '5个商家ETag响应均声明X-Resource-ETag');
+check(operationCount === 18, '18 scoped operations');
+check(pathCount === 15, '15 scoped paths');
+check(schemaCount === 23, '23个限定schema');
+check(resourceETagResponseCount === 6, '6个商家ETag响应均声明X-Resource-ETag');
 
 let assetOperationCount = 0;
 let assetResourceETagResponseCount = 0;

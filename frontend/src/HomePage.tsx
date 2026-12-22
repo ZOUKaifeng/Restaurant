@@ -13,7 +13,7 @@ const questions = [
   },
   {
     question: 'What can I do with Table Folk today?',
-    answer: 'Build and preview website drafts, work with menu content, and review guest requests where configured. Product rollout is in progress; the management experience is still being developed. A website draft is not a published public website.',
+    answer: 'Build and preview website drafts, work with menu content, and review guest requests where configured. This is a test release. Your workspace shows which services are available. Review and publish a draft before sharing it with guests.',
   },
   {
     question: 'Can I see how a website feels on a phone?',
@@ -29,7 +29,7 @@ const questions = [
   },
   {
     question: 'What about publishing, my domain, and emails?',
-    answer: 'Public domains and email delivery are not configured in the current rollout. Building or previewing a draft does not automatically publish a public website, connect your domain, or send confirmation emails.',
+    answer: 'Publishing and reservation emails depend on the services enabled for your workspace. Review your preview, then publish when the workspace shows a public link is available. Custom domains are not offered in this test release.',
   },
   {
     question: 'Are these real restaurant websites?',
@@ -47,9 +47,9 @@ export default function HomePage({ navigate, busy, authenticated }: MarketingPag
 
   return <div className="tf-marketing tf-home" lang="en" ref={pageRef}>
     <section className="tf-hero" aria-labelledby="tf-home-title">
-      <div className="tf-hero-copy">
+      <div className="tf-hero-copy"><p className="tf-eyebrow">Table Folk · Test release</p>
         <h1 id="tf-home-title" tabIndex={-1}><span>Your restaurant.</span>{' '}<span>A better first impression.</span></h1>
-        <p className="tf-hero-intro">Create a website from your menu, photos, and ideas. Make it yours before you publish.</p>
+        <p className="tf-hero-intro">Turn your menu and photos into a restaurant website. Keep it current and receive reservation requests from guests.</p>
         <div className="tf-actions">
           <PageLink className="tf-button tf-button-primary" href={startPath} navigate={navigate} disabled={busy}>Create your website <span aria-hidden="true">↗</span></PageLink>
           <PageLink className="tf-button tf-button-secondary" href="/examples" navigate={navigate} disabled={busy}>See examples</PageLink>
@@ -86,7 +86,7 @@ export default function HomePage({ navigate, busy, authenticated }: MarketingPag
         <div className="tf-workspace-top"><span>Table Folk / Workspace</span><span className="tf-concept-label">Concept</span></div>
         <div className="tf-workspace-content"><p className="tf-eyebrow">Behind the website</p><h3>A place for the details.</h3><div className="tf-workspace-row"><span className="tf-workspace-symbol" aria-hidden="true">01</span><div><h4>Menu & photos</h4><p>The content that makes it yours</p></div><span aria-hidden="true">↗</span></div><div className="tf-workspace-row"><span className="tf-workspace-symbol" aria-hidden="true">02</span><div><h4>Website drafts</h4><p>A place to review and refine</p></div><span aria-hidden="true">↗</span></div><div className="tf-workspace-row"><span className="tf-workspace-symbol" aria-hidden="true">03</span><div><h4>Guest requests</h4><p>Requests to review, not guaranteed seats</p></div><span aria-hidden="true">↗</span></div><p className="tf-workspace-note">Workspace concept. No live restaurant records or activity data are shown.</p></div>
       </div>
-      <div className="tf-operations-copy"><p className="tf-eyebrow">For owners. For operators.</p><h2 id="tf-operations-title">The website is just<br />the front of house.</h2><p>Behind it are menus to keep current, drafts to review, and guest requests to consider.</p><p>Our direction is a shared workspace for that work. This illustration shows the idea, not a completed management screen.</p><PageLink className="tf-text-link" href={startPath} navigate={navigate} disabled={busy}>{authenticated ? 'Open your workspace' : 'Start with your restaurant'} <span aria-hidden="true">↗</span></PageLink></div>
+      <div className="tf-operations-copy"><p className="tf-eyebrow">For owners. For operators.</p><h2 id="tf-operations-title">The website is just<br />the front of house.</h2><p>Behind it are menus to keep current, drafts to review, and guest requests to consider.</p><p>Manage your restaurant content and review reservation requests in one workspace. The illustration shows the workflow; it does not contain live restaurant records.</p><PageLink className="tf-text-link" href={startPath} navigate={navigate} disabled={busy}>{authenticated ? 'Open your workspace' : 'Start with your restaurant'} <span aria-hidden="true">↗</span></PageLink></div>
     </section>
 
     <section className="tf-faq" aria-labelledby="tf-faq-title"><div><p className="tf-eyebrow">Before you start</p><h2 id="tf-faq-title">A few good<br />questions.</h2></div><div className="tf-questions">{questions.map((item) => <details key={item.question}><summary>{item.question}<span className="tf-faq-plus" aria-hidden="true" /></summary><p>{item.answer}</p></details>)}</div></section>

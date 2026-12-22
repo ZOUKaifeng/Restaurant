@@ -5,7 +5,7 @@ import type { Page } from '@playwright/test';
 // 禁止通过 API、数据库或日志提取邮件令牌；关闭凭据可能进入的媒体与追踪。
 test.use({
   baseURL: process.env.FRONTEND_BASE_URL ?? 'https://localhost:5173',
-  ignoreHTTPSErrors: true,
+  ignoreHTTPSErrors: false,
   trace: 'off',
   screenshot: 'off',
   video: 'off',
@@ -87,31 +87,26 @@ test.describe('已验证账户的真实商家闭环', () => {
     const key = result.request().headers()['idempotency-key'];
     expect(key.length).toBeGreaterThanOrEqual(16);
     await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Restaurant workspace', exact: true })).toBeVisible();
-    await expect(page.getByRole('region', { name: '餐厅管理', exact: true })).toBeVisible();
-    await expect(page.getByText('Connected workspace · Existing restaurant tools', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: '餐厅资料', exact: true }).click();
-    await page.getByLabel('城市', { exact: false }).fill('测试城市');
-    await page.getByLabel('时区', { exact: false }).fill('UTC');
-    await page.getByRole('button', { name: '保存餐厅资料', exact: true }).click();
-    await expect(page.getByText('餐厅资料已保存。仅更新草稿', { exact: false })).toBeVisible();
-    await page.getByRole('button', { name: '周营业时间', exact: true }).click();
-    await page.getByRole('button', { name: '添加营业时段', exact: true }).click();
-    await page.getByLabel('星期', { exact: true }).selectOption('7');
-    await page.getByLabel('开始时间', { exact: true }).fill('18:00');
-    await page.getByLabel('结束时间', { exact: true }).fill('02:00');
-    await page.getByLabel('结束日期', { exact: true }).selectOption('1');
-    await page.getByRole('button', { name: '保存周营业时间', exact: true }).click();
-    await expect(page.getByText('周营业时间已保存，餐厅资料版本已同步。', { exact: false })).toBeVisible();
+    await page.getByRole('button', { name: 'Edit restaurant details', exact: true }).click();
+    await page.getByLabel('City', { exact: true }).fill('Test city');
+    await page.getByLabel('Time zone', { exact: true }).fill('UTC');
+    await page.getByText('Opening hours ·', { exact: false }).click();
+    await page.getByRole('button', { name: 'Add interval', exact: true }).click();
+    await page.getByLabel('Day', { exact: true }).selectOption('7');
+    await page.getByLabel('Opens', { exact: true }).fill('18:00');
+    await page.getByLabel('Closes', { exact: true }).fill('02:00');
+    await page.getByLabel('Ends', { exact: true }).selectOption('1');
+    const save = page.waitForResponse(response => response.url().endsWith('/content') && response.request().method() === 'PATCH');
+    await page.getByRole('button', { name: 'Save all changes', exact: true }).click();
+    expect((await save).status()).toBe(200);
+    await expect(page.getByRole('button', { name: 'Save all changes', exact: true })).toHaveCount(0);
     await page.reload();
-    await expect(page).toHaveURL(/\/app$/);
-    await expect(page.getByRole('heading', { name: 'My restaurants', exact: true })).toBeVisible();
-    await page.getByRole('button', { name: `Open workspace for ${name}`, exact: true }).click();
-    await page.getByRole('button', { name: '餐厅资料', exact: true }).click();
-    await expect(page.getByLabel('时区', { exact: false })).toHaveValue('UTC');
-    await page.getByRole('button', { name: '周营业时间', exact: true }).click();
-    await expect(page.getByLabel('星期', { exact: true })).toHaveValue('7');
-    await expect(page.getByLabel('结束日期', { exact: true })).toHaveValue('1');
+    await expect(page).toHaveURL(/\/app\?restaurant=/);
+    await page.getByRole('button', { name: 'Info', exact: true }).click();
+    await expect(page.getByLabel('Time zone', { exact: true })).toHaveValue('UTC');
+    await page.getByText('Opening hours ·', { exact: false }).click();
+    await expect(page.getByLabel('Day', { exact: true })).toHaveValue('7');
+    await expect(page.getByLabel('Ends', { exact: true })).toHaveValue('1');
     await page.getByRole('button', { name: 'Sign out', exact: true }).click();
     await expect(page).toHaveURL(/\/auth\/login$/);
     await expect(page.getByRole('heading', { name: 'Welcome back', exact: true })).toBeVisible();
@@ -129,27 +124,27 @@ test.describe('已验证账户的真实商家闭环', () => {
     await creationPanel.getByLabel('Primary language', { exact: true }).selectOption('en');
     await creationPanel.getByRole('button', { name: 'Create restaurant', exact: true }).click();
     await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
-    await page.getByRole('button', { name: '餐厅资料', exact: true }).click();
+    await page.getByRole('button', { name: 'Edit restaurant details', exact: true }).click();
     const other = await context.newPage();
     await other.goto('/app');
     await expect(other.getByRole('heading', { name: 'My restaurants', exact: true })).toBeVisible();
     await other.getByRole('button', { name: `Open workspace for ${name}`, exact: true }).click();
-    await other.getByRole('button', { name: '餐厅资料', exact: true }).click();
-    await expect(other.getByLabel('城市', { exact: false })).toBeVisible();
-    await page.getByLabel('城市', { exact: false }).fill('第一窗口');
-    await page.getByRole('button', { name: '保存餐厅资料', exact: true }).click();
-    await expect(page.getByText('餐厅资料已保存。仅更新草稿', { exact: false })).toBeVisible();
-    await other.getByLabel('城市', { exact: false }).fill('第二窗口未保存');
+    await other.getByRole('button', { name: 'Edit restaurant details', exact: true }).click();
+    await expect(other.getByLabel('City', { exact: false })).toBeVisible();
+    await page.getByLabel('City', { exact: false }).fill('第一窗口');
+    await page.getByRole('button', { name: 'Save details', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Save details', exact: true })).toBeDisabled();
+    await other.getByLabel('City', { exact: false }).fill('第二窗口未保存');
     const conflict = other.waitForResponse((response) => response.request().method() === 'PATCH');
-    await other.getByRole('button', { name: '保存餐厅资料', exact: true }).click();
+    await other.getByRole('button', { name: 'Save details', exact: true }).click();
     expect((await conflict).status()).toBe(412);
-    await expect(other.getByLabel('城市', { exact: false })).toHaveValue('第二窗口未保存');
-    await expect(other.getByRole('button', { name: '保存餐厅资料', exact: true })).toBeDisabled();
-    await other.getByRole('button', { name: '刷新资料', exact: true }).click();
-    await expect(other.getByRole('heading', { name: '确认用服务端资料替换本页内容？', exact: true })).toBeVisible();
-    await expect(other.getByLabel('城市', { exact: false })).toHaveValue('第二窗口未保存');
-    await other.getByRole('button', { name: '确认刷新并放弃未保存内容', exact: true }).click();
-    await expect(other.getByLabel('城市', { exact: false })).toHaveValue('第一窗口');
+    await expect(other.getByLabel('City', { exact: false })).toHaveValue('第二窗口未保存');
+    await expect(other.getByRole('button', { name: 'Save details', exact: true })).toBeDisabled();
+    await other.getByRole('button', { name: 'Discard and reload…', exact: true }).click();
+    await expect(other.getByRole('heading', { name: 'Discard manual edits and reload?', exact: true })).toBeVisible();
+    await expect(other.getByLabel('City', { exact: false })).toHaveValue('第二窗口未保存');
+    await other.getByRole('button', { name: 'Discard and reload', exact: true }).click();
+    await expect(other.getByLabel('City', { exact: false })).toHaveValue('第一窗口');
     await other.close();
   });
 });

@@ -261,7 +261,7 @@ test('SSE有限连接关闭或读取网络失败只结束当前GET，由工作�
 test('空餐厅SSR只显示一条英文指南和聊天输入，没有内部tab或右栏占位', () => {
   const AgentWorkspace = require(resolve(root, 'src/AgentWorkspace.tsx')).default;
   const html = renderToStaticMarkup(React.createElement(AgentWorkspace, { id: RID, active: true, locales: ['en'], busy: false, onBusyChange() {}, onDirtyChange() {}, onUpdated() {} }));
-  assert.equal((html.match(/Share your restaurant name, opening hours, or a few photos and screenshots\./g) ?? []).length, 1);
+  assert.equal((html.match(/Start with your menu or opening hours\./g) ?? []).length, 1);
   assert.match(html, /Message your restaurant agent/); assert.doesNotMatch(html, /<aside|tab-nav|role="tab|Preview v|No design job|Restaurant details|type="checkbox"/);
   assert.equal(calls.length, 0);
 });
@@ -272,7 +272,7 @@ test('紧凑网站真实组件仅有保存预览、历史和发布审核，不�
   const html = renderToStaticMarkup(React.createElement(WebsitePanel, { compact: true, managedState: website, restaurant: { id: RID, name: 'Cedar', revision: 7, status: 'draft', readiness: { missing_fields: [] } }, active: false, busy: false, restaurantDirty: false,
     onBusyChange() {}, onJobsChange() {}, onDirtyChange() {}, onRestaurantConflict() {} }));
   assert.match(html, /History|Check result/); assert.match(html, /Open saved preview/); assert.match(html, /Publish saved preview/);
-  assert.doesNotMatch(html, /Create a new AI design|Design brief|Ask about design|wb-editor|wb-workbench|Create a draft to preview/); assert.equal(calls.length, 0);
+  assert.doesNotMatch(html, /Create a new AI design|Design brief|Ask about design|Create a draft to preview/); assert.equal(calls.length, 0);
 });
 test('非平凡已有资料及营业时段验证不靠餐厅初始名称或虚构价格', () => {
   const { hasAgentInfo } = require(resolve(root, 'src/AgentWorkspace.tsx'));

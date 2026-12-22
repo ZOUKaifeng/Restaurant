@@ -106,3 +106,30 @@
   .table-folk-dashboard .agent-modal { padding: 20px; }
 }
 @media (prefers-reduced-motion: reduce) { .table-folk-dashboard .agent-workspace * { scroll-behavior: auto; transition: none; animation: none; } }
+/* Shared reading and touch targets for daily operations. */
+.table-folk-dashboard .agent-workspace { --workspace-ink: #202923; --workspace-muted: #59645e; --workspace-line: #dce3de; }
+.table-folk-dashboard .agent-workspace button { min-height: 40px; font-size: 13px; }
+.table-folk-dashboard .agent-info, .table-folk-dashboard .agent-website { font-size: 14px; }
+.table-folk-dashboard .agent-muted, .table-folk-dashboard .agent-check, .table-folk-dashboard .agent-website :is(.wb-small,.micro), .table-folk-dashboard .agent-info .agent-text-button { font-size: 12px; color: var(--workspace-muted); }
+.table-folk-dashboard .agent-save-bar { position: sticky; bottom: 0; background: #fff; padding: 16px 0; border-top: 1px solid var(--workspace-line); z-index: 3; }
+.table-folk-dashboard .agent-setup { margin-bottom: 20px; padding: 16px; border: 1px solid var(--workspace-line); border-radius: 12px; background: #f7f9f6; }
+.table-folk-dashboard .agent-setup ol { display: grid; grid-template-columns: repeat(2,1fr); gap: 10px 20px; padding-left: 20px; margin: 0 0 14px; font-size: 12px; }
+.table-folk-dashboard .agent-setup li[data-complete="true"] { color: #346044; font-weight: 600; }
+.table-folk-dashboard .agent-setup li[data-complete="true"]::after { content: ' ✓'; }
+.table-folk-dashboard .agent-quick-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.table-folk-dashboard .agent-attachment-thumbnail { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; }
+.table-folk-dashboard .agent-saved-assets ul { display: grid; grid-template-columns: repeat(auto-fill,minmax(68px,1fr)); max-height: 250px; overflow-y: auto; }
+.table-folk-dashboard .agent-saved-assets li button { width: 100%; height: 64px; }
+.table-folk-dashboard .agent-picker-count { font-size: 12px; margin: 0 0 10px; }
+.table-folk-dashboard .agent-new-reply { display: block; margin: 0 auto 10px; }
+.table-folk-dashboard .agent-content-editor { padding: 16px 0; }
+.table-folk-dashboard .agent-content-editor > summary { font-size: 14px; font-weight: 600; cursor: pointer; }
+.table-folk-dashboard .agent-content-editor > p { font-size: 13px; color: var(--workspace-muted); margin: 12px 0; }
+@media (max-width:760px) { .table-folk-dashboard .agent-workspace button { min-height: 44px; } .table-folk-dashboard .agent-setup { padding: 12px; } }
+
+@media (max-width: 760px) {
+  .table-folk-dashboard .agent-with-panel .agent-right { position: relative; inset: auto; flex: 1; min-height: 0; overflow: auto; box-shadow: none; }
+  .table-folk-dashboard .agent-with-panel .agent-chat { display: none; }
+  .table-folk-dashboard .agent-workspace button { min-height: 44px; }
+  .table-folk-dashboard .agent-composer-area { max-height: 100%; overflow-y: auto; }
+}

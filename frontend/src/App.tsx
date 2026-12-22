@@ -73,7 +73,7 @@ export default function App({ initialRoute }: { initialRoute: RouteState }) {
   useEffect(() => {
     const value = window.history.state?.tableFolkIndex;
     historyIndex.current = Number.isSafeInteger(value) ? value : 0;
-    window.history.replaceState({ ...window.history.state, tableFolkIndex: historyIndex.current }, '', route.path);
+    window.history.replaceState({ ...window.history.state, tableFolkIndex: historyIndex.current }, '', route.path + window.location.search);
   }, []);
 
   useEffect(() => {
@@ -117,7 +117,7 @@ export default function App({ initialRoute }: { initialRoute: RouteState }) {
           restoringHistory.current = true;
           window.history.go(historyIndex.current - targetIndex);
         } else {
-          window.history.pushState({ tableFolkIndex: historyIndex.current }, '', route.path);
+          window.history.pushState({ tableFolkIndex: historyIndex.current }, '', route.path + window.location.search);
         }
         if (!busy && attemptedPath !== route.path) setLeaveIntent({ type: 'navigate', path: attemptedPath });
         return;
@@ -147,6 +147,10 @@ export default function App({ initialRoute }: { initialRoute: RouteState }) {
   }, [route.path, booting, publicPage, session?.user.id]);
 
   function forceNavigate(path: string) {
+    if (/^\/app(?:\/|$)/.test(path) && !path.includes('?')) {
+      const selected = new URLSearchParams(window.location.search).get('restaurant');
+      if (selected && /^[A-Za-z0-9_-]{16,64}$/.test(selected)) path += `?restaurant=${encodeURIComponent(selected)}`;
+    }
     historyIndex.current += 1;
     window.history.pushState({ tableFolkIndex: historyIndex.current }, '', path); setRoute(readRoute());
     setChildDirty(false); setPausedSession(null); setLeaveIntent(null); window.scrollTo({ top: 0, behavior: 'auto' });
@@ -214,7 +218,7 @@ export default function App({ initialRoute }: { initialRoute: RouteState }) {
     <a className="skip-link" href="#main">Skip to content</a>
     {management ? <>
       <aside className="management-sidebar"><PageLink href="/" navigate={navigate} disabled={busy} className="wordmark">TABLE FOLK<span className="brand-dot" aria-hidden="true" /></PageLink><p className="sidebar-eyebrow">Restaurant workspace</p><nav aria-label="Workspace navigation"><PageLink href="/app" navigate={navigate} disabled={busy} className={route.page === 'app' && !['/app/reservations', '/app/analytics'].includes(route.path) ? 'shell-nav-link active' : 'shell-nav-link'}>My restaurants <span aria-hidden="true">↗</span></PageLink><PageLink href="/app/reservations" navigate={navigate} disabled={busy} className={route.path === '/app/reservations' ? 'shell-nav-link active' : 'shell-nav-link'}>Reservations</PageLink><PageLink href="/app/analytics" navigate={navigate} disabled={busy} className={route.path === '/app/analytics' ? 'shell-nav-link active' : 'shell-nav-link'}>Analytics</PageLink><PageLink href="/account/sessions" navigate={navigate} disabled={busy} className={route.page === 'sessions' ? 'shell-nav-link active' : 'shell-nav-link'}>Account & security</PageLink><PageLink href="/account/usage" navigate={navigate} disabled={busy} className={route.page === 'usage' ? 'shell-nav-link active' : 'shell-nav-link'}>Credit usage</PageLink><PageLink href="/account/billing" navigate={navigate} disabled={busy} className={route.page === 'billing' ? 'shell-nav-link active' : 'shell-nav-link'}>Billing</PageLink></nav><div className="sidebar-bottom"><PageLink href="/" navigate={navigate} disabled={busy}>Back to website</PageLink><button type="button" className="text-button" disabled={busy} onClick={logout}>Sign out</button></div></aside>
-      <div className="management-body"><header className="management-header"><div className="management-header-context" ref={setWorkspaceHeaderTarget} />{session && <TokenBalance key={session.user.id} userId={session.user.id} active={true} refreshKey={route.path} navigate={navigate} busy={busy} />}</header><main id="main" tabIndex={-1} className={route.page === 'app' && !['/app/reservations', '/app/analytics'].includes(route.path) ? 'restaurant-workspace-main' : undefined}>{content}</main><footer className="management-footer"><span>Your restaurant. Your point of view.</span><span>Local development · Public deployment not connected</span></footer></div>
+      <div className="management-body"><header className="management-header"><div className="management-header-context" ref={setWorkspaceHeaderTarget} />{session && <TokenBalance key={session.user.id} userId={session.user.id} active={true} refreshKey={route.path} navigate={navigate} busy={busy} />}</header><main id="main" tabIndex={-1} className={route.page === 'app' && !['/app/reservations', '/app/analytics'].includes(route.path) ? 'restaurant-workspace-main' : undefined}>{content}</main><footer className="management-footer"><span>Your restaurant. Your point of view.</span><span>Review changes before publishing</span></footer></div>
     </> : <>
       <header className="site-header"><PageLink href="/" navigate={navigate} disabled={busy} className="wordmark">TABLE FOLK<span className="brand-dot" aria-hidden="true" /></PageLink><nav className="header-nav public-nav" aria-label="Main navigation"><PageLink href="/" navigate={navigate} disabled={busy} className={route.page === 'home' ? 'active' : ''}>Home</PageLink><PageLink href="/examples" navigate={navigate} disabled={busy} className={route.page === 'examples' ? 'active' : ''}>Examples</PageLink><PageLink href="/pricing" navigate={navigate} disabled={busy} className={route.page === 'pricing' ? 'active' : ''}>Pricing</PageLink></nav><div className="header-actions">{session ? <PageLink className="header-primary" href="/app" navigate={navigate} disabled={busy}>Your workspace <span aria-hidden="true">↗</span></PageLink> : <><PageLink className="header-login" href="/auth/login" navigate={navigate} disabled={busy}>Sign in</PageLink><PageLink className="header-primary" href="/auth/register" navigate={navigate} disabled={busy}>Get started <span aria-hidden="true">↗</span></PageLink></>}</div></header>
       <main id="main" tabIndex={-1} className={publicPage ? 'marketing-main' : 'account-main'}>{content}</main>

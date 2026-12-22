@@ -9,7 +9,7 @@ import { verifyRecoverySequences } from './recovery-all.js';
 
 test('Supabase empty initializer catalogue contains the exact current migrations, including calendar schema but no grants', () => {
   const migrations = loadMigrations();
-  assert.equal(migrations.length, 19);
+  assert.equal(migrations.length, 22);
   assert.equal(migrations[15].version, '016_conversation_agent');
   assert.equal(migrations[16].version, '017_conversation_menu_sources');
   assert.equal(migrations[17].version, '018_conversation_menu_source_guard');

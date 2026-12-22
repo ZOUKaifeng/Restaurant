@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { websiteDeploymentMode, websitePublicOrigin, type Config } from './config.js';
@@ -127,6 +127,31 @@ function reservationReply(row: ReservationRecord, site: Pick<PublicSite, 'restau
 }
 
 export function registerReservations(app: FastifyInstance, pool: Pool, config: Config): void {
+  app.patch(`${base}/:reservationId/note`, async (request, reply) => {
+    privateHeaders(reply);
+    if (Object.keys(request.query as object).length) throw new ApiError(400);
+    const session = (await requireWrite(pool, config, request))!, rid = restaurantId(request);
+    const reservationId = (request.params as { reservationId: string }).reservationId;
+    if (!/^rsv_[A-Za-z0-9_-]{24}$/.test(reservationId)) throw new ApiError(404);
+    const value = body(request, ['expected_revision', 'note']);
+    const expected = revision(value.expected_revision as number), note = text(value.note, 'note', 1000, false);
+    const key = idem(request), fingerprint = createHash('sha256').update(JSON.stringify({ action: 'internal_note', expected, note })).digest('hex');
+    return locked(pool, config, session, rid, async db => {
+      const row = await readReservation(db, rid, reservationId, true);
+      const previous = (await db.query<{ action_fingerprint: string }>(`SELECT action_fingerprint FROM reservation_events WHERE reservation_id=$1 AND request_id=$2`, [reservationId, key])).rows[0];
+      if (previous) {
+        if (previous.action_fingerprint !== fingerprint) throw new ApiError(409, 'IDEMPOTENCY_CONFLICT');
+        return { note: row.internal_note, revision: row.revision };
+      }
+      if (row.revision !== expected) throw new ApiError(409, 'RESERVATION_REVISION_CONFLICT');
+      if (row.internal_note === note) return { note, revision: row.revision };
+      const next = (await db.query<ReservationRecord>(`UPDATE reservations SET internal_note=$1,revision=revision+1,updated_at=clock_timestamp()
+        WHERE restaurant_id=$2 AND id=$3 RETURNING ${reservationColumns.replaceAll('r.', '')}`, [note, rid, reservationId])).rows[0]!;
+      await insertEvent(db, { restaurantId: rid, reservationId, eventType: 'details_updated', actorType: 'merchant', actorUserId: session.user.id,
+        fromStatus: row.status, toStatus: row.status, revision: next.revision, requestId: key, fingerprint, changes: { internal_note_updated: true } });
+      return { note: next.internal_note, revision: next.revision };
+    });
+  });
   // 公开提交：游客无需登录；由公开站点同源调用，不开放跨站任意Origin。
   app.post(`${publicBase}/restaurants/:slug/reservations`,
     { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (request, reply) => {

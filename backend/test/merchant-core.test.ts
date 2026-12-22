@@ -469,5 +469,5 @@ test('真实 PG 商家账户与餐厅完整闭环', async t => {
     assert.equal(result.statusCode, 503); assert.ok(!result.body.includes('SELECT'));
     pool = await createTestDatabasePool('app', readTestDatabaseScope());
   });
-  assert.equal(Object.keys(contract.paths).length, 14);
+  assert.equal(Object.keys(contract.paths).length, 15);
 });

@@ -71,14 +71,14 @@ export default function PricingPage({ navigate, busy, authenticated, userId = nu
     return () => { controller.abort(); };
   }, []);
   return <div className="billing-page pricing-page">
-    <header className="billing-heading"><div><p className="billing-eyebrow">Table Folk / pricing</p><h1>A plan for your next chapter.</h1><p>Plan credit allowances and pricing. Credit add-ons are not purchasable.</p></div></header>
+    <header className="billing-heading"><div><p className="billing-eyebrow">Table Folk / pricing</p><h1>Explore Table Folk during testing.</h1><p>Create a restaurant workspace to explore the current release. Paid subscriptions are not available yet.</p></div></header>
     {state.loading && <p className="billing-read-status" role="status">Loading plans…</p>}
     {state.error && <p className="billing-error" role="alert">{state.error}</p>}
-    {state.catalog && <PricingCatalogView catalog={state.catalog} interval={interval} busy={busy} onIntervalChange={setInterval} />}
+    {state.catalog && <details className="pricing-planned"><summary>Preview planned pricing · not available to buy</summary><PricingCatalogView catalog={state.catalog} interval={interval} busy={busy} onIntervalChange={setInterval} /></details>}
     {state.catalog && (overview.data?.seed_eligibility === 'approved'
       ? <p className="billing-badge">Seed eligibility approved · {formatBillingAmount(state.catalog.seed_offer.amount_minor, state.catalog.currency)} / month · Unlimited AI · not purchasable. Offer duration unconfirmed.</p>
       : <p className="billing-note billing-seed-note">Seed offer requires approval.</p>)}
     {authenticated && userId && overview.error && <p className="billing-note" role="status">{overview.error} Seed eligibility could not be verified.</p>}
-    <div className="billing-actions"><PageLink href="/app" navigate={navigate} disabled={busy} className="billing-primary">Go to your workspace</PageLink><span className="billing-note">Opens the workspace, not checkout.</span></div>
+    <div className="billing-actions"><PageLink href={authenticated ? "/app" : "/auth/register"} navigate={navigate} disabled={busy} className="billing-primary">{authenticated ? 'Open your workspace' : 'Create a test account'}</PageLink><span className="billing-note">No payment is collected.</span></div>
   </div>;
 }

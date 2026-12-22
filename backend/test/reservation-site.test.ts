@@ -131,12 +131,12 @@ test('同源表单创建pending申请，幂等重放不新增，成功页给出�
   assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservations')).rows[0].n, 1);
   assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservation_events')).rows[0].n, 1);
   assert.equal((await owner.query('SELECT count(*)::int AS n FROM reservation_access_tokens')).rows[0].n, 1);
-  assert.equal((await owner.query('SELECT count(*)::int AS n FROM email_outbox')).rows[0].n, 1);
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM email_outbox')).rows[0].n, 2);
   const replay = await app.inject({ method: 'POST', url: `/s/${slug}/reserve`,
     headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'http://127.0.0.1:4010' }, payload: form(values) });
   assert.equal(replay.statusCode, 200);
   assertReferrerPolicy(replay, 'no-referrer');
-  assert.deepEqual(await counts(), { reservations: 1, events: 1, tokens: 1, mails: 1 });
+  assert.deepEqual(await counts(), { reservations: 1, events: 1, tokens: 1, mails: 2 });
   assert.deepEqual((await owner.query('SELECT status,revision FROM reservations')).rows, [{ status: 'pending', revision: 1 }]);
 });
 
@@ -227,7 +227,7 @@ for (const origin of ['http://127.0.0.1:4010', 'http://localhost:4010', undefine
     assert.match(created.body, /Awaiting restaurant confirmation/);
     assert.deepEqual((await owner.query('SELECT status,revision FROM reservations WHERE idempotency_key=$1', [key])).rows,
       [{ status: 'pending', revision: 1 }]);
-    const expected = { reservations: saved.reservations + 1, events: saved.events + 1, tokens: saved.tokens + 1, mails: saved.mails + 1 };
+    const expected = { reservations: saved.reservations + 1, events: saved.events + 1, tokens: saved.tokens + 1, mails: saved.mails + 2 };
     assert.deepEqual(await counts(), expected);
     const replay = await nativeForm(values, origin, host);
     assert.equal(replay.statusCode, 200);
@@ -249,11 +249,27 @@ test('无效表单保持 origin、原幂等键及未勾选同意，正确重试�
   const retry = await nativeForm(values, 'http://127.0.0.1:4010');
   assert.equal(retry.statusCode, 201);
   assertReferrerPolicy(retry, 'no-referrer');
-  const expected = { reservations: saved.reservations + 1, events: saved.events + 1, tokens: saved.tokens + 1, mails: saved.mails + 1 };
+  const expected = { reservations: saved.reservations + 1, events: saved.events + 1, tokens: saved.tokens + 1, mails: saved.mails + 2 };
   assert.deepEqual(await counts(), expected);
   const conflict = await nativeForm({ ...values, party_size: '3' }, 'http://127.0.0.1:4010');
   assert.equal(conflict.statusCode, 409);
   assertReferrerPolicy(conflict, 'origin');
   assert.match(conflict.body, /This form changed after it was opened/);
   assert.deepEqual(await counts(), expected);
+});
+
+
+test('顾客先选日期再选营业时间，过期日期不进入提交字段且保持无脚本表单', async () => {
+  const date = tomorrowInNewYork();
+  const response = await app.inject({ method: 'GET', url: `/s/${slug}/reserve?date=${date}` });
+  assert.equal(response.statusCode, 200);
+  assert.match(response.body, new RegExp(`value="${date}" selected`));
+  const times = response.body.match(/<select name="local_time" required>([\s\S]*?)<\/select>/)?.[1] ?? '';
+  assert.match(times, /value="10:00"/);
+  assert.match(times, /value="21:45"/);
+  assert.doesNotMatch(times, /value="09:45"|value="22:00"/);
+  assert.doesNotMatch(response.body, /<script/i);
+  const stale = await app.inject({ method: 'GET', url: `/s/${slug}/reserve?date=2000-01-01` });
+  assert.equal(stale.statusCode, 200);
+  assert.doesNotMatch(stale.body, /value="2000-01-01"/);
 });

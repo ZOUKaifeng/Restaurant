@@ -40,7 +40,7 @@ export async function runMailBatch(pool: Pool, config: Config, postmarkFetch?: t
       SELECT id FROM email_outbox WHERE status='queued' AND available_at<=now() AND scheduled_at<=now()
         AND sensitive_payload_expires_at>now()
         AND (sensitive_payload_ciphertext IS NOT NULL OR template_key IN
-          ('reservation_received','reservation_confirmed','reservation_declined','reservation_cancelled'))
+          ('reservation_received','reservation_confirmed','reservation_declined','reservation_cancelled','reservation_owner_received'))
         AND attempt_count<max_attempts
       ORDER BY available_at,id FOR UPDATE SKIP LOCKED LIMIT 1)
       UPDATE email_outbox o SET status='sending',attempt_count=attempt_count+1,lease_token=$1,
@@ -78,6 +78,12 @@ export async function runMailBatch(pool: Pool, config: Config, postmarkFetch?: t
           local_date: payload.local_date as string, local_time: payload.local_time as string,
           party_size: payload.party_size as number, restaurant_name: payload.restaurant_name as string }, url));
       }
+    } else if (task.template_key === 'reservation_owner_received') {
+      const payload = task.payload as Record<string, unknown>;
+      url = new URL('/app/reservations', config.appOrigin);
+      url.searchParams.set('restaurant', task.restaurant_id);
+      subject = `New reservation request — ${String(payload.restaurant_name)} (${String(payload.reference)})`.replace(/[\r\n]/g, '');
+      text = `A guest is waiting for your response.\nRestaurant: ${payload.restaurant_name}\nReference: ${payload.reference}\nDate/time: ${payload.local_date} ${payload.local_time} (restaurant local time)\nParty size: ${payload.party_size}\nReview and confirm or decline: ${url.href}\nThis request has not been confirmed. Sign in to view guest details.`;
     } else {
       if (!token) throw new Error('邮件动作材料缺失');
       if (!['verify_email', 'reset_password'].includes(task.template_key)) throw new Error('不支持的邮件模板');

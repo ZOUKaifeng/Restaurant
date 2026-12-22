@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from './api';
+import { websiteApi, safePublicationUrl } from './website-api';
 import {
   reservationErrorMessage, reservationsClient, validateReservationFilters,
   type MerchantReservationView, type ReservationCancelInput, type ReservationDecisionInput,
-  type ReservationDetail, type ReservationFilters, type ReservationList,
+  type ReservationNoteInput, type ReservationDetail, type ReservationFilters, type ReservationList,
   type ReservationSettings, type ReservationSettingsInput, type ReservationStatus,
 } from './reservations-client';
 import './reservations-page.css';
@@ -18,10 +19,14 @@ type FilterDraft = { status: ReservationStatus | ''; from: string; to: string };
 type ActionDraft = {
   action: Action; targetId: string; reference: string; revision: number; reason: string; reviewed: boolean;
 };
+type NoteDraft = { targetId: string; revision: number; note: string };
 type SettingsDraft = { notice: string; revision: number; reviewed: boolean };
 type Attempt = Readonly<{
   kind: 'decision'; restaurantId: string; targetId: string; reference: string;
   key: string; body: Readonly<ReservationDecisionInput>;
+}> | Readonly<{
+  kind: 'note'; restaurantId: string; targetId: string; reference: string;
+  key: string; body: Readonly<ReservationNoteInput>;
 }> | Readonly<{
   kind: 'cancel'; restaurantId: string; targetId: string; reference: string;
   key: string; body: Readonly<ReservationCancelInput>;
@@ -40,6 +45,11 @@ function formatInstant(value: string, timezone: string): string {
     timeZone: timezone, month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
   }).format(new Date(value));
 }
+function waitingLabel(item: MerchantReservationView): string {
+  if (new Date(item.requested_start_at).getTime() < Date.now()) return 'Visit time passed · reply needed';
+  const minutes = Math.max(0, Math.floor((Date.now() - new Date(item.created_at).getTime()) / 60_000));
+  return minutes < 60 ? `Waiting ${minutes} min` : minutes < 1440 ? `Waiting ${Math.floor(minutes / 60)} hr` : `Waiting ${Math.floor(minutes / 1440)} days`;
+}
 function actionAllowed(status: ReservationStatus, action: Action): boolean {
   return status === 'pending' || (status === 'confirmed' && action === 'cancel');
 }
@@ -52,7 +62,6 @@ function noticeError(draft: SettingsDraft): string | null {
   return Array.from(draft.notice.trim()).length > 2000 ? 'Use no more than 2,000 characters for the notice.' : null;
 }
 function enableBlock(settings: ReservationSettings): string | null {
-  if (settings.enabled) return null;
   if (!settings.timezone) return 'Set a timezone in restaurant details before enabling requests.';
   if (!settings.intervals.length) return 'Save at least one opening-hours interval before enabling requests.';
   return null;
@@ -67,7 +76,8 @@ export function ReservationsListView({ items, selectedId, onSelect, disabled = f
     {items.map(item => <li key={item.id}>
       <button className={`rs-row${selectedId === item.id ? ' rs-row-selected' : ''}`} type="button"
         aria-pressed={selectedId === item.id} disabled={disabled} onClick={() => onSelect(item.id)}>
-        <span className="rs-row-top"><strong>{item.guest_name}</strong><span className="rs-status">{statusLabels[item.status]}</span></span>
+        <span className="rs-row-top"><strong>{item.guest_name}</strong><span className={`rs-status rs-status-${item.status}`}>{statusLabels[item.status]}</span></span>
+        {item.status === 'pending' && <span className="rs-pending-age">{waitingLabel(item)}</span>}
         <span className="rs-row-time">{formatInstant(item.requested_start_at, item.timezone)}</span>
         <span className="rs-row-bottom"><span>{item.party_size} {item.party_size === 1 ? 'guest' : 'guests'}</span><span className="rs-reference">{item.reference}</span></span>
       </button>
@@ -77,15 +87,15 @@ export function ReservationsListView({ items, selectedId, onSelect, disabled = f
 export function ReservationDetailView({ detail }: { detail: ReservationDetail }) {
   const reservation = detail.reservation;
   return <div className="rs-detail-content">
-    <div className="rs-detail-title"><div><p className="rs-eyebrow">{reservation.reference}</p><h3>{reservation.guest_name}</h3></div><span className="rs-status">{statusLabels[reservation.status]}</span></div>
+    <div className="rs-detail-title"><div><p className="rs-eyebrow">{reservation.reference}</p><h3>{reservation.guest_name}</h3></div><span className={`rs-status rs-status-${reservation.status}`}>{statusLabels[reservation.status]}</span></div>
     <div className="rs-request-time"><strong>{formatInstant(reservation.requested_start_at, reservation.timezone)}</strong>
       <p>{reservation.party_size} {reservation.party_size === 1 ? 'guest' : 'guests'} · {reservation.restaurant_name}</p>
       <p className="rs-muted">Displayed in {reservation.timezone}. Original local request snapshot: {reservation.local_date} at {reservation.local_time}.</p>
     </div>
-    <dl className="rs-contact"><div><dt>Email</dt><dd>{reservation.guest_email ?? 'Not provided'}</dd></div>
-      <div><dt>Phone</dt><dd>{reservation.guest_phone ?? 'Not provided'}</dd></div></dl>
+    <dl className="rs-contact"><div><dt>Email</dt><dd>{reservation.guest_email ? <a href={`mailto:${reservation.guest_email}`}>{reservation.guest_email}</a> : 'Not provided'}</dd></div>
+      <div><dt>Phone</dt><dd>{reservation.guest_phone ? <a href={`tel:${reservation.guest_phone}`}>{reservation.guest_phone}</a> : 'Not provided'}</dd></div></dl>
     <section className="rs-note"><h4>Guest note</h4><p>{reservation.note || 'No guest note.'}</p></section>
-    <section className="rs-note"><h4>Internal note</h4><p>{reservation.internal_note || 'No internal note.'}</p><p className="rs-muted">Read-only. This interface does not edit internal notes.</p></section>
+    <section className="rs-note"><h4>Internal note</h4><p>{reservation.internal_note || 'No internal note.'}</p><p className="rs-muted">Only your restaurant team can see this note.</p></section>
     <section className="rs-note"><h4>Decision reason</h4><p>{reservation.decision_reason || 'No reason recorded.'}</p></section>
     <dl className="rs-meta"><div><dt>Created</dt><dd>{formatInstant(reservation.created_at, reservation.timezone)}</dd></div>
       <div><dt>Updated</dt><dd>{formatInstant(reservation.updated_at, reservation.timezone)}</dd></div>
@@ -94,7 +104,7 @@ export function ReservationDetailView({ detail }: { detail: ReservationDetail })
       <div><dt>Revision</dt><dd>{reservation.revision}</dd></div></dl>
     <section className="rs-history"><h4>Request history</h4><p className="rs-muted">Most recent first · up to 50 events</p>
       {!detail.events.length ? <p>No history events returned.</p> : <ol>{detail.events.map(event => <li key={event.reservation_revision}>
-        <div><strong>{event.event_type === 'created' ? 'Request received' : statusLabels[event.to_status]}</strong><span className="rs-muted">Revision {event.reservation_revision} · {event.actor_type}</span></div>
+        <div><strong>{event.event_type === 'created' ? 'Request received' : event.event_type === 'details_updated' ? 'Internal note updated' : statusLabels[event.to_status]}</strong><span className="rs-muted">Revision {event.reservation_revision} · {event.actor_type}</span></div>
         <time dateTime={event.created_at}>{formatInstant(event.created_at, reservation.timezone)}</time>
         <p>{event.from_status ? `${statusLabels[event.from_status]} → ` : ''}{statusLabels[event.to_status]}</p>
       </li>)}</ol>}
@@ -120,6 +130,8 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   const detailFresh = useRef(false);
   const settingsFresh = useRef(false);
   const actionRef = useRef<ActionDraft | null>(null);
+  const noteRef = useRef<NoteDraft | null>(null);
+  const [noteDraft, setNoteDraft] = useState<NoteDraft | null>(null);
   const settingsDraftRef = useRef<SettingsDraft | null>(null);
   const attemptRef = useRef<Attempt | null>(null);
   const uncertainAttempts = useRef(new WeakSet<Attempt>());
@@ -140,6 +152,8 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsStale, setSettingsStale] = useState(true);
+  const [publicSite, setPublicSite] = useState<'loading' | 'ready' | 'missing' | 'unknown'>('loading');
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [actionDraft, setActionDraft] = useState<ActionDraft | null>(null);
   const [settingsDraft, setSettingsDraft] = useState<SettingsDraft | null>(null);
   const [attempt, setAttempt] = useState<Attempt | null>(null);
@@ -150,12 +164,13 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   const [writeError, setWriteError] = useState<string | null>(null);
 
   function reportDirty() {
-    const next = !!(actionRef.current || settingsDraftRef.current || attemptRef.current);
+    const next = !!(actionRef.current || noteRef.current || settingsDraftRef.current || attemptRef.current);
     if (dirtyRef.current !== next) {
       dirtyRef.current = next;
       propsRef.current.onDirtyChange(next);
     }
   }
+  function putNote(value: NoteDraft | null) { noteRef.current = value; setNoteDraft(value); reportDirty(); }
   function putAction(value: ActionDraft | null) { actionRef.current = value; setActionDraft(value); reportDirty(); }
   function putSettingsDraft(value: SettingsDraft | null) { settingsDraftRef.current = value; setSettingsDraft(value); reportDirty(); }
   function putAttempt(value: Attempt | null) { attemptRef.current = value; setAttempt(value); reportDirty(); }
@@ -175,14 +190,15 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     return canRead() && flight.epoch === epoch.current && reads.current[slot] === flight && !flight.controller.signal.aborted;
   }
   function resetPages() { cursorsRef.current = [undefined]; pageRef.current = 0; setPage(0); }
-  async function loadList(cursor?: string) {
+  async function loadList(cursor?: string, background = false) {
     const flight = startRead('list');
     if (!flight) return;
     const filter = { ...appliedRef.current };
-    setList(null); setListLoading(true); setListError(null);
+    if (!background) { setList(null); setListLoading(true); }
+    setListError(null);
     try {
       const result = await reservationsClient.list(propsRef.current.restaurantId, filter, cursor, flight.controller.signal);
-      if (currentRead('list', flight)) setList(result);
+      if (currentRead('list', flight)) { setList(result); setUpdatedAt(new Date()); }
     } catch (error) {
       if (currentRead('list', flight)) setListError(reservationErrorMessage(error));
     } finally {
@@ -265,9 +281,35 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     // 未知写入结果需要手动核查；重新激活页面不会重放写请求。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, restaurantId]);
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    void websiteApi.get(restaurantId, controller.signal).then(result => {
+      if (!controller.signal.aborted) setPublicSite(result.publication.deployment_mode === 'hosted' && safePublicationUrl(result.publication.url, result.publication.slug, result.publication.deployment_mode) ? 'ready' : 'missing');
+    }).catch(() => { if (!controller.signal.aborted) setPublicSite('unknown'); });
+    let timer: number;
+    const refresh = async () => {
+      if (controller.signal.aborted) return;
+      if (typeof document !== 'undefined' && !document.hidden && canRead() && !propsRef.current.busy && !writeFlight.current && !dirtyRef.current && !reads.current.list) {
+        await loadList(cursorsRef.current[pageRef.current], true);
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(() => void refresh(), 30_000);
+    };
+    timer = window.setTimeout(() => void refresh(), 30_000);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [active, restaurantId]);
+  function quickFilter(kind: 'pending' | 'today' | 'week' | 'all') {
+    if (!canRead() || writeFlight.current) return;
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: settings?.timezone ?? 'UTC' }).format(new Date());
+    const end = new Date(`${today}T12:00:00Z`); end.setUTCDate(end.getUTCDate() + 6);
+    const next: FilterDraft = { status: kind === 'pending' ? 'pending' : '', from: kind === 'today' || kind === 'week' ? today : '', to: kind === 'today' ? today : kind === 'week' ? end.toISOString().slice(0, 10) : '' };
+    setFilters(next);
+    const query: ReservationFilters = { ...(next.status ? { status: next.status } : {}), ...(next.from ? { from: next.from, to: next.to } : {}) };
+    appliedRef.current = query; setApplied(query); resetPages(); void loadList();
+  }
 
   function selectRecord(id: string) {
-    if (!canRead() || writeFlight.current || attemptRef.current || actionRef.current) return;
+    if (!canRead() || writeFlight.current || attemptRef.current || actionRef.current || noteRef.current) return;
     selectedRef.current = id; setSelectedId(id); setWriteError(null); setMessage(null);
     void loadDetail(id);
   }
@@ -293,7 +335,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   }
   function chooseAction(action: Action) {
     const current = detailRef.current?.reservation;
-    if (!canRead() || propsRef.current.busy || writeFlight.current || attemptRef.current || actionRef.current ||
+    if (!canRead() || propsRef.current.busy || writeFlight.current || attemptRef.current || actionRef.current || noteRef.current ||
         !detailFresh.current || !current || !actionAllowed(current.status, action)) return;
     setMessage(null); setWriteError(null);
     if (action === 'confirm') {
@@ -340,7 +382,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
   function toggleRequests(enabled: boolean) {
     const current = settingsRef.current;
     if (!canRead() || propsRef.current.busy || writeFlight.current || attemptRef.current || !settingsFresh.current ||
-        !current || current.enabled === enabled || enableBlock(current)) return;
+        !current || current.enabled === enabled || (enabled && enableBlock(current))) return;
     saveSettings('toggle', { enabled, notice: current.notice, expected_revision: current.restaurant_revision });
   }
   function editSettings() {
@@ -393,8 +435,10 @@ export default function ReservationsPage(props: ReservationsPageProps) {
         setMessage(target.source === 'notice' ? 'Guest notice saved.' : `Guest reservation requests are ${result.enabled ? 'enabled' : 'disabled'}.`);
       } else {
         if (target.kind === 'decision') await reservationsClient.decide(target.restaurantId, target.targetId, target.body, target.key, flight.controller.signal);
+        else if (target.kind === 'note') await reservationsClient.updateNote(target.restaurantId, target.targetId, target.body, target.key, flight.controller.signal);
         else await reservationsClient.cancel(target.restaurantId, target.targetId, target.body, target.key, flight.controller.signal);
         if (!isCurrent()) return;
+        if (target.kind === 'note') putNote(null);
         putAction(null); setMessage('The reservation update was acknowledged. Refreshing the current record.');
         void loadDetail(target.targetId);
       }
@@ -416,7 +460,7 @@ export default function ReservationsPage(props: ReservationsPageProps) {
         }
       } else {
         uncertainAttempts.current.add(target);
-        setAttemptMessage('The original result is still unknown, even if a retry was rejected. The target, request body, and UUID remain frozen. Refresh to verify or explicitly abandon tracking after review.');
+        setAttemptMessage('The original result is still unknown, even if a retry was rejected. Your original request is retained. Refresh to verify or explicitly abandon tracking after review.');
       }
     } finally {
       // 旧请求的 finally 不能释放暂停后新请求持有的全局锁。
@@ -446,13 +490,13 @@ export default function ReservationsPage(props: ReservationsPageProps) {
       else if (settingsDraftRef.current?.reviewed) putSettingsDraft({ ...settingsDraftRef.current, reviewed: false });
       reads.current.settings?.controller.abort(); delete reads.current.settings; setSettingsLoading(false);
       settingsFresh.current = false; setSettingsStale(true);
-    } else { putAction(null); detailFresh.current = false; setDetailStale(true); }
+    } else { putAction(null); if (target.kind === 'note') putNote(null); detailFresh.current = false; setDetailStale(true); }
     putAttempt(null); setAttemptMessage(null); setAbandonReview(false); setWriteError(null);
     setMessage('Request tracking discarded. This does not undo a server-side change. Refresh before starting another operation.');
   }
   const readDisabled = !active || writing;
   const editDisabled = !active || busy || writing || !!attempt;
-  const selectionDisabled = readDisabled || !!attempt || !!actionDraft;
+  const selectionDisabled = readDisabled || !!attempt || !!actionDraft || !!noteDraft;
   const actionMismatch = !!(actionDraft && detail && (actionDraft.targetId !== detail.reservation.id || actionDraft.revision !== detail.reservation.revision || !actionAllowed(detail.reservation.status, actionDraft.action)));
   const settingsMismatch = !!(settingsDraft && settings && settingsDraft.revision !== settings.restaurant_revision);
   const enableBlocked = settings && !settingsStale ? enableBlock(settings) : null;
@@ -469,8 +513,8 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     {attempt && <section className="rs-attempt" aria-labelledby={`${fieldId}-attempt`}>
       <div className="rs-section-heading"><h2 id={`${fieldId}-attempt`}>{writing ? 'Request in progress' : 'Unverified request'}</h2><span className="rs-status">{attempt.kind === 'settings' ? 'Settings' : attempt.reference}</span></div>
       <p role="status">{attemptMessage}</p>
-      <dl className="rs-meta"><div><dt>Target</dt><dd>{attempt.kind === 'settings' ? 'Reservation settings' : attempt.targetId}</dd></div>
-        <div><dt>Request UUID</dt><dd className="rs-code">{attempt.key}</dd></div></dl>
+      <details><summary>Diagnostic details</summary><dl className="rs-meta"><div><dt>Target</dt><dd>{attempt.kind === 'settings' ? 'Reservation settings' : attempt.targetId}</dd></div>
+        <div><dt>Request UUID</dt><dd className="rs-code">{attempt.key}</dd></div></dl></details>
       <details className="rs-frozen-body"><summary>Inspect frozen request body</summary><pre>{JSON.stringify(attempt.body, null, 2)}</pre></details>
       {attempt.kind === 'settings' && <p className="rs-muted">Settings PATCH uses the shared restaurant revision, not server-side idempotent replay. An exact retry may return a revision conflict if the original save completed.</p>}
       <div className="rs-buttons"><button className="rs-button" type="button" disabled={readDisabled || detailLoading || settingsLoading} onClick={() => void verifyAttempt()}>Refresh to verify</button>
@@ -482,13 +526,13 @@ export default function ReservationsPage(props: ReservationsPageProps) {
     </section>}
     <section className="rs-availability" aria-label="Reservation request availability" aria-busy={settingsLoading}>
       <div className="rs-section-heading"><label className="rs-checkbox"><input type="checkbox" checked={settings?.enabled ?? false}
-        disabled={editDisabled || settingsLoading || settingsStale || !settings || !!enableBlocked} aria-describedby={`${fieldId}-availability`}
+        disabled={editDisabled || settingsLoading || settingsStale || !settings || (!settings.enabled && !!enableBlocked)} aria-describedby={`${fieldId}-availability`}
         onChange={event => toggleRequests(event.target.checked)} />Accept guest reservation requests</label>
-        <p id={`${fieldId}-availability`} className="rs-muted" role="status">{settingsLoading ? 'Loading current settings…' : settingsStale ? 'Refresh settings before making a change.' : enableBlocked || (settings?.enabled ? 'Requests are enabled.' : 'Requests are disabled.')}</p>
+        <p id={`${fieldId}-availability`} className="rs-muted" role="status">{settingsLoading ? 'Loading current settings…' : settingsStale ? 'Refresh settings before making a change.' : enableBlocked ? `Setup incomplete: ${enableBlocked}` : !settings?.enabled ? 'Requests are paused.' : publicSite === 'ready' ? 'Ready to receive requests. Each request needs your confirmation.' : publicSite === 'loading' ? 'Checking your public website…' : publicSite === 'unknown' ? 'Could not verify your public website. Check the Preview panel.' : 'Publish your website to receive public requests.'}</p>
         <button className="rs-button rs-button-text" type="button" disabled={readDisabled || settingsLoading || !!attempt} onClick={() => { if (!attemptRef.current) void loadSettings(); }}>Refresh settings</button></div>
       {settingsError && <p className="rs-error" role="alert">{settingsError}</p>}
     </section>
-    <form className="rs-filters" onSubmit={event => { event.preventDefault(); applyFilters(); }}>
+    <nav className="rs-quick-filters" aria-label="Quick reservation filters">{(['pending', 'today', 'week', 'all'] as const).map(kind => <button type="button" className="rs-button" disabled={readDisabled} key={kind} onClick={() => quickFilter(kind)}>{{ pending: 'Needs response', today: 'Today', week: 'Next 7 days', all: 'All requests' }[kind]}</button>)}</nav><p className="rs-muted" role="status">{updatedAt ? `Updated ${updatedAt.toLocaleTimeString()} · refreshes every 30 seconds while you are not editing` : 'Loading requests…'}</p><form className="rs-filters" onSubmit={event => { event.preventDefault(); applyFilters(); }}>
       <label htmlFor={`${fieldId}-status`}>Status<select id={`${fieldId}-status`} value={filters.status} disabled={readDisabled}
         onChange={event => setFilters({ ...filters, status: event.target.value as FilterDraft['status'] })}>
         <option value="">All statuses</option><option value="pending">Pending</option><option value="confirmed">Confirmed</option><option value="declined">Declined</option><option value="cancelled">Cancelled</option></select></label>
@@ -515,7 +559,8 @@ export default function ReservationsPage(props: ReservationsPageProps) {
           : detailError ? <div className="rs-empty"><p className="rs-error" role="alert">{detailError}</p><p>Use Refresh details to try again.</p></div>
           : detail ? <><ReservationDetailView detail={detail} />
             {detailStale && <p className="rs-notice">These details need to be refreshed before a new change.</p>}
-            {!actionDraft && !attempt && <div className="rs-actions"><h4>Choose an action</h4>
+            {!actionDraft && !attempt && !noteDraft && <button className="rs-button" type="button" disabled={editDisabled || detailStale} onClick={() => putNote({ targetId: detail.reservation.id, revision: detail.reservation.revision, note: detail.reservation.internal_note ?? '' })}>Edit internal note</button>}
+            {!actionDraft && !attempt && !noteDraft && <div className="rs-actions"><h4>Choose an action</h4>
               {detail.reservation.status === 'pending' ? <div className="rs-buttons">
                 <button className="rs-button rs-button-primary" type="button" disabled={editDisabled || detailStale} onClick={() => chooseAction('confirm')}>Confirm</button>
                 <button className="rs-button" type="button" disabled={editDisabled || detailStale} onClick={() => chooseAction('decline')}>Decline</button>
@@ -524,6 +569,17 @@ export default function ReservationsPage(props: ReservationsPageProps) {
                   : <p>This request is {statusLabels[detail.reservation.status].toLowerCase()}. No further decision is available.</p>}
             </div>}</>
             : <div className="rs-empty"><h3>Select a request</h3><p>Contact details, notes, and request history will appear here.</p></div>}
+        {noteDraft && <section className="rs-editor"><h3>Edit internal note</h3>
+          <label>Internal note<textarea maxLength={1000} value={noteDraft.note} disabled={editDisabled} onChange={event => putNote({ ...noteDraft, note: event.target.value })} /></label>
+          <p className="rs-muted">Only visible to your team. Up to 1,000 characters.</p>
+          {detail && detail.reservation.revision !== noteDraft.revision && <p className="rs-error">This request changed. Your draft is kept; discard it and review the latest record before editing again.</p>}
+          <button className="rs-button rs-button-primary" type="button" disabled={editDisabled || detailLoading || detailStale || detail?.reservation.revision !== noteDraft.revision} onClick={() => {
+            if (!detail || !detailFresh.current || writeFlight.current || attemptRef.current) return;
+            const next: Attempt = Object.freeze({ kind: 'note', restaurantId, targetId: noteDraft.targetId, reference: detail.reservation.reference, key: crypto.randomUUID(), body: Object.freeze({ expected_revision: noteDraft.revision, note: noteDraft.note }) });
+            putAttempt(next); void sendAttempt(next);
+          }}>Save internal note</button>
+          <button className="rs-button" type="button" disabled={editDisabled} onClick={() => putNote(null)}>Discard note draft</button>
+        </section>}
         {actionDraft && <section className="rs-editor" aria-labelledby={`${fieldId}-action`}>
           <h3 id={`${fieldId}-action`}>{actionLabels[actionDraft.action]}</h3><p>{actionDraft.reference} · expected revision {actionDraft.revision}</p>
           <label htmlFor={`${fieldId}-reason`}>Reason{actionDraft.action === 'decline' ? ' (required)' : ' (optional)'}<textarea id={`${fieldId}-reason`} rows={3} value={actionDraft.reason}

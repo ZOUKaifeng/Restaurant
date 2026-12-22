@@ -299,6 +299,11 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
       slug: fixture.slug, url: `${siteOrigin}/s/${fixture.slug}`, deployment_mode: 'hosted' });
     const publicPage = await get(hosted, fixture);
     assert.equal(publicPage.statusCode, 200); assert.match(publicPage.body, /托管历史餐厅/);
+    assert.equal(publicPage.headers['x-robots-tag'], 'index, follow');
+    assert.match(publicPage.body, /rel="canonical"/);
+    assert.match(publicPage.body, /property="og:title"/);
+    assert.match(publicPage.body, /itemtype="https:\/\/schema.org\/Restaurant"/);
+    assert.doesNotMatch(publicPage.body, /<script/i);
     assert.ok(publicPage.headers['set-cookie'] === undefined, '公共页不得签发会话，不输出 cookie');
     assert.deepEqual(await immutableState(fixture), before);
     assert.deepEqual(await counts(fixture), { actions: 1, audits: 1, versions: 1 });
@@ -601,7 +606,7 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
     assert.deepEqual((await owner.query('SELECT status,revision FROM reservations WHERE restaurant_id=$1', [fixture.rid])).rows,
       [{ status: 'pending', revision: 1 }]);
     const saved = await reservationCounts();
-    assert.deepEqual(saved, { reservations: 1, events: 1, tokens: 1, mails: 1 });
+    assert.deepEqual(saved, { reservations: 1, events: 1, tokens: 1, mails: 2 });
     const replay = await form(production, fixture, values, headers);
     assert.equal(replay.statusCode, 200);
     assertReferrerPolicy(replay, 'no-referrer');
@@ -629,7 +634,7 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
     const missing = await get(production, fixture, '/reserve?unknown=1');
     assert.equal(missing.statusCode, 404);
     assert.equal(missing.headers['referrer-policy'], 'no-referrer');
-    assert.deepEqual(await reservationCounts(), { reservations: 1, events: 2, tokens: 1, mails: 2 });
+    assert.deepEqual(await reservationCounts(), { reservations: 1, events: 2, tokens: 1, mails: 3 });
   });
 
   test('同 Host 错误 HTTP 协议、后台 Origin 与恶意 Origin 写请求均为 403；缺 Origin 仅保留旧表单行为', async () => {
@@ -720,6 +725,7 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
     const token = decryptToken(row, hosted.config);
     assert.ok(!JSON.stringify(row.payload).includes(token), '公开邮件 payload 不得包含管理令牌');
     assert.equal((await owner.query('SELECT status FROM reservations WHERE id=$1', [row.reservation_id])).rows[0].status, 'pending');
+    await owner.query("UPDATE email_outbox SET available_at=now()-interval '1 second' WHERE id=$1", [row.id]);
     const entered = gate(), finish = gate(), providerId = '12345678-1234-4234-8234-123456789abc';
     const calls: Array<{ input: Parameters<typeof fetch>[0]; init: RequestInit | undefined }> = [];
     const fetcher: typeof fetch = async (input, init) => {
@@ -750,7 +756,9 @@ describe('共享 HTTPS hosted 站点发布隔离', { concurrency: false, timeout
       assert.equal(accepted.provider_message_id, providerId); assert.equal(accepted.sensitive_payload_ciphertext, null);
       assert.equal(accepted.lease_token, null); assert.equal(accepted.lease_expires_at, null);
       assert.notEqual(accepted.status, 'delivered');
-      assert.equal(await runMailBatch(pool, config, fetcher), 'idle'); assert.equal(calls.length, 1);
+      assert.equal(await runMailBatch(pool, config, fetcher), 'accepted');
+      assert.equal(JSON.parse(String(calls[1]!.init?.body)).TextBody.includes('/app/reservations?restaurant='), true);
+      assert.equal(await runMailBatch(pool, config, fetcher), 'idle'); assert.equal(calls.length, 2);
       // 只撤销公共指针，不修改 immutable 版本或已有预约权限。
       await owner.query("UPDATE website_publications SET deployment_mode='unconfigured',revision=revision+1 WHERE restaurant_id=$1", [fixture.rid]);
       assert.equal((await get(hosted, fixture)).statusCode, 404);

@@ -13,8 +13,8 @@ import { isIP } from 'node:net';
 import { installSiteAnalytics } from './analytics-site.js';
 import { reservationPrivacyNotice } from './reservation-privacy.js';
 import {
-  cancelGuestReservation, createReservation, readPublicSite, readReservationByToken,
-  type PublicSite, type ReservationRecord,
+  cancelGuestReservation, createReservation, readPublicSite, readReservationByToken, readSettings, withinBusinessHours,
+  type PublicSite, type ReservationRecord, type ReservationInterval,
 } from './reservation-access.js';
 
 export function rewritePublicAssetReferences(html: string, urls: ReadonlyMap<string, string>): string {
@@ -33,6 +33,15 @@ export function rewritePublicAssetReferences(html: string, urls: ReadonlyMap<str
   visit(doc);
   return serialize(doc);
 }
+export function addPublishedMetadata(html: string, site: Awaited<ReturnType<typeof readPublicWebsite>> & {}, origin: string): string {
+  const url = new URL(`/s/${site.slug}`, origin).href;
+  const restaurant = site.snapshot.restaurant;
+  const photo = site.assets.find(asset => ['image/jpeg', 'image/png'].includes(asset.mime_type));
+  const tags = `<link rel="canonical" href="${escapeHtml(url)}"><meta property="og:type" content="website"><meta property="og:title" content="${escapeHtml(restaurant.name)}"><meta property="og:description" content="${escapeHtml((restaurant.description ?? '').slice(0, 240))}"><meta property="og:url" content="${escapeHtml(url)}">${photo ? `<meta property="og:image" content="${escapeHtml(new URL(`/s/${site.slug}/media/${photo.id}?version=${site.version_id}`, origin).href)}">` : ''}`;
+  // Add only trusted server-generated metadata; generated scripts stay forbidden.
+  const facts = `<div hidden itemscope itemtype="https://schema.org/Restaurant"><meta itemprop="name" content="${escapeHtml(restaurant.name)}"><link itemprop="url" href="${escapeHtml(url)}">${restaurant.description ? `<meta itemprop="description" content="${escapeHtml(restaurant.description)}">` : ''}</div>`;
+  return html.replace('</head>', `${tags}</head>`).replace('</body>', `${facts}</body>`);
+}
 
 const RESERVATION_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; script-src 'none'";
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -41,7 +50,7 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!));
 }
 function page(title: string, body: string, referrerPolicy: 'no-referrer' | 'origin' = 'no-referrer'): string {
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="${referrerPolicy}"><title>${escapeHtml(title)}</title><style>*{box-sizing:border-box}body{margin:0;background:#fff;color:#242820;font:15px/1.7 system-ui,-apple-system,"PingFang SC",sans-serif}main{max-width:560px;margin:0 auto;padding:44px 20px 72px}a{color:inherit}.back{font-size:13px;color:#6b7268;text-decoration:none}h1{font-size:24px;font-weight:500;margin:18px 0 8px}p{margin:0 0 14px}.notice{color:#5f6659;font-size:14px}form{display:grid;gap:14px;margin-top:24px}label{display:grid;gap:6px;font-size:13px}input,textarea,button{font:inherit}input,textarea{padding:10px 12px;border:1px solid #cfd4c9;border-radius:2px;background:#fff;color:inherit;width:100%}textarea{min-height:84px;resize:vertical}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:520px){.row{grid-template-columns:1fr}}.check{display:flex;gap:10px;align-items:flex-start;font-size:13px}.check input{width:auto;margin-top:4px}button{margin-top:6px;padding:13px 18px;border:1px solid #242820;background:#242820;color:#fff;border-radius:2px;cursor:pointer}.error{border-left:2px solid #b4472f;padding-left:12px;color:#8c3624;font-size:14px}.fine{color:#7a8176;font-size:12px;margin-top:18px}dl{display:grid;grid-template-columns:110px 1fr;gap:8px 14px;margin:22px 0}dt{color:#7a8176;font-size:13px}dd{margin:0}.status{display:inline-block;padding:4px 10px;border:1px solid #cfd4c9;border-radius:2px;font-size:12px}</style></head><body><main>${body}</main></body></html>`;
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="${referrerPolicy}"><title>${escapeHtml(title)}</title><style>*{box-sizing:border-box}body{margin:0;background:#fff;color:#242820;font:15px/1.7 system-ui,-apple-system,"PingFang SC",sans-serif}main{max-width:560px;margin:0 auto;padding:44px 20px 72px}a{color:inherit}.back{font-size:13px;color:#6b7268;text-decoration:none}h1{font-size:24px;font-weight:500;margin:18px 0 8px}p{margin:0 0 14px}.notice{color:#5f6659;font-size:14px}form{display:grid;gap:14px;margin-top:24px}label{display:grid;gap:6px;font-size:13px}input,textarea,button,select{font:inherit}input,textarea,select{padding:10px 12px;border:1px solid #cfd4c9;border-radius:2px;background:#fff;color:inherit;width:100%}textarea{min-height:84px;resize:vertical}.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:520px){.row{grid-template-columns:1fr}}.check{display:flex;gap:10px;align-items:flex-start;font-size:13px}.check input{width:auto;margin-top:4px}button{margin-top:6px;padding:13px 18px;border:1px solid #242820;background:#242820;color:#fff;border-radius:2px;cursor:pointer}.error{border-left:2px solid #b4472f;padding-left:12px;color:#8c3624;font-size:14px}.fine{color:#7a8176;font-size:12px;margin-top:18px}dl{display:grid;grid-template-columns:110px 1fr;gap:8px 14px;margin:22px 0}dt{color:#7a8176;font-size:13px}dd{margin:0}.status{display:inline-block;padding:4px 10px;border:1px solid #cfd4c9;border-radius:2px;font-size:12px}</style></head><body><main>${body}</main></body></html>`;
 }
 // Native POST navigation under no-referrer produces Origin: null in Chrome.
 // Form documents use origin-only policy: preserve the site's origin for CSRF checks,
@@ -102,13 +111,30 @@ function parseForm(body: Record<string, unknown>, site: PublicSite) {
     privacy_notice_version: site.privacy_notice_version!, privacy_consent: true as const, utc_offset_minutes: null },
     idempotencyKey };
 }
-function formPage(site: PublicSite, slug: string, values: Record<string, string>, error?: string): string {
-  const tomorrow = new Intl.DateTimeFormat('en-CA', { timeZone: site.timezone ?? 'UTC' }).format(new Date(Date.now() + 86400000));
+function formPage(site: PublicSite, slug: string, values: Record<string, string>, error?: string, intervals: ReservationInterval[] = []): string {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: site.timezone ?? 'UTC' }).format(new Date());
+  const maxDate = new Date(`${today}T12:00:00Z`); maxDate.setUTCDate(maxDate.getUTCDate() + 89);
+  const dateChoices = Array.from({ length: 90 }, (_, offset) => {
+    const date = new Date(`${today}T12:00:00Z`); date.setUTCDate(date.getUTCDate() + offset);
+    return date.toISOString().slice(0, 10);
+  }).filter(date => Array.from({ length: 96 }, (_, slot) => `${String(Math.floor(slot / 4)).padStart(2, '0')}:${String(slot % 4 * 15).padStart(2, '0')}`).some(time => withinBusinessHours(intervals, date, time)));
+  const selectedDate = values.local_date && dateChoices.includes(values.local_date) ? values.local_date : dateChoices[0] ?? today;
+  const earliest = new Date(Date.now() + 16 * 60_000);
+  const earliestDate = new Intl.DateTimeFormat('en-CA', { timeZone: site.timezone ?? 'UTC' }).format(earliest);
+  const earliestTime = new Intl.DateTimeFormat('en-GB', { timeZone: site.timezone ?? 'UTC', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(earliest);
+  const times = Array.from({ length: 96 }, (_, slot) => `${String(Math.floor(slot / 4)).padStart(2, '0')}:${String(slot % 4 * 15).padStart(2, '0')}`)
+    .filter(time => withinBusinessHours(intervals, selectedDate, time) && `${selectedDate}T${time}` >= `${earliestDate}T${earliestTime}`);
+  const schedule = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'].map((day, index) => {
+    const rows = intervals.filter(row => row.weekday === index + 1);
+    return `<li>${day}: ${rows.length ? rows.map(row => `${escapeHtml(row.opens_at_local)}–${escapeHtml(row.closes_at_local)}${row.closes_day_offset ? ' (next day)' : ''}`).join(', ') : 'Closed'}</li>`;
+  }).join('');
+  const chooseDate = `<form method="get" action="/s/${escapeHtml(slug)}/reserve"><label>Choose a visit date<select name="date">${dateChoices.map(date => `<option value="${date}"${date === selectedDate ? ' selected' : ''}>${date}</option>`).join('')}</select></label><button type="submit">Show request times</button></form>`;
+  const dateAndTime = `<div class="row"><label>Date<input type="date" name="local_date" required readonly min="${today}" max="${maxDate.toISOString().slice(0, 10)}" value="${escapeHtml(selectedDate)}"></label><label>Time<select name="local_time" required>${times.map(time => `<option value="${time}"${time === values.local_time ? ' selected' : ''}>${time}</option>`).join('')}</select></label></div>`;
   const value = (name: string, fallback = '') => escapeHtml(values[name] ?? fallback);
   const notice = site.notice ? escapeHtml(site.notice) : 'Requests are not confirmed automatically. The restaurant will confirm or decline, and submitting does not guarantee a table.';
   const privacy = `<details id="reservation-privacy"><summary>${escapeHtml(reservationPrivacyNotice.title)}</summary>${reservationPrivacyNotice.sections.map(section =>
     `<h2>${escapeHtml(section.title)}</h2><p>${escapeHtml(section.text)}</p>`).join('')}</details>`;
-  return page('Reserve a table', `<a class="back" href="/s/${escapeHtml(slug)}">← ${escapeHtml(site.restaurant_name)}</a><h1>Reserve a table</h1><p class="notice">${notice}</p>${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}<form method="post" action="/s/${escapeHtml(slug)}/reserve"><input type="hidden" name="privacy_notice_version" value="${escapeHtml(site.privacy_notice_version ?? '')}"><input type="hidden" name="idempotency_key" value="${escapeHtml(values.idempotency_key ?? id('form'))}"><label>Name<input name="guest_name" maxlength="100" autocomplete="name" required value="${value('guest_name')}"></label><div class="row"><label>Email<input type="email" name="guest_email" maxlength="254" autocomplete="email" value="${value('guest_email')}"></label><label>Phone<input type="tel" name="guest_phone" maxlength="32" autocomplete="tel" value="${value('guest_phone')}"></label></div><p class="fine">Email or phone is required.</p><div class="row"><label>Date<input type="date" name="local_date" required value="${value('local_date', tomorrow)}"></label><label>Time<input type="time" name="local_time" required value="${value('local_time', '18:00')}"></label></div><div class="row"><label>Party size<input type="number" name="party_size" min="1" max="20" required value="${value('party_size', '2')}"></label><label>Notes<textarea name="note" maxlength="1000">${value('note')}</textarea></label></div>${privacy}<label class="check"><input type="checkbox" name="privacy_consent" value="true" required><span>I understand this is a request and the restaurant must confirm. I agree to the <a href="#reservation-privacy">reservation privacy notice</a>.</span></label><button type="submit">Send request</button></form><p class="fine">Your contact details are used only to handle this reservation request.</p>`, 'origin');
+  return page('Reserve a table', `<a class="back" href="/s/${escapeHtml(slug)}">← ${escapeHtml(site.restaurant_name)}</a><h1>Reserve a table</h1><p class="notice">${notice}</p>${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}<details><summary>Opening hours · ${escapeHtml(site.timezone ?? 'local time')}</summary><ul>${schedule}</ul></details>${chooseDate}<p class="fine">These are times you can request, not guaranteed seats. Choose another date above to see its times.</p>${times.length ? '' : '<p class="error">No request times remain for this date. Please choose another day.</p>'}<form method="post" action="/s/${escapeHtml(slug)}/reserve"><input type="hidden" name="privacy_notice_version" value="${escapeHtml(site.privacy_notice_version ?? '')}"><input type="hidden" name="idempotency_key" value="${escapeHtml(values.idempotency_key ?? id('form'))}"><label>Name<input name="guest_name" maxlength="100" autocomplete="name" required value="${value('guest_name')}"></label><div class="row"><label>Email<input type="email" name="guest_email" maxlength="254" autocomplete="email" value="${value('guest_email')}"></label><label>Phone<input type="tel" name="guest_phone" maxlength="32" autocomplete="tel" value="${value('guest_phone')}"></label></div><p class="fine">Email or phone is required.</p>${dateAndTime}<div class="row"><label>Party size<input type="number" name="party_size" min="1" max="20" required value="${value('party_size', '2')}"></label><label>Notes<textarea name="note" maxlength="1000">${value('note')}</textarea></label></div>${privacy}<label class="check"><input type="checkbox" name="privacy_consent" value="true" required><span>I understand this is a request and the restaurant must confirm. I agree to the <a href="#reservation-privacy">reservation privacy notice</a>.</span></label><button type="submit"${times.length ? '' : ' disabled'}>Send request</button></form><p class="fine">Your contact details are used only to handle this reservation request.</p>`, 'origin');
 }
 function managePage(token: string, row: ReservationRecord, restaurant: string, error?: string): string {
   const cancellable = row.status === 'pending' || row.status === 'confirmed';
@@ -181,17 +207,20 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
       const site = await readPublicWebsite(pool, slug, mode);
       if (!site) return reply.code(404).send('Website not found');
       const urls = new Map(site.assets.map(asset => [asset.id, `/s/${site.slug}/media/${asset.id}?version=${site.version_id}`]));
-      const html = rewritePublicAssetReferences(site.html, urls).replaceAll('__SITE_RESERVE__', `/s/${site.slug}/go/reserve`);
+      let html = rewritePublicAssetReferences(site.html, urls).replaceAll('__SITE_RESERVE__', `/s/${site.slug}/go/reserve`);
+      if (mode === 'hosted') { html = addPublishedMetadata(html, site, origin); reply.header('X-Robots-Tag', 'index, follow'); }
       analytics.track(request, reply, site, 'page_view');
       return reply.type('text/html; charset=utf-8').send(html);
     });
     app.get('/s/:slug/reserve', async (request, reply) => {
       const { slug } = request.params as { slug: string };
-      if (!SLUG.test(slug) || Object.keys(request.query as object).length) return reply.code(404).send('Website not found');
+      const query = request.query as Record<string, unknown>;
+      if (!SLUG.test(slug) || Object.keys(query).some(key => key !== 'date') || (query.date !== undefined && (typeof query.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(query.date) || !Number.isFinite(Date.parse(query.date))))) return reply.code(404).send('Website not found');
       const published = await readPublicWebsite(pool, slug, mode);
       const site = published ? await readPublicSite(pool, slug, mode) : null;
       if (!site || !site.enabled || !published) return reply.code(404).send('Website not found');
-      const html = formPage(site, slug, {});
+      const settings = await readSettings(pool, site.restaurant_id);
+      const html = formPage(site, slug, typeof query.date === 'string' ? { local_date: query.date } : {}, undefined, settings.intervals);
       analytics.track(request, reply, published, 'reservation_form_view');
       reservationFormHeaders(reply);
       return reply.type('text/html; charset=utf-8').send(html);
@@ -210,7 +239,7 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
         reservationFormHeaders(reply);
-        return reply.type('text/html; charset=utf-8').code(error.status).send(formPage(site, slug, values, formError(error)));
+        return reply.type('text/html; charset=utf-8').code(error.status).send(formPage(site, slug, values, formError(error), (await readSettings(pool, site.restaurant_id)).intervals));
       }
     });
     app.get('/r/:token', async (request, reply) => {

@@ -13,12 +13,14 @@ import WebsitePanel from './WebsitePanel';
 import type { Restaurant } from './types';
 import type { WebsiteJobStatus } from './website-types';
 import './agent-workspace.css';
+import AttachmentThumbnail from './AttachmentThumbnail';
+import { installDialogFocus } from './useDialogFocus';
 
 export interface AgentWorkspaceProps {
   id: string; active?: boolean; locales: string[]; busy: boolean; headerInTopbar?: boolean;
   onBusyChange: (value: boolean) => void; onDirtyChange: (value: boolean) => void; onUpdated: (restaurant: Restaurant) => void;
 }
-export const agentGuide = 'Share your restaurant name, opening hours, or a few photos and screenshots.';
+export const agentGuide = 'Start with your menu or opening hours. I’ll help you prepare a website you can review before publishing.';
 const labels: Record<string, string> = { read_workspace: 'Reading saved information', update_restaurant_info: 'Updating restaurant information',
   recognize_menu: 'Starting menu recognition', save_menu_draft: 'Saving menu draft', confirm_menu: 'Reviewing saved menu',
   generate_website: 'Starting website generation', prepare_publication: 'Preparing publication review', finish: 'Completing reply' };
@@ -77,13 +79,25 @@ async function readSnapshot(id: string, signal: AbortSignal, previous?: AgentSna
     need('restaurant') || need('hours') ? api.hours(id, signal) : previous!.hours,
     need('menu') ? menuApi.get(id, signal) : previous!.menu,
     need('website') || need('menu') ? websiteApi.get(id, signal) : previous!.website,
-    need('assets') ? assetApi.list(id, undefined, signal).then(page => page.items) : previous!.assets,
+    need('assets') ? readAllAssets(id, signal) : previous!.assets,
   ]);
   if (restaurant.etag !== hours.etag || restaurant.data.revision !== hours.data.restaurant_revision) throw new ApiError(412, 'REVISION_CONFLICT');
   if (need('menu') && (menu.draft?.revision ?? 0) !== website.menu.revision) throw new ApiError(412, 'MENU_REVISION_CONFLICT');
   if (previous && (restaurant.data.revision < previous.restaurant.data.revision || (menu.draft?.revision ?? 0) < (previous.menu.draft?.revision ?? 0)
     || website.publication.revision < previous.website.publication.revision)) throw new ApiError(412, 'REVISION_CONFLICT');
   return { restaurant, hours, menu, website, assets };
+}
+async function readAllAssets(id: string, signal: AbortSignal): Promise<Asset[]> {
+  const items = new Map<string, Asset>(), cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await assetApi.list(id, cursor, signal);
+    page.items.forEach(item => items.set(item.id, item));
+    if (!page.next_cursor) break;
+    if (cursors.has(page.next_cursor)) throw new ApiError(502, 'RESPONSE_INVALID');
+    cursors.add(page.next_cursor); cursor = page.next_cursor;
+  } while (!signal.aborted);
+  return [...items.values()];
 }
 function attemptKey(id: string) { return `conversation-attempt:${id}`; }
 function restoreAttempt(id: string): ConversationAttempt | null {
@@ -116,6 +130,10 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
   const [manualDirty, setManualDirty] = useState(false), [websiteDirty, setWebsiteDirty] = useState(false), [manualBusy, setManualBusy] = useState(false), [websiteBusy, setWebsiteBusy] = useState(false);
   const [stale, setStale] = useState(false), [discardPrompt, setDiscardPrompt] = useState(false), [editorEpoch, setEditorEpoch] = useState(0);
   const [reviewAction, setReviewAction] = useState<{ turnId: string; action: ConversationActionView } | null>(null), [reviewed, setReviewed] = useState(false), [cancelTarget, setCancelTarget] = useState<string | null>(null);
+  const closeDialog = useCallback(() => { if (!pending) { setReviewAction(null); setCancelTarget(null); setDiscardPrompt(false); } }, [pending]);
+  useEffect(() => installDialogFocus(!!reviewAction || !!cancelTarget || discardPrompt, closeDialog), [!!reviewAction, !!cancelTarget, discardPrompt, closeDialog]);
+  const followReplies = useRef(true);
+  const [newReply, setNewReply] = useState(false);
   const [reload, setReload] = useState(0), [acknowledged, setAcknowledged] = useState<string | null>(null), [storageWarning, setStorageWarning] = useState(false);
   const snapshotRef = useRef(snapshot), conversationRef = useRef(conversation), cursor = useRef('0'), attemptRef = useRef(attempt), attachmentsRef = useRef(attachments), ackRef = useRef(acknowledged);
   snapshotRef.current = snapshot; conversationRef.current = conversation; attemptRef.current = attempt; attachmentsRef.current = attachments; ackRef.current = acknowledged;
@@ -326,7 +344,10 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
       if (streamFlight.current === controller) streamFlight.current = null;
     };
   }, [id, active, visible, expired, streamTurnId, checkResult]);
-  useEffect(() => { bottom.current?.scrollIntoView?.({ block: 'end', behavior: 'instant' }); }, [conversation?.turns, pending, streamingPreview]);
+  useEffect(() => {
+    if (followReplies.current) bottom.current?.scrollIntoView?.({ block: 'end', behavior: 'instant' });
+    else setNewReply(true);
+  }, [conversation?.turns, pending, streamingPreview]);
   const hasWebsite = !!snapshot && (snapshot.website.versions.length > 0 || snapshot.website.publication.published_version_id !== null);
   const canShowRight = infoAvailable || hasWebsite;
   const waitingTurn = conversation?.turns.find(turn => turn.status === 'waiting_confirmation');
@@ -499,13 +520,13 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
   }
   if (expired) return <p role="alert">Session expired. Sign in again; no request will be replayed.</p>;
   return <section className={`agent-workspace${canShowRight && !collapsed ? ' agent-with-panel' : ''}`} aria-label="Restaurant agent workspace">
-    {canShowRight && snapshot && <aside className="agent-right" hidden={collapsed} aria-label="Restaurant details and preview"><header className="agent-panel-header"><div role="group" aria-label="Panel view"><button type="button" aria-pressed={view === 'info'} onClick={() => setView('info')}>Info</button><button type="button" aria-pressed={view === 'preview'} disabled={!hasWebsite} onClick={() => setView('preview')}>Preview</button></div><button type="button" aria-label="Collapse panel" onClick={() => setCollapsed(true)}>Collapse</button></header>
+    {canShowRight && snapshot && <aside className="agent-right" hidden={collapsed} aria-label="Restaurant details and preview"><header className="agent-panel-header"><div role="group" aria-label="Panel view"><button type="button" aria-pressed={view === 'info'} onClick={() => setView('info')}>Info</button><button type="button" aria-pressed={view === 'preview'} disabled={!hasWebsite} onClick={() => setView('preview')}>Preview</button></div><button type="button" aria-label="Collapse panel" onClick={() => setCollapsed(true)}>Back to chat</button></header>
       {canShowRight && <div hidden={view !== 'info'}><AgentInfoPanel key={`${id}:${editorEpoch}`} snapshot={snapshot} active={active && visible && !expired} busy={pending || uploading || websiteBusy || !!attempt || !!activeTurn || hasJobs || (busy && !ownBusy)} stale={stale} onBusyChange={manualBusyChanged} onDirtyChange={manualDirtyChanged} onSaved={refreshSaved} onConflict={conflict} onRefresh={() => setDiscardPrompt(true)} /></div>}
-      {hasWebsite && <div hidden={view !== 'preview'}><WebsitePanel key={previewKey} compact managedState={panelWebsite} onRefreshState={checkResult} restaurant={snapshot.restaurant.data} active={active && visible && !expired} busy={pending || uploading || manualBusy || !!attempt || !!activeTurn || hasLegacyWebsiteJob || (busy && !ownBusy)} restaurantDirty={manualDirty || stale} onBusyChange={websiteBusyChanged} onJobsChange={() => {}} onDirtyChange={websiteDirtyChanged} onRestaurantConflict={conflict} /></div>}
+      {hasWebsite && <div hidden={view !== 'preview'}><WebsitePanel key={previewKey} compact managedState={panelWebsite} onRefreshState={checkResult} onContentSaved={() => checkResult()} onContentVersionSelected={versionId => { lastWebsite.current = versionId; }} restaurant={snapshot.restaurant.data} active={active && visible && !expired} busy={pending || uploading || manualBusy || !!attempt || !!activeTurn || hasLegacyWebsiteJob || (busy && !ownBusy)} restaurantDirty={manualDirty || stale} onBusyChange={websiteBusyChanged} onJobsChange={() => {}} onDirtyChange={websiteDirtyChanged} onRestaurantConflict={conflict} /></div>}
     </aside>}
     <div className={`agent-chat${conversation?.turns.length ? '' : ' agent-chat-empty'}${pickerOpen ? ' agent-chat-picker-open' : ''}`}>
       {canShowRight && collapsed && <button type="button" className="agent-expand" onClick={() => setCollapsed(false)}>Open {view === 'preview' && hasWebsite ? 'Preview' : 'Info'}</button>}
-      {!!conversation?.turns.length && <div className="agent-messages" role="log" aria-label="Conversation">
+      {!!conversation?.turns.length && <div className="agent-messages" role="log" aria-label="Conversation" onScroll={event => { const node = event.currentTarget; followReplies.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80; if (followReplies.current) setNewReply(false); }}>
         {turnViews.map(({ turn, progress, menuStatus, jobStatus, receipt, websiteStatus, websiteMessage, legacyWebsite, replyPreview }) => <article className="agent-turn" key={turn.id}>
           <div className="agent-user-message"><p>{turn.message}</p>{turn.asset_ids.length > 0 && <ul className="agent-attachment-names">{turn.asset_ids.map(assetId => <li key={assetId}>{snapshot?.assets.find(asset => asset.id === assetId)?.original_filename ?? 'Unavailable attached file'}</li>)}</ul>}</div>
           {progress && <p className="agent-muted" role="status">{progress}</p>}
@@ -521,6 +542,12 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
         </article>)}<div ref={bottom} />
       </div>}
       <div className="agent-composer-area">
+        {newReply && <button type="button" className="agent-new-reply" onClick={() => { followReplies.current = true; setNewReply(false); bottom.current?.scrollIntoView({ block: 'end', behavior: 'smooth' }); }}>New reply ↓</button>}
+        {snapshot && !snapshot.website.publication.published_version_id && <section className="agent-setup" aria-label="Website setup progress"><ol>
+          <li data-complete={snapshot.restaurant.data.readiness.ready_for_publication}>Restaurant details</li>
+          <li data-complete={snapshot.menu.draft?.status === 'confirmed'}>Review menu</li>
+          <li data-complete={hasWebsite}>Website preview</li><li data-complete={false}>Publish</li>
+        </ol><div className="agent-quick-actions"><button type="button" disabled={locked} onClick={() => { setInfoAvailable(true); setView('info'); setCollapsed(false); }}>Edit restaurant details</button><button type="button" disabled={locked} onClick={() => picker.current?.click()}>Upload menu photos</button><button type="button" disabled={locked || !!message.trim()} onClick={() => setMessage('Help me choose a visual style for my restaurant website.')}>Explore a style</button></div></section>}
         {!conversation?.turns.length && <p className="agent-guide">{agentGuide}</p>}
         <AgentError error={readError || error} />
         {!!readError && !attempt && <button type="button" className="agent-text-button" disabled={locked || reading} onClick={checkResult}>Check result</button>}
@@ -532,9 +559,9 @@ export default function AgentWorkspace({ id, active = true, busy, onBusyChange, 
         {(backgroundMenuJobs.length > 0 || backgroundWebsiteJobs.length > 0) && <details className="agent-tool-progress"><summary>Background tools are working</summary>{backgroundMenuJobs.map(job => <p key={job.id}>Menu recognition · {job.status} · {job.id}</p>)}{backgroundWebsiteJobs.map(job => <p key={job.id}>Website generation · {job.status} · {job.id}</p>)}</details>}
         <form ref={composer} className="agent-composer" onSubmit={send} onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={e => { e.preventDefault(); selectFiles(Array.from(e.dataTransfer.files)); }}>
           <textarea aria-label="Message your restaurant agent" rows={2} maxLength={8000} placeholder="Message your restaurant agent" value={attempt?.kind === 'turn' ? attempt.body.message : message} disabled={locked || !!attempt || !!pendingSend.current} onChange={e => setMessage(e.target.value)} onPaste={e => { const files = Array.from(e.clipboardData.files).filter(file => file.type.startsWith('image/')); if (files.length) { e.preventDefault(); selectFiles(files); } }} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
-          {attachments.length > 0 && <div className="agent-attachments"><ul>{attachments.map((item, index) => <li key={index}><span className="agent-attachment-name">{item.asset?.original_filename ?? item.file?.name ?? 'Saved file'}</span><button type="button" className="agent-attachment-remove" disabled={attachmentLocked} aria-label={`Remove ${item.asset?.original_filename ?? item.file?.name ?? 'file'}`} onClick={() => { const next = attachmentsRef.current.filter((_, i) => i !== index); attachmentsRef.current = next; setAttachments(next); }}>×</button></li>)}</ul></div>}
+          {attachments.length > 0 && <div className="agent-attachments"><ul>{attachments.map((item, index) => <li key={index}><AttachmentThumbnail file={item.file} savedUrl={item.asset?.content_url} /><span className="agent-attachment-name">{item.asset?.original_filename ?? item.file?.name ?? 'Saved file'}</span><button type="button" className="agent-attachment-remove" disabled={attachmentLocked} aria-label={`Remove ${item.asset?.original_filename ?? item.file?.name ?? 'file'}`} onClick={() => { const next = attachmentsRef.current.filter((_, i) => i !== index); attachmentsRef.current = next; setAttachments(next); }}>×</button></li>)}</ul></div>}
           {pickerOpen && <div className="agent-saved-assets" aria-label="Saved photos">
-            <ul>{savedPhotos.slice(0, 8).map(item => { const selected = attachments.some(entry => entry.asset?.id === item.id); return <li key={item.id}><button type="button" className={`agent-saved-asset${selected ? ' selected' : ''}`} aria-pressed={selected} aria-label={`Use ${item.original_filename}`} disabled={attachmentLocked || (attachments.length >= 8 && !selected)} onClick={() => useSavedAsset(item)}><img src={item.content_url} alt="" /></button></li>; })}</ul>
+            <p className="agent-picker-count">{attachments.length} / 8 selected · {savedPhotos.length} saved photos</p><ul>{savedPhotos.map(item => { const selected = attachments.some(entry => entry.asset?.id === item.id); return <li key={item.id}><button type="button" className={`agent-saved-asset${selected ? ' selected' : ''}`} aria-pressed={selected} aria-label={`Use ${item.original_filename}`} disabled={attachmentLocked || (attachments.length >= 8 && !selected)} onClick={() => useSavedAsset(item)}><img src={item.content_url} alt="" /></button></li>; })}</ul>
             <button type="button" className="agent-text-button" disabled={attachmentLocked || attachments.length >= 8} onClick={() => { setSavedPickerOpen(false); picker.current?.click(); }}>Choose from computer</button></div>}
           <div className="agent-composer-controls"><div className="agent-attach-controls"><input ref={picker} type="file" hidden multiple accept=".jpg,.jpeg,.png" onChange={e => { selectFiles(Array.from(e.target.files ?? [])); e.target.value = ''; }} /><button type="button" aria-label="Attach photos" disabled={attachmentLocked || attachments.length >= 8} onClick={() => { if (savedPhotos.length) setSavedPickerOpen(value => !value); else picker.current?.click(); }}>Attach</button></div><button type="submit" className="agent-send" disabled={sendLocked || (!message.trim() && attachments.length === 0)}>{pending ? 'Sending…' : 'Send'}</button></div>
         </form>

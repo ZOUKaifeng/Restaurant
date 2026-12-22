@@ -108,7 +108,7 @@ export default function Dashboard({ user, locales, mode = 'restaurants', routePa
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<unknown>(null);
   const [retryMore, setRetryMore] = useState(false);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(() => { const value = new URLSearchParams(window.location.search).get('restaurant'); return value && /^[A-Za-z0-9_-]{16,64}$/.test(value) ? value : null; });
   const [creating, setCreating] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [createDirty, setCreateDirty] = useState(false);
@@ -171,6 +171,10 @@ export default function Dashboard({ user, locales, mode = 'restaurants', routePa
     });
   }
   function applySelection(value: string) {
+    const url = new URL(window.location.pathname + (window.location.search ?? ''), window.location.origin ?? 'https://localhost:5173');
+    if (value === 'create' || value === 'selector') url.searchParams.delete('restaurant');
+    else url.searchParams.set('restaurant', value);
+    window.history.replaceState(window.history.state, '', url.pathname + url.search);
     setCreating(value === 'create');
     setSelected(value === 'create' || value === 'selector' ? null : value);
     setNextSelection(null);
@@ -188,7 +192,7 @@ export default function Dashboard({ user, locales, mode = 'restaurants', routePa
   function created(restaurant: Restaurant) {
     setList((current) => current ? { ...current, items: [restaurant, ...current.items.filter((item) => item.id !== restaurant.id)] } : { items: [restaurant], next_cursor: null, has_more: false });
     setCreating(false);
-    setSelected(restaurant.id);
+    applySelection(restaurant.id);
     setDirty(false);
     setNotice('Restaurant created, or the result of the same request recovered. Review its details in the workspace.');
   }

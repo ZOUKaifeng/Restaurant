@@ -1402,6 +1402,98 @@
           }
         }
       }
+    },
+    "/restaurants/{restaurantId}/content": {
+      "patch": {
+        "operationId": "saveRestaurantContent",
+        "summary": "Atomically save restaurant details, hours and an unconfirmed menu draft",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RestaurantId"
+          },
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestaurantContentInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新后资料及新ETag",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Resource-ETag": {
+                "$ref": "#/components/headers/ResourceETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restaurant"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "412": {
+            "$ref": "#/components/responses/Error412"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error415"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error428"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "SessionCookie": [],
+            "CsrfToken": []
+          }
+        ],
+        "tags": [
+          "Restaurants"
+        ]
+      }
     }
   },
   "components": {
@@ -2537,6 +2629,39 @@
           "intervals"
         ],
         "additionalProperties": false
+      },
+      "RestaurantContentInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "restaurant_patch": {
+            "$ref": "#/components/schemas/RestaurantPatchInput"
+          },
+          "opening_hours": {
+            "type": "array",
+            "maxItems": 21,
+            "items": {
+              "$ref": "#/components/schemas/OpeningInterval"
+            }
+          },
+          "menu_data": {
+            "type": "object"
+          },
+          "expected_menu_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483646
+          }
+        },
+        "dependentRequired": {
+          "menu_data": [
+            "expected_menu_revision"
+          ],
+          "expected_menu_revision": [
+            "menu_data"
+          ]
+        }
       }
     },
     "parameters": {

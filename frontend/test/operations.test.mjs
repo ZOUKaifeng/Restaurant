@@ -545,7 +545,7 @@ test('详情 SSR 联系方式/null、只读 notes、请求 snapshot、当前状�
   data.events.unshift(event({ event_type: 'confirmed', from_status: 'pending', to_status: 'confirmed', reservation_revision: 2, actor_type: 'merchant' }));
   const html = ssr(reservationViews.ReservationDetailView, { detail: data });
   assertEnglish(html);
-  for (const label of ['Email', 'Phone', 'Not provided', 'Guest note', 'Internal note', 'Read-only', 'Decision reason', 'Created', 'Updated', 'Revision', 'Request history', 'Confirmed']) assert.ok(html.includes(label), label);
+  for (const label of ['Email', 'Phone', 'Not provided', 'Guest note', 'Internal note', 'Only your restaurant team can see this note.', 'Decision reason', 'Created', 'Updated', 'Revision', 'Request history', 'Confirmed']) assert.ok(html.includes(label), label);
   assert.match(html, /America\/New_York/); assert.match(html, /2026-03-04 at 18:30/);
   assert.match(html, /&lt;script&gt;fixture&lt;\/script&gt;/); assert.doesNotMatch(html, /<script|Arrived|Attended/);
   const history = nodes(documentOf(html), node => node.tagName === 'ol')[0];
@@ -803,6 +803,7 @@ function operationResponses(writeResponse, { list = { items: [record()], next_cu
     if (call.url === `${BASE}/settings`) return response(typeof currentSettings === 'function' ? currentSettings() : currentSettings);
     if (call.url === `${BASE}/${ID}`) return response(detail());
     if (call.url.startsWith(`${BASE}?`)) return response(typeof list === 'function' ? list(call) : list);
+    if (call.url.endsWith('/website')) return rejection(503);
     throw new Error(`未预期接口 ${call.url}`);
   });
 }
@@ -849,6 +850,7 @@ test('hooks：Confirm 单击直接 POST，无原因、review 或二次确认，�
     if (call.url === `${BASE}/settings`) return response(settings());
     if (call.url === `${BASE}/${ID}`) return response(acknowledged ? { reservation: refreshed, events: [event()] } : detail({ revision: 4 }));
     if (call.url.startsWith(`${BASE}?`)) return response({ items: [acknowledged ? refreshed : record()], next_cursor: null });
+    if (call.url.endsWith('/website')) return rejection(503);
     throw new Error(`未预期接口 ${call.url}`);
   });
   const h = operationHarness(); await selectReservation(h);
@@ -1053,13 +1055,14 @@ for (const late of ['success', 'failure']) test(`hooks：active 暂停后 POST �
   assert.deepEqual(frozenRequest(h), original); assert.equal(writes().length, 1);
   h.setProps({ active: true }); await h.settle();
   assert.equal(writes().length, 1); assert.deepEqual(frozenRequest(h), original);
-  assert.equal(calls.filter(call => call.options.method === 'GET').length, readsBefore + 1);
+  assert.equal(calls.filter(call => call.options.method === 'GET').length, readsBefore + 2);
 });
 
 test('hooks：active 暂停期间列表晚成功不 setState，恢复重新请求并保持真实 loading/empty', async () => {
   const pending = deferred();   let round = 0;
   fakeFetch(call => {
     if (call.url === `${BASE}/settings`) return response(settings());
+    if (call.url.endsWith('/website')) return rejection(503);
     assert.ok(call.url.startsWith(`${BASE}?`));
     return ++round === 1 ? pending.promise : response({ items: [], next_cursor: null });
   });
@@ -1432,13 +1435,13 @@ test('Dashboard portal：顶栏返回与正文独立餐厅标题分开，脏稿�
     workspace.props.onDirtyChange(true); h.commit();
     portals.at(-1).children.props.children.props.onClick(); h.commit();
     assert.match(h.text(), /Discard unsaved changes/); assert.equal(childComponent(h, 'RestaurantWorkspace').key, workspace.key);
-    assert.equal(h.dirtyChanges.at(-1), true); assert.deepEqual(historyCalls, []);
+    assert.equal(h.dirtyChanges.at(-1), true); assert.equal(historyCalls.filter(call => call[0] === 'push').length, 0);
     h.click('Keep editing'); assert.equal(childComponent(h, 'RestaurantWorkspace').key, workspace.key);
     assert.equal(h.dirtyChanges.at(-1), true);
     portals.at(-1).children.props.children.props.onClick(); h.commit(); h.click('Discard and return to restaurants');
     assert.equal(h.rawElements(node => node.type.name === 'RestaurantWorkspace').length, 0);
     assert.equal(h.rawElements(node => node.type === 'header' && node.props.className === 'dashboard-page-heading').length, 1);
-    assert.equal(h.dirtyChanges.at(-1), false); assert.deepEqual(historyCalls, []);
+    assert.equal(h.dirtyChanges.at(-1), false); assert.equal(historyCalls.filter(call => call[0] === 'push').length, 0);
     assert.equal(calls.length, 1); assert.equal(writes().length, 0);
   } finally { try { h?.unmount(); } finally { reactDom.createPortal = originalPortal; } }
   assert.equal(reactDom.createPortal, originalPortal);
@@ -1490,6 +1493,7 @@ test('LegacyRestaurantWorkspace headerInTopbar true：旧表单入口无可见�
   fakeFetch(call => {
     if (call.url === `/api/v1/restaurants/${RID}`) return response(data, 200, { ETag: `"restaurant-${RID}-v7"` });
     if (call.url === `/api/v1/restaurants/${RID}/opening-hours`) return response({ restaurant_id: RID, restaurant_revision: 7, timezone: null, intervals: [] }, 200, { ETag: `"restaurant-${RID}-v7"` });
+    if (call.url.endsWith('/website')) return rejection(503);
     throw new Error(`未预期接口 ${call.url}`);
   });
   const h = hooksHarness('LegacyRestaurantWorkspace.tsx', { id: RID, headerInTopbar: true, active: true, locales: ['en'], busy: false,
@@ -1553,6 +1557,7 @@ test('RestaurantWorkspace：顶部只留餐厅名与刷新，Website前不重复
   fakeFetch(call => {
     if (call.url === `/api/v1/restaurants/${RID}`) return response(data, 200, { ETag: `"restaurant-${RID}-v7"` });
     if (call.url === `/api/v1/restaurants/${RID}/opening-hours`) return response({ restaurant_id: RID, restaurant_revision: 7, timezone: null, intervals: [] }, 200, { ETag: `"restaurant-${RID}-v7"` });
+    if (call.url.endsWith('/website')) return rejection(503);
     throw new Error(`未预期接口 ${call.url}`);
   });
   const h = hooksHarness('LegacyRestaurantWorkspace.tsx', { id: RID, active: true, locales: ['en'], busy: false,
@@ -1942,6 +1947,7 @@ test('RestaurantWorkspace：真实 GET 的强 X-Resource-ETag + 弱 HTTP 打开�
     assert.equal(call.options.method, 'GET');
     if (call.url === `/api/v1/restaurants/${RID}`) return response(data, 200, headers);
     if (call.url === `/api/v1/restaurants/${RID}/opening-hours`) return response(hoursData, 200, headers);
+    if (call.url.endsWith('/website')) return rejection(503);
     throw new Error(`未预期接口 ${call.url}`);
   });
   const h = resourceWorkspaceHarness();
@@ -2010,6 +2016,7 @@ for (const invalidRead of ['restaurant', 'hours']) test(`RestaurantWorkspace：$
     if (call.url === `/api/v1/restaurants/${RID}`) return response(restaurant({ name: 'TOME Fixture', timezone: 'UTC' }), 200,
       invalidRead === 'restaurant' ? invalidHeaders : validHeaders);
     if (call.url === `/api/v1/restaurants/${RID}/opening-hours`) return response({ restaurant_id: RID, restaurant_revision: 7, timezone: 'UTC', intervals: [] }, 200, invalidHeaders);
+    if (call.url.endsWith('/website')) return rejection(503);
     throw new Error(`未预期接口 ${call.url}`);
   });
   const h = resourceWorkspaceHarness(); await h.settle(); await h.settle();
@@ -2029,4 +2036,24 @@ for (const invalidRead of ['restaurant', 'hours']) test(`RestaurantWorkspace：$
   ]);
   calls.forEach(call => checkTransport(call, 'GET'));
   assert.equal(writes().length, 0); assert.equal(writes('PUT').length, 0); assert.equal(writes('PATCH').length, 0);
+});
+
+
+test('hooks：内部备注冻结保存，失败保留草稿且重试使用相同请求', async () => {
+  let retry = false;
+  operationResponses(call => retry ? response({ note: 'Team only', revision: 2 }) : rejection(503));
+  const h = operationHarness(); await selectReservation(h);
+  h.click('Edit internal note');
+  const field = h.elements(node => node.type === 'textarea')[0];
+  field.props.onChange({ target: { value: 'Team only' } }); h.commit();
+  assert.equal(h.dirty.at(-1), true);
+  h.click('Save internal note'); await h.settle();
+  assert.equal(writes('PATCH').length, 1);
+  assert.equal(writes('PATCH')[0].url, `${BASE}/${ID}/note`);
+  const frozen = frozenRequest(h);
+  assert.deepEqual(frozen.body, { expected_revision: 1, note: 'Team only' });
+  retry = true; h.click('Retry exact request'); await h.settle();
+  assert.equal(writes('PATCH').length, 2);
+  assert.deepEqual(writes('PATCH')[0].options.body, writes('PATCH')[1].options.body);
+  assert.equal(h.dirty.at(-1), false);
 });

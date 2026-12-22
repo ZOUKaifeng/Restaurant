@@ -206,3 +206,11 @@
   .rs-page .rs-detail-title h3 { font-size: 18px; }
   .rs-page .rs-availability .rs-section-heading > .rs-button { margin-left: 0; }
 }
+.rs-page .rs-quick-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 20px 0 10px; }
+.rs-page .rs-button { min-height: 44px; font-size: 13px; }
+.rs-page .rs-muted, .rs-page .rs-row-bottom, .rs-page .rs-row-time { font-size: 13px; }
+.rs-page .rs-status { font-size: 12px; }
+.rs-page .rs-status-pending { color: #85570b; background: #fff5dd; border-color: #ead5a1; }
+.rs-page .rs-status-confirmed { color: #27583c; background: #edf6ef; border-color: #c7dece; }
+.rs-page .rs-status-declined, .rs-page .rs-status-cancelled { color: #854536; background: #fcf1ed; border-color: #e8cdc3; }
+.rs-page .rs-contact a { text-decoration: underline; text-underline-offset: 3px; }

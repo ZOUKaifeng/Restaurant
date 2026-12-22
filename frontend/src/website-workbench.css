@@ -65,6 +65,9 @@
 .wb-difference pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; font: inherit; font-size: 12px; }
 .wb-status { border-top: 1px solid var(--wb-line); padding: 20px 0; }
 .wb-mobile-nav { display: none; }
+.wb-content-only .wb-columns { display: block; }
+.wb-content-only .wb-preview-column, .wb-content-only .wb-mobile-nav, .wb-content-only .wb-editor-nav, .wb-content-only .wb-header, .wb-content-only .wb-status { display: none; }
+.wb-content-only .wb-editor { display: block !important; padding: 0; }
 @media (max-width: 760px) {
   .wb-header { flex-direction: column; gap: 14px; padding: 20px 0; }
   .wb-mobile-nav { display: flex; gap: 8px; padding: 16px 0; }
