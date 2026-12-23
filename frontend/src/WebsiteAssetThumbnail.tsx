@@ -48,7 +48,7 @@ export default function WebsiteAssetThumbnail({ restaurantId, asset, selected, a
   const assetRef = useRef(asset);
   assetRef.current = asset;
   const resource = JSON.stringify([restaurantId, asset.id, asset.revision, asset.checksum, asset.mime_type, asset.kind, asset.size_bytes, asset.rights_confirmed_at]);
-  const enabled = active && selected && asset.restaurant_id === restaurantId && asset.origin === 'upload'
+  const enabled = active && selected && asset.restaurant_id === restaurantId && ['upload', 'ai_enhanced'].includes(asset.origin)
     && asset.status === 'ready' && asset.safety_status === 'approved'
     && ['image/jpeg', 'image/png'].includes(asset.mime_type);
   const contextRef = useRef({ resource, enabled });

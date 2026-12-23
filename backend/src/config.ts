@@ -16,6 +16,7 @@ export interface Config {
   storageLocalRoot: string;
   s3?: { region: string; bucket: string; endpoint?: string; forcePathStyle: boolean };
   website?: { apiKey?: string; baseUrl: string; model: string; publicOrigin: string; port: number; host: string; hosted?: boolean; baseDomain?: string };
+  photo?: { project: string; location: string; model: string };
   emailMode: 'disabled' | 'smtp' | 'postmark';
   smtp?: { host: string; port: number; secure: boolean; user: string; pass: string; from: string };
   postmark?: { serverToken: string; from: string };
@@ -150,8 +151,16 @@ function parseServiceConfig(env: NodeJS.ProcessEnv, sitesOnly = false): Config {
   }
   const siteHost = env.SITE_HOST ?? (hosted ? '::' : '127.0.0.1');
   if (!siteHost || /[\s/@?#\\]/.test(siteHost)) throw new Error('无效配置 SITE_HOST');
+  let photo: Config['photo'];
+  if (!sitesOnly && env.GOOGLE_CLOUD_PROJECT) {
+    const project = env.GOOGLE_CLOUD_PROJECT, location = env.GOOGLE_CLOUD_LOCATION ?? 'global';
+    const photoModel = env.GOOGLE_IMAGE_MODEL ?? 'gemini-nano-banana-3';
+    if (!/^[a-z][a-z0-9-]{4,61}[a-z0-9]$/.test(project) || !/^(global|[a-z]+-[a-z]+[0-9])$/.test(location) ||
+      !/^gemini-[a-z0-9.-]+$/.test(photoModel)) throw new Error('无效 Google 图片配置');
+    photo = { project, location, model: photoModel };
+  }
   const website = { apiKey: env.DEEPSEEK_API_KEY, baseUrl, model, publicOrigin, port: sitePort, host: siteHost, hosted, baseDomain: env.SITE_BASE_DOMAIN };
-  return { nodeEnv: nodeEnv as Config['nodeEnv'], databaseUrl, migrationDatabaseUrl: env.MIGRATION_DATABASE_URL, appOrigin: origin, host: env.HOST ?? '127.0.0.1', port: number('PORT', 4000), tokenPepper, cursorSecret, outboxEncryptionKey, storageMode: storageMode as Config['storageMode'], storageLocalRoot, s3, website, emailMode: emailMode as Config['emailMode'], smtp, postmark };
+  return { nodeEnv: nodeEnv as Config['nodeEnv'], databaseUrl, migrationDatabaseUrl: env.MIGRATION_DATABASE_URL, appOrigin: origin, host: env.HOST ?? '127.0.0.1', port: number('PORT', 4000), tokenPepper, cursorSecret, outboxEncryptionKey, storageMode: storageMode as Config['storageMode'], storageLocalRoot, s3, website, photo, emailMode: emailMode as Config['emailMode'], smtp, postmark };
 }
 
 export function validateDatabaseUrl(value: string, key: 'DATABASE_URL' | 'MIGRATION_DATABASE_URL' = 'DATABASE_URL'): void {

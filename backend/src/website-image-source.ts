@@ -69,7 +69,7 @@ export function validateWebsiteImageSources(job: WebsiteImageJob, rows: readonly
     const row = rows.find(item => item.id === asset.id);
     if (!row || row.restaurant_id !== job.restaurant_id || row.reference_restaurant_id !== job.restaurant_id ||
         row.reference_asset_id !== asset.id || row.reference_purpose !== 'website_job' || row.reference_resource_id !== job.id ||
-        row.status !== 'ready' || row.safety_status !== 'approved' || row.origin !== 'upload' ||
+        row.status !== 'ready' || row.safety_status !== 'approved' || !['upload', 'ai_enhanced'].includes(row.origin) ||
         !(row.rights_confirmed_at instanceof Date) || !Number.isFinite(row.rights_confirmed_at.getTime()) ||
         metadataFields.some(field => row[field] !== asset[field]) || !/^[a-f0-9]{64}$/.test(row.checksum) ||
         !Number.isSafeInteger(row.size_bytes) || row.size_bytes < 1 || !['local', 's3'].includes(row.storage_backend) ||

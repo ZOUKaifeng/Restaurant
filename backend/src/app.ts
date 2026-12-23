@@ -1,3 +1,4 @@
+import { registerPhotos } from './photos.js';
 import Fastify, { type FastifyError } from 'fastify';
 import cookie from '@fastify/cookie';
 import helmet from '@fastify/helmet';
@@ -85,6 +86,7 @@ export function createApp({ pool, config }: { pool: Pool; config: Config }) {
     registerWebsiteContent(routes, pool, config);
     registerMenus(routes, pool, config);
     registerConversation(routes, pool, config);
+    registerPhotos(routes, pool, config);
     registerReservations(routes, pool, config);
     registerAnalytics(routes, pool, config);
     registerAiUsage(routes, pool, config);

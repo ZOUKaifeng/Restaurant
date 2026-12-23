@@ -33,7 +33,7 @@ let pool: Pool, owner: Pool, app: FastifyInstance, config: Config, root: string;
 let sequence = 0, fixtureSequence = 0;
 let cleaned = false;
 const password = '对话测试-Valid-Password-2026!';
-const tables = 'conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,website_model_calls,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_jobs,website_versions,website_agents,asset_references,asset_upload_intents,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
+const tables = 'photo_candidates,conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,website_model_calls,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_jobs,website_versions,website_agents,asset_references,asset_upload_intents,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
 interface Actor { email: string; cookie: string; csrf: string; userId: string; sessionId: string }
 interface Fixture { actor: Actor; rid: string }
 type Exchange = Awaited<ReturnType<ConversationClient>>;
@@ -1504,6 +1504,66 @@ test('真实 PostgreSQL 对话 Agent：授权、回执、确认、图片、任�
     assert.equal((await calls(tid)).length, 2); assert.equal((await storedTurn(tid)).status, 'succeeded');
     assert.equal(count, 1);
   });
+  await t.test('写死事实的旧基版可通过 Agent 修复为可编辑候选，原版本和来源保持不变', async () => {
+    const f = await fixture(); await confirmedMenu(f);
+    const base = await insertGeneratedWebsiteFixture(owner, f.rid, 1, {
+      html_body: `<main class="original"><restaurant-name/><restaurant-menu/><p>${(await owner.query('SELECT name FROM restaurants WHERE id=$1', [f.rid])).rows[0].name}</p></main>`,
+      css: '.original{padding:1rem}', summary: '原始合法候选',
+    });
+    const source = await readWebsiteSource(owner, f.rid, base.id); assert.ok(source);
+    assert.equal(source.origin, 'generation'); assert.equal(source.base_version_id, null);
+    assert.equal(await websiteSourceStatus(pool, base), 'incompatible');
+    assert.equal(await websiteSourceStatus(pool, base, { purpose: 'generation' }), 'available');
+    const original = (await owner.query('SELECT * FROM website_versions WHERE id=$1', [base.id])).rows[0];
+    const originalSource = (await owner.query('SELECT * FROM website_version_sources WHERE version_id=$1', [base.id])).rows[0];
+    const tid = await enqueue(f, '保留原候选布局，仅增加留白', { public_assets_confirmed: true });
+    const frozen = { version_id: base.id, checksum: base.checksum, source_checksum: source.source_checksum,
+      html_body: source.html_body, css: source.css };
+    let count = 0;
+    const output = { html_body: '<main class="derived"><restaurant-name/><restaurant-menu/></main>',
+      css: '.derived{padding:2rem}', summary: '增加留白的候选', model: 'fixture-derived-model', usage };
+    const client: WebsiteJobClient = {
+      chat: async () => { assert.fail('生成任务不得发送聊天请求'); },
+      generate: async (_config, brief, snapshot, beforeSend) => {
+        assert.equal(++count, 1, '网站生成最多发送一次');
+        assert.deepEqual(JSON.parse(brief).base_design, frozen);
+        assert.ok(snapshot.menu);
+        assert.ok(beforeSend); await beforeSend();
+        return structuredClone(output);
+      },
+    };
+    await run([exchange([tool('generate_website', { brief: '保留原布局，仅增加留白', asset_ids: [], base_version_id: base.id })]),
+      finish()], undefined, pool, undefined, client);
+    const receipt = (await actions(tid)).find(action => action.tool_name === 'generate_website')!;
+    assert.equal(receipt.status, 'succeeded');
+    const result = receipt.result as { job_id: string; base_version_id: string; pending_job: boolean;
+      website_outcome: { status: string; version_id: string } };
+    assert.equal(result.base_version_id, base.id); assert.equal(result.pending_job, true);
+    assert.equal(result.website_outcome.status, 'succeeded');
+    const job = (await owner.query<WebsiteJob>('SELECT * FROM website_jobs WHERE id=$1', [result.job_id])).rows[0]!;
+    assert.equal(job.status, 'succeeded'); assert.equal(job.input.base_version_id, base.id);
+    assert.deepEqual(job.input.base_source, frozen);
+    assert.deepEqual(JSON.parse(job.input.brief!).base_design, frozen);
+    assert.equal(await validateWebsiteGenerationBase(pool, job), base.id);
+    assert.equal((await owner.query("SELECT count(*)::int AS n FROM website_jobs WHERE status IN ('queued','running')")).rows[0].n, 0);
+    const finished = (await owner.query<WebsiteJob>('SELECT * FROM website_jobs WHERE id=$1', [job.id])).rows[0]!;
+    assert.equal(finished.status, 'succeeded'); assert.equal(finished.result_version_id, result.website_outcome.version_id);
+    assert.deepEqual(finished.input, job.input);
+    const version = (await owner.query<WebsiteVersion>('SELECT * FROM website_versions WHERE id=$1', [finished.result_version_id])).rows[0]!;
+    assert.notEqual(version.id, base.id); assert.equal(version.version_number, 2);
+    const derived = await readWebsiteSource(owner, f.rid, version.id); assert.ok(derived);
+    assert.equal(derived.base_version_id, base.id); assert.equal(derived.origin, 'generation'); assert.equal(derived.source_job_id, job.id);
+    assert.equal(derived.html_body, output.html_body); assert.equal(derived.css, output.css);
+    assert.equal(derived.source_checksum, websiteSourceChecksum(output)); assert.equal(await websiteSourceStatus(pool, version), 'available');
+    assert.deepEqual((await owner.query('SELECT * FROM website_versions WHERE id=$1', [base.id])).rows[0], original);
+    assert.deepEqual((await owner.query('SELECT * FROM website_version_sources WHERE version_id=$1', [base.id])).rows[0], originalSource);
+    assert.deepEqual((await owner.query('SELECT revision,published_version_id FROM website_publications WHERE restaurant_id=$1', [f.rid])).rows,
+      [{ revision: 0, published_version_id: null }]);
+    assert.deepEqual((await owner.query('SELECT status,total_tokens::text FROM website_model_calls WHERE job_id=$1', [job.id])).rows,
+      [{ status: 'completed', total_tokens: '120' }]);
+    assert.equal((await calls(tid)).length, 2); assert.equal((await storedTurn(tid)).status, 'succeeded');
+    assert.equal(count, 1);
+  });
   await t.test('其他餐厅的真实生成基版不可被工具继承，不创建本店网站任务', async () => {
     const f = await fixture(), foreign = await fixture();
     const base = await insertGeneratedWebsiteFixture(owner, foreign.rid, 1);
@@ -2255,4 +2315,75 @@ test('真实 PostgreSQL 回复预览与 SSE：阶段、终态、权限和列约�
     for (const column of ['id', 'restaurant_id', 'requesting_user_id', 'session_id'] as const) assert.equal(unchanged[column], original[column]);
     assert.equal(await replyPreview(tid), maximum); await cancel(f, tid); assert.equal(await replyPreview(tid), null);
   });
+});
+
+test('真实图片候选闭环：工具生成不入库、Save 幂等、隔离、再调整、过期及失败不重发', async () => {
+  const { cleanupPhotos } = await import('../src/photos.js');
+  config.photo = { project: 'photo-fixture-project', location: 'global', model: 'gemini-3.1-flash-lite-image' };
+  const f = await fixture(), other = await fixture(), source = await upload(f, 'dish_photo');
+  const png = await sharp({ create: { width: 80, height: 60, channels: 3, background: '#dcb987' } }).png().toBuffer();
+  let generations = 0;
+  const provider: import('../src/photo-provider.js').PhotoProvider = async (settings, prompt, images) => {
+    generations++; assert.equal(settings.project, config.photo!.project); assert.equal(prompt, 'Improve lighting only');
+    assert.ok(images.length >= 1); assert.ok(images[0]!.bytes.length > 0);
+    return { bytes: png, mime: 'image/png', usage: { totalTokenCount: 42 } };
+  };
+  const tid = await enqueue(f, 'Improve lighting only', { asset_ids: [source.id], image_consent: true });
+  const script = scripted([exchange([tool('enhance_photo', { source_asset_id: source.id, prompt: 'Improve lighting only' })]), finish()]);
+  assert.equal(await processConversationBatch(diagnosticDatabase(pool), config, script.client, undefined, noWebsiteClient, provider), 1);
+  assert.equal(generations, 1, JSON.stringify({ turn: (await storedTurn(tid)).error_code, actions: await actions(tid) })); assert.equal(script.count(), 2);
+  const action = (await actions(tid)).find(a => a.tool_name === 'enhance_photo')!;
+  const cid = (action.result as { candidate_id: string }).candidate_id;
+  assert.ok(cid); assert.equal((await storedTurn(tid)).status, 'succeeded');
+  const endpoint = `/restaurants/${f.rid}/photo-candidates`;
+  const listing = await request('GET', endpoint, f.actor);
+  assert.equal(listing.statusCode, 200, listing.body);
+  assert.equal(listing.json().items[0].status, 'ready');
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM assets WHERE restaurant_id=$1', [f.rid])).rows[0].n, 1);
+  const preview = await request('GET', `${endpoint}/${cid}/content`, f.actor);
+  assert.equal(preview.statusCode, 200); assert.match(String(preview.headers['content-type']), /image\/png/);
+  assert.equal((await request('GET', endpoint, other.actor)).statusCode, 404);
+  assert.equal((await request('POST', `${endpoint}/${cid}/save`, other.actor, {})).statusCode, 404);
+  assert.equal((await request('POST', `${endpoint}/${cid}/save`, { ...f.actor, csrf: 'bad' }, {})).statusCode, 403);
+  const saves = await Promise.all([request('POST', `${endpoint}/${cid}/save`, f.actor, {}), request('POST', `${endpoint}/${cid}/save`, f.actor, {})]);
+  for (const response of saves) assert.equal(response.statusCode, 200, response.body);
+  assert.equal(saves[0]!.json().saved_asset_id, saves[1]!.json().saved_asset_id);
+  const saved = saves[0]!.json().saved_asset_id;
+  const asset = await request('GET', `/restaurants/${f.rid}/assets/${saved}`, f.actor);
+  assert.equal(asset.json().origin, 'ai_enhanced');
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM assets WHERE restaurant_id=$1', [f.rid])).rows[0].n, 2);
+  assert.equal(generations, 1);
+
+  const adjustTid = await enqueue(f, 'Improve lighting only');
+  const adjustScript = scripted([exchange([tool('enhance_photo', { source_asset_id: source.id, parent_candidate_id: cid, prompt: 'Improve lighting only' })]), finish()]);
+  await processConversationBatch(pool, config, adjustScript.client, undefined, noWebsiteClient, async (settings, prompt, images) => {
+    assert.equal(images.length, 2); return provider(settings,prompt,images);
+  });
+  const adjusted = (await actions(adjustTid)).find(a => a.tool_name === 'enhance_photo')!;
+  const adjustedId = (adjusted.result as { candidate_id: string }).candidate_id;
+  assert.equal(generations, 2);
+  await owner.query("UPDATE photo_candidates SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [adjustedId]);
+  assert.equal((await request('POST', `${endpoint}/${adjustedId}/save`, f.actor, {})).statusCode, 409);
+  await cleanupPhotos(pool,config);
+  assert.equal((await request('GET', `${endpoint}/${adjustedId}/content`, f.actor)).statusCode, 404);
+  assert.equal((await request('GET', `/restaurants/${f.rid}/assets/${saved}/content`, f.actor)).statusCode, 200);
+
+  const failureTid = await enqueue(f, 'Improve lighting only', { asset_ids: [source.id], image_consent: true });
+  const failureScript = scripted([exchange([tool('enhance_photo', { source_asset_id: source.id, prompt: 'Improve lighting only' })]), finish()]);
+  let failures=0;
+  await processConversationBatch(pool,config,failureScript.client,undefined,noWebsiteClient,async()=>{failures++;throw new ApiError(503,'PHOTO_RESULT_UNKNOWN');});
+  assert.equal(failures,1);
+  const failure = (await actions(failureTid)).find(a=>a.tool_name==='enhance_photo')!;
+  assert.equal((failure.result as { code: string }).code,'PHOTO_RESULT_UNKNOWN');
+  assert.equal((await owner.query('SELECT count(*)::int AS n FROM assets WHERE restaurant_id=$1',[f.rid])).rows[0].n,2);
+
+  const deniedTid = await enqueue(f,'Optimize without authorized attachment');
+  await run([exchange([tool('enhance_photo',{source_asset_id:source.id,prompt:'Improve lighting only'})]),finish()]);
+  await assertFailure(deniedTid,'enhance_photo','CONSENT_REQUIRED');
+
+  // Saving through chat uses the same idempotent path and requires a later user turn.
+  const saveTid = await enqueue(f,'Save that photo');
+  await run([exchange([tool('save_photo_to_library',{candidate_id:cid})]),finish()]);
+  assert.equal((await actions(saveTid)).find(a=>a.tool_name==='save_photo_to_library')!.status,'succeeded');
+  delete config.photo;
 });

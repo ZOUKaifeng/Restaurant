@@ -242,7 +242,7 @@ function waitForPoll(signal: AbortSignal): Promise<void> {
   });
 }
 
-export default function WebsitePanel({ restaurant, active, busy, restaurantDirty, onBusyChange, onJobsChange, onDirtyChange, onRestaurantConflict, onContentSaved, onContentVersionSelected, onContentDirtyChange, compact = false, managedState, onRefreshState }: {
+export default function WebsitePanel({ restaurant, active, busy, restaurantDirty, onBusyChange, onJobsChange, onDirtyChange, onRestaurantConflict, onContentSaved, onContentVersionSelected, onContentDirtyChange, compact = false, managedState, onRefreshState, onRepairBindings }: {
   restaurant: Restaurant;
   active: boolean;
   busy: boolean;
@@ -257,6 +257,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   compact?: boolean;
   managedState?: WebsiteState;
   onRefreshState?: () => void;
+  onRepairBindings?: (versionId: string) => void;
 }) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyVersions, setHistoryVersions] = useState<WebsiteContentVersion[]>([]);
@@ -989,13 +990,13 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     {attempt && !pending && <div className="agent-notice"><p>Original publication request retained. Its target and review cannot be changed by selecting another preview.</p><button type="button" disabled={!active || busy} onClick={() => void run(attempt, true)}>Check / Retry original request</button><button type="button" disabled={discardDisabled} onClick={discardDraft}>Discard local request</button></div>}
     {jobsActive && <details className="agent-tool-progress"><summary>Website generation is working</summary>{activeJobs.map(job => <p key={job.id}>{job.kind} · {job.status} · {job.id}</p>)}</details>}
     <details className="agent-content-editor"><summary>Update content · keep this design</summary><p>Use saved restaurant details or edit below. Save a new preview without AI, then review and publish.</p>
-      <WebsiteWorkbench contentOnly restaurantId={restaurant.id} active={active} busy={busy || pending !== null || !!attempt || reviewPending} restaurantDirty={restaurantDirty} selectedId={selectedId} previewVersion={preview ? { id: preview.versionId, version_number: preview.versionNumber } : undefined}
+      <WebsiteWorkbench contentOnly onRepairBindings={onRepairBindings} restaurantId={restaurant.id} active={active} busy={busy || pending !== null || !!attempt || reviewPending} restaurantDirty={restaurantDirty} selectedId={selectedId} previewVersion={preview ? { id: preview.versionId, version_number: preview.versionNumber } : undefined}
         refreshToken={`${restaurant.revision}:${state?.menu.revision ?? 0}:${state?.publication.revision ?? 0}:${jobsActive}:${reload}`} design={null} preview={null} status={null} publication={null}
         onPreview={version => { onContentVersionSelected?.(version.id); selectVersion(version); }} onReport={reportChanged} onSaved={onContentSaved} onContentReview={contentReviewChanged} onDirtyChange={contentChanged} onBusyChange={contentRequestChanged} />
     </details>
     {previewPanel}{contentReviewRef.current && contentReviewRef.current.version_id === preview?.versionId && <WebsiteContentReviewPanel review={contentReviewRef.current} />}{publicationPanel}
   </section>;
-  return <WebsiteWorkbench restaurantId={restaurant.id} active={active} busy={busy || pending !== null || !!attempt || reviewPending} restaurantDirty={restaurantDirty} selectedId={selectedId} previewVersion={preview ? { id: preview.versionId, version_number: preview.versionNumber } : undefined}
+  return <WebsiteWorkbench onRepairBindings={onRepairBindings} restaurantId={restaurant.id} active={active} busy={busy || pending !== null || !!attempt || reviewPending} restaurantDirty={restaurantDirty} selectedId={selectedId} previewVersion={preview ? { id: preview.versionId, version_number: preview.versionNumber } : undefined}
     refreshToken={`${restaurant.revision}:${state?.menu.revision ?? 0}:${state?.publication.revision ?? 0}:${state?.publication.deployment_mode ?? 'unconfigured'}:${state?.publication.url ?? ''}:${jobsActive}:${reload}`} design={design} preview={previewPanel} status={status} publication={publicationPanel}
     onPreview={version => { onContentVersionSelected?.(version.id); selectVersion(version); }} onReport={reportChanged} onSaved={onContentSaved} onContentReview={contentReviewChanged} onDirtyChange={contentChanged} onBusyChange={contentRequestChanged} />;
 }

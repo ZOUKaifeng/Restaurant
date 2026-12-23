@@ -379,6 +379,10 @@ npm --prefix frontend run build
 
 生产运行使用构建结果 `backend/dist/src/index.js`，由受控部署注入配置；必须启用并配置SMTP和HTTPS，不允许运行时回退模拟DB或disabled邮件。数据库迁移另用独立角色运行，应用拒绝超级用户/DDL角色。公开网站、正式证书、反向代理、邮件签名与备份告警等须完成对应部署验收后才可上线。
 
+## 真实照片 AI 优化
+
+主对话 Agent 使用 Google Cloud Nano Banana 3 优化真实照片，结果先供对比，只有 Save 才入素材库；保存不更改网页，未保存候选 7 天后清理。配置、本地 ADC、Railway 服务账号及接口说明见 [照片优化文档](backend/docs/photo-enhancement.md)。
+
 ## 菜单与图片素材功能
 
 - PDF仅作为菜单文件，最大20MiB/100页；JPG/PNG最大10MiB/2000万像素，单帧图片。

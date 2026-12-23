@@ -732,3 +732,36 @@ test('观察回调在completed撤权时尝试failed且不执行工具，写入�
   assert.equal(attempted[2]!.event.model_call!.total_tokens, 100);
   assert.equal(attempted[2]!.event.model_call!.error_code, 'WEBSITE_CONTEXT_REVOKED');
 });
+
+test('写死事实即使 HTML 合法也不能完成；工具反馈驱动引用修复且重复店名同步更新', async () => {
+  const facts = structuredClone(snapshot);
+  facts.restaurant.contact_phone = '+123456789';
+  facts.menu = { revision: 1, data: { categories: [{ name: '主菜', items: [
+    { name: '招牌炖饭', description: null, price_text: '¥18', review_note: null },
+  ] }], warnings: [] } };
+  const literal = { ...draft, html_body: '<main>\n<h1>真实餐厅</h1>\n<p>招牌炖饭 ¥18</p>\n<a href="tel:+123456789">致电</a>\n</main>' };
+  const bound = { ...draft, html_body: draft.html_body + '<footer><restaurant-name></restaurant-name></footer>' };
+  const events: WebsiteAgentObservation[] = [];
+  const result = await runWebsiteAgent(config, '允许之后编辑表单', facts, collect(events), script([
+    [call('update_plan', plan('completed')), call('write_draft', literal), call('validate_draft'), call('finish')],
+    [call('write_draft', bound), call('validate_draft'), call('finish')],
+  ], (messages, index) => {
+    if (index !== 1) return;
+    const results = toolResults(messages);
+    assert.equal(results[2]!.value.ok, false);
+    const diagnostics = results[2]!.value.diagnostics;
+    assert.ok(diagnostics.every((d: { code: string }) => d.code === 'FACT_BINDING_REQUIRED'));
+    assert.ok(diagnostics.some((d: { message: string; line: number }) => d.message.includes('restaurant-name') && d.line === 2));
+    assert.ok(diagnostics.some((d: { message: string }) => d.message.includes('restaurant-menu')));
+    assert.ok(diagnostics.some((d: { message: string }) => d.message.includes('restaurant-contact')));
+    assert.equal(results[3]!.value.error.code, 'AGENT_VALIDATION_REQUIRED');
+  }));
+  assert.equal(result.progress.round, 2);
+  const updated = structuredClone(facts);
+  updated.restaurant.name = '新店名';
+  updated.menu!.data.categories[0]!.items[0]!.price_text = '¥28';
+  const html = renderWebsite(bound, updated).html;
+  assert.doesNotMatch(html, /真实餐厅|¥18/);
+  assert.equal((html.match(/新店名/g) ?? []).length >= 2, true);
+  assert.match(html, /¥28/);
+});

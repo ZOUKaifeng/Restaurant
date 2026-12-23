@@ -1087,3 +1087,16 @@ test('内容更新选中新候选后，后台同步不重挂预览面板', async
   h.child('WebsitePanel').props.onContentSaved(); h.commit(); await h.settle();
   assert.equal(h.child('WebsitePanel').key, key);
 });
+
+test('旧官网修复入口填入实际基版并保留已有消息，不自动启动收费生成', async () => {
+  const current = snapshot(); current.website.versions = [websiteVersion()];
+  responses(() => current, () => conversation()); const h = workspace(); await h.settle();
+  const textarea = () => h.elements(n => n.type === 'textarea')[0];
+  textarea().props.onChange({ target: { value: 'Keep my colors.' } }); h.commit();
+  h.child('WebsitePanel').props.onRepairBindings(WVID); h.commit();
+  assert.match(textarea().props.value, /^Keep my colors\./);
+  assert.ok(textarea().props.value.includes(WVID));
+  assert.match(textarea().props.value, /base_version_id/);
+  assert.match(textarea().props.value, /do not publish/);
+  assert.equal(writes().length, 0);
+});

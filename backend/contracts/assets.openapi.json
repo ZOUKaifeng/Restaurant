@@ -1793,7 +1793,7 @@
           },
           "origin": {
             "type": "string",
-            "const": "upload"
+            "enum": ["upload", "ai_enhanced"]
           },
           "original_filename": {
             "type": "string",

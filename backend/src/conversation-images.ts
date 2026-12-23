@@ -53,7 +53,7 @@ export async function currentConversationImages(db: PoolClient, original: Conver
   const selected = frozen.map(asset => {
     const row = rows.find(candidate => candidate.id === asset.id);
     if (!row || metadataFields.some(field => row[field] !== asset[field]) || row.restaurant_id !== original.restaurant_id ||
-        row.status !== 'ready' || row.safety_status !== 'approved' || row.origin !== 'upload' ||
+        row.status !== 'ready' || row.safety_status !== 'approved' || !['upload', 'ai_enhanced'].includes(row.origin) ||
         !(row.rights_confirmed_at instanceof Date) || !Number.isFinite(row.rights_confirmed_at.getTime()) ||
         !['logo', 'restaurant_photo', 'dish_photo', 'menu_source'].includes(row.kind) ||
         !['image/jpeg', 'image/png', 'application/pdf'].includes(row.mime_type) || !/^[a-f0-9]{64}$/.test(row.checksum) ||

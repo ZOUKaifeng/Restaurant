@@ -9,7 +9,7 @@ import { ASSET_KINDS, MAX_UPLOAD_BYTES, MAX_IMAGE_BYTES, checksum, sanitizeFilen
 import { createAssetStore, type AssetStore, type StorageBackend } from './asset-storage.js';
 
 interface AssetRow {
-  id: string; restaurant_id: string; kind: AssetKind; origin: 'upload'; original_filename: string;
+  id: string; restaurant_id: string; kind: AssetKind; origin: 'upload' | 'ai_enhanced'; original_filename: string;
   mime_type: AssetMime; size_bytes: number; checksum: string; width_px: number | null; height_px: number | null;
   alt_text: string | null; rights_confirmed_at: Date; safety_status: 'approved'; status: 'ready' | 'deleted'; revision: number;
   created_at: Date; updated_at: Date; can_delete: boolean; cursor_created_at: string;

@@ -19,7 +19,7 @@ import type { WebsiteContentVersionPage, WebsiteRawSource } from '../src/website
 
 let pool: Pool, owner: Pool, app: FastifyInstance, config: Config, ready = false;
 let catalogCounts: number[] = [];
-const tables = 'conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_model_calls,website_jobs,website_versions,website_agents,asset_upload_intents,asset_references,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
+const tables = 'photo_candidates,conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_model_calls,website_jobs,website_versions,website_agents,asset_upload_intents,asset_references,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
 const catalogs = ['billing_plan_versions', 'billing_price_versions', 'billing_credit_pack_versions'];
 const raw: WebsiteRawSource = { html_body: '<main><h1>欢迎光临</h1><p>享受美好时刻</p></main>', css: 'main{padding:24px}', summary: '原稿测试' };
 function pureSnapshot(): WebsiteSnapshot {
@@ -256,6 +256,10 @@ test('原稿含自由菜价、时段、联系方式及普通 tel/mailto 标为 i
   assert.equal(websiteSourceBindingsAvailable(safe, s), true);
   const v = await generated(a, s, { ...raw, html_body: '<p>营业 09:00</p>' });
   assert.equal(await websiteSourceStatus(pool, v), 'incompatible', '可保存有效硬编码原稿，但不可宣称可维护');
+  assert.equal(await websiteSourceStatus(pool, v, { purpose: 'generation' }), 'available');
+  assert.equal(await websiteSourceStatus(pool, { ...v, html: v.html + ' ' }, { purpose: 'generation' }), 'incompatible');
+  assert.equal(await websiteSourceStatus(pool, { ...v, snapshot: { ...v.snapshot,
+    restaurant: { ...v.snapshot.restaurant, name: 'changed snapshot' } } }, { purpose: 'generation' }), 'incompatible');
 });
 test('组件旧事实属性阻止改名刷新，不能保留旧 title 却宣称 source available', async () => {
   const a = await actor(), s = await snapshot(a);
@@ -513,6 +517,17 @@ test('worker 新 generation 保存 exact output 与成功 job 同事务，保留
   assert.equal((await pool.query('SELECT usage IS NULL AS usage_unknown FROM website_versions WHERE id=$1', [job.result_version_id])).rows[0].usage_unknown, true);
   const calls = (await pool.query('SELECT call_status,usage_status FROM ai_model_calls WHERE website_job_id=$1', [jid])).rows;
   assert.deepEqual(calls, [{ call_status: 'completed', usage_status: 'unknown' }]);
+});
+test('worker 最终守卫拒绝备用生成器的写死事实，不产生不可编辑的新版本', async () => {
+  const a = await actor(), s = await snapshot(a), jid = id('wsj');
+  await pool.query(`INSERT INTO website_jobs(id,restaurant_id,requesting_user_id,kind,idempotency_key,request_fingerprint,input,snapshot)
+    VALUES($1,$2,$3,'generate',$4,$5,$6,$7)`, [jid, a.rid, a.uid, id('job'), 'a'.repeat(64), { brief: '测试', expected_restaurant_revision: 1 }, JSON.stringify(s)]);
+  const fixture: WebsiteJobClient = { chat: async () => ({ reply: '测试', design_brief: '测试' }),
+    generate: async () => ({ ...raw, html_body: `<main><h1>${s.restaurant.name}</h1></main>`, model: 'deepseek-flash', usage: null }) };
+  await runWebsiteJobs(pool, { ...config, website: { ...config.website!, apiKey: 'fixture-not-provider-key' } }, fixture);
+  assert.deepEqual((await pool.query('SELECT status,error_code,result_version_id FROM website_jobs WHERE id=$1', [jid])).rows,
+    [{ status: 'failed', error_code: 'WEBSITE_HTML_INVALID', result_version_id: null }]);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM website_versions WHERE restaurant_id=$1', [a.rid])).rows[0].n, 0);
 });
 test('012 不阻旧无稿版本；真实旧成功稿只补 source/ref，不改 version/job 字节', async () => {
   const a = await actor(), s = await snapshot(a), sql = await readFile(new URL('../migrations/012_website_content.sql', import.meta.url), 'utf8');

@@ -6,6 +6,7 @@ import { ApiError } from './errors.js';
 import { callWebsiteAgent, generateWebsite, parseAiTokenUsage } from './deepseek.js';
 import { startAiCall, finishAiCall } from './ai-metering.js';
 import { renderWebsite } from './website-html.js';
+import { websiteSourceBindingsAvailable } from './website-bindings.js';
 import { insertWebsiteSource, readWebsiteSource, websiteSourceChecksum, websiteSourceStatus } from './website-source.js';
 import type { WebsiteRawSource } from './website-content-types.js';
 import { runWebsiteAgent } from './website-react.js';
@@ -374,7 +375,7 @@ export async function validateWebsiteGenerationBase(db: Database,
     AND contype='c' AND convalidated) AS configured`)).rows[0];
   if (!schema?.configured) throw new ApiError(503, 'WEBSITE_BASE_MIGRATION_REQUIRED');
   const version = await readyWebsiteVersion(db, job.restaurant_id, vid);
-  const status = await websiteSourceStatus(db, version);
+  const status = await websiteSourceStatus(db, version, { purpose: 'generation' });
   if (status !== 'available') throw new ApiError(409, status === 'missing' ? 'WEBSITE_SOURCE_MISSING' : 'WEBSITE_SOURCE_INCOMPATIBLE');
   const source = (await readWebsiteSource(db, job.restaurant_id, vid))!;
   if (saved.checksum !== version.checksum || saved.source_checksum !== source.source_checksum ||
@@ -427,6 +428,7 @@ async function perform(pool: Pool, config: Config, job: WebsiteJob, client: Webs
       client.generate === generateWebsite || client.generate.length >= 4, target);
   if (!validText(output?.summary, client.react ? 800 : 2000) || (output?.model !== null && !validText(output?.model, 100)) ||
       typeof output?.html_body !== 'string' || typeof output?.css !== 'string') throw new ApiError(503, 'AI_RESPONSE_INVALID');
+  if (!websiteSourceBindingsAvailable(output, job.snapshot)) throw new ApiError(503, 'WEBSITE_HTML_INVALID');
   let rendered: ReturnType<typeof renderWebsite>;
   try {
     if (client.react) {

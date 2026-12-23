@@ -1204,3 +1204,61 @@ for (const status of ['running', 'failed']) test(`AI design进度${status}默认
   const statusText = (section.childNodes ?? []).filter(n => n !== details).map(text).join('');
   assert.ok(statusText.includes(status === 'running' ? 'Running' : 'Generation failed')); if (status === 'failed') assert.ok(statusText.includes('MODEL_OUTPUT_INVALID'));
 });
+
+test('旧版锁定显示原因与修复入口，携带所选版本且只准备对话不写请求', async () => {
+  const version = cv({ source_status: 'incompatible' });
+  wbResponses(wb({ editing_version: version, latest_version: version, blockers: ['WEBSITE_SOURCE_INCOMPATIBLE'] }));
+  const repairs = [];
+  const h = workbenchHarness({ onRepairBindings: id => repairs.push(id) }); await h.settle();
+  assert.equal(editor(h).props.disabled, true);
+  assert.match(h.text(), /Content editing is locked/);
+  assert.match(h.text(), /This uses AI/);
+  h.click('Ask Agent to enable editing');
+  assert.deepEqual(repairs, [VID]); assert.equal(writes().length, 0);
+  h.setProps({ busy: true });
+  assert.equal(h.button('Ask Agent to enable editing').props.disabled, true);
+});
+
+const PHOTO_RID = `rst_${'r'.repeat(24)}`, PHOTO_ID = `phc_${'p'.repeat(24)}`;
+const PHOTO_BASE = `/api/v1/restaurants/${PHOTO_RID}/photo-candidates`;
+function photoFixture(status='ready') {
+  return { id:PHOTO_ID, restaurant_id:PHOTO_RID, source_asset_id:AID, parent_candidate_id:null, status,
+    prompt:'Improve lighting', error_code:null, saved_asset_id:status==='saved'?BID:null, expires_at:'2099-01-01T00:00:00.000Z',
+    original_url:`/api/v1/restaurants/${PHOTO_RID}/assets/${AID}/content`,
+    preview_url:['ready','saved'].includes(status)?`${PHOTO_BASE}/${PHOTO_ID}/content`:null };
+}
+function photoHarness(onSaved=()=>{}) {
+  return hooksHarness('PhotoCandidateCard.tsx',{restaurantId:PHOTO_RID,candidateId:PHOTO_ID,active:true,busy:false,onSaved,onAdjust:()=>{}});
+}
+test('照片候选仅显式 Save 才保存，并显示原图对比',async()=>{
+  let saved=0;
+  responder=call=>{
+    if(call.url===`${PHOTO_BASE}/${PHOTO_ID}`)return response(photoFixture());
+    if(call.url===`${PHOTO_BASE}/${PHOTO_ID}/save`){assert.equal(call.options.body,'{}');return response(photoFixture('saved'));}
+    throw new Error(call.url);
+  };
+  const h=photoHarness(()=>saved++);await h.settle();
+  assert.equal(h.elements(n=>n.type==='img').length,2);
+  assert.equal(writes().length,0);h.click('Save to assets');await h.settle();
+  assert.equal(saved,1);assert.match(h.text(),/Saved to assets/);
+  assert.equal(writes().filter(c=>c.url.endsWith('/save')).length,1);
+});
+test('保存回执未知后 Check result 恢复已保存状态，不自动重发',async()=>{
+  let didSave=false,saved=0;
+  responder=call=>{
+    if(call.url===`${PHOTO_BASE}/${PHOTO_ID}`)return response(photoFixture(didSave?'saved':'ready'));
+    if(call.url.endsWith('/save')){didSave=true;return rejection(503,'RESULT_UNKNOWN');}
+    throw new Error(call.url);
+  };
+  const h=photoHarness(()=>saved++);await h.settle();h.click('Save to assets');await h.settle();
+  assert.match(h.text(),/Save was not confirmed/);h.click('Check result');await h.settle();
+  assert.equal(saved,1);assert.match(h.text(),/Saved to assets/);
+  assert.equal(writes().filter(c=>c.url.endsWith('/save')).length,1);
+});
+test('图片保存中卸载后不得更新 UI，非本地预览地址拒绝',async()=>{
+  const pending=deferred();
+  responder=call=>call.url.endsWith('/save')?pending.promise:response(photoFixture());
+  const h=photoHarness();await h.settle();h.click('Save to assets');await h.settle();h.unmount();
+  pending.resolve(response(photoFixture('saved')));await turn();await turn();
+  assert.throws(()=>load('photo-client.ts').readPhoto({...photoFixture(),preview_url:'https://external.test/image.png'},PHOTO_RID),apiError(502,'RESPONSE_INVALID'));
+});

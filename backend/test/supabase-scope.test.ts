@@ -9,13 +9,13 @@ import { verifyRecoverySequences } from './recovery-all.js';
 
 test('Supabase empty initializer catalogue contains the exact current migrations, including calendar schema but no grants', () => {
   const migrations = loadMigrations();
-  assert.equal(migrations.length, 22);
+  assert.equal(migrations.length, 25);
   assert.equal(migrations[15].version, '016_conversation_agent');
   assert.equal(migrations[16].version, '017_conversation_menu_sources');
   assert.equal(migrations[17].version, '018_conversation_menu_source_guard');
   assert.equal(migrations[18].version, '019_conversation_reply_preview');
   const tables = projectTables(migrations);
-  assert.equal(tables.length, 42);
+  assert.equal(tables.length, 43);
   assert.equal(new Set(tables).size, tables.length);
   assert.ok(tables.includes('ai_calendar_credit_grants'));
   assert.ok(!tables.includes('conversation_events_sequence_seq'));
@@ -106,15 +106,15 @@ test('017保持经典快照、不可变输入、状态与删除守卫及权限�
   assert.deepEqual([...sql.matchAll(/^CREATE (?:OR REPLACE )?FUNCTION ([a-z_.]+)\(/gm)].map(match => match[1]), ['public.guard_menu_job']);
   const functions = (entries: typeof migrations) => [...new Set(entries.flatMap(({ sql: source }) =>
     [...source.matchAll(/^CREATE (?:OR REPLACE )?FUNCTION (?:public\.)?([a-z_]+)\(/gm)].map(match => match[1])))].sort();
-  assert.deepEqual(functions(migrations), functions(migrations.slice(0, 16)));
-  assert.deepEqual(projectTables(migrations), projectTables(migrations.slice(0, 16)));
+  assert.deepEqual(functions(migrations.slice(0, 17)), functions(migrations.slice(0, 16)));
+  assert.deepEqual(projectTables(migrations.slice(0, 17)), projectTables(migrations.slice(0, 16)));
   const api = readFileSync(new URL('../src/menu.ts', import.meta.url), 'utf8');
   assert.ok(api.includes("const value = body(request, ['asset_ids', 'consent_to_ai_processing'], ['expected_revision']);"));
   assert.ok(api.includes("Object.keys(result).some(key => !required.includes(key) && !optional.includes(key))"));
   assert.ok(api.indexOf("const value = body(request, ['asset_ids'") < api.indexOf('const job = await locked'));
 });
 
-test('身份序列仅接受指定 owner 的唯一 bigint ALWAYS IDENTITY，业务表仍为42张', () => {
+test('身份序列仅接受指定 owner 的唯一 bigint ALWAYS IDENTITY，业务表共43张', () => {
   const expected = projectTables(loadMigrations());
   const tables = expected.map((name, oid) => ({ oid, name, owner: OWNER_ROLE, kind: 'r', force_rls: false, identity_sequence: false }));
   const sequence = { oid: 100, name: 'conversation_events_sequence_seq', owner: OWNER_ROLE, kind: 'S', force_rls: false, identity_sequence: true };

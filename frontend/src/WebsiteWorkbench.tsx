@@ -11,7 +11,7 @@ import './website-workbench.css';
 const blockerLabels: Record<string, string> = {
   WEBSITE_BASE_REQUIRED: 'Create a design before updating website content.',
   WEBSITE_SOURCE_MISSING: 'This version has no editable source. You can preview it or create a new design.',
-  WEBSITE_SOURCE_INCOMPATIBLE: 'This source cannot be refreshed safely. You can preview it or create a new design.',
+  WEBSITE_SOURCE_INCOMPATIBLE: 'Content editing is locked: this older design may contain hardcoded details or source that cannot be safely refreshed.',
   RESTAURANT_UNAVAILABLE: 'This restaurant cannot be edited.', WEBSITE_JOB_BUSY: 'A design job is running. Content is read-only until it finishes.',
   MENU_JOB_BUSY: 'Menu recognition is running. Content is read-only until it finishes.',
 };
@@ -59,11 +59,12 @@ export function WebsiteContentReviewPanel({ review }: { review: WebsiteContentRe
   </section>;
 }
 export default function WebsiteWorkbench({ restaurantId, active, busy, restaurantDirty, selectedId, previewVersion, refreshToken, design, preview, status, publication, contentOnly = false,
-  onPreview, onReport, onSaved, onContentReview, onDirtyChange, onBusyChange }: {
+  onPreview, onReport, onSaved, onContentReview, onDirtyChange, onBusyChange, onRepairBindings }: {
   restaurantId: string; active: boolean; busy: boolean; restaurantDirty: boolean; selectedId: string | null; previewVersion?: { id: string; version_number: number }; refreshToken: string;
   design: ReactNode; preview: ReactNode; status: ReactNode; publication: ReactNode; contentOnly?: boolean;
   onPreview: (version: WebsiteContentVersion) => void; onReport: (report: WebsiteWorkbenchReport | null) => void;
   onSaved?: (content: WebsiteEditableContent) => void | Promise<void>; onContentReview?: (review: WebsiteContentReview | null) => void;
+  onRepairBindings?: (versionId: string) => void;
   onDirtyChange: (value: boolean) => void; onBusyChange: (value: boolean) => void;
 }) {
   const [report, setReport] = useState<WebsiteWorkbenchReport | null>(null);
@@ -244,6 +245,15 @@ export default function WebsiteWorkbench({ restaurantId, active, busy, restauran
           {!!report?.differences.length && <details aria-label="Saved facts awaiting preview update"><summary>Saved facts not in this preview</summary><p className="wb-small">Compared with editing version {report.editing_version?.id}. These are current saved restaurant facts, not the changes from the last successful save.</p><WebsiteDifferences differences={report.differences} beforeLabel="Editing version" afterLabel="Saved restaurant" /></details>}
           {stale && <p className="wb-notice" role="alert">The base version or saved facts changed. Your draft is retained. Discard changes and reload before saving.</p>}
           {blockers.map(code => <p className="wb-notice" key={code}>{blockerLabels[code] ?? 'Content update is unavailable.'}</p>)}
+          {report?.editing_version?.source_status === 'incompatible' && <section className="wb-notice" aria-label="Enable content editing">
+            <h3>Enable content editing</h3>
+            <p>The Agent can create a new candidate that connects saved details to the page, preserving the design where possible. Your published version stays unchanged.</p>
+            <p className="wb-small">This uses AI. The button prepares a chat request for you to send. After repair, form saves update the preview without AI; publishing is a separate step.</p>
+            {onRepairBindings ? <button type="button" disabled={!active || busy || saving || !!attempt || restaurantDirty || readPending || !!readError || stale || dirty}
+              onClick={() => onRepairBindings(report.editing_version!.id)}>Ask Agent to enable editing</button>
+              : <p className="wb-small">Open the restaurant Agent and ask it to convert this version to editable components while keeping the design.</p>}
+          </section>}
+          {baseline?.editing_version?.source_status === 'available' && !busy && <p className="wb-small">Edit the saved details below, then save to refresh this preview. All connected occurrences update together. Publish after reviewing.</p>}
           {!!error && <p className="wb-notice" role="alert">{errorText(error)}</p>}
           {error instanceof ApiError && error.details.length > 0 && <ul className="wb-small">{error.details.map((detail, i) => <li key={i}>{detail.field}: {detail.code}</li>)}</ul>}
           {notice && <p className="wb-notice" role="status">{notice}</p>}{warnings.includes('MENU_FILE_MAY_BE_OUTDATED') && <p className="wb-notice">The original menu image / PDF was not changed. Its printed prices may be outdated.</p>}

@@ -337,7 +337,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
     {confirmation && <div className="agent-notice"><p>Delete only {confirmation.data.original_filename}? Referenced files cannot be deleted.</p><button ref={confirmButtonRef} type="button" disabled={locked} onClick={deleteSelected}>Confirm deletion</button><button type="button" disabled={locked} onClick={() => setConfirmation(null)}>Keep file</button></div>}
     {preview && <div><img src={preview.url} alt={preview.asset.alt_text ?? preview.asset.original_filename} /><button type="button" disabled={locked} onClick={closePreview}>Close image</button></div>}
     {loading && <p role="status">Reading files…</p>}
-    <ul className="agent-file-list">{list?.items.map(asset => <li key={asset.id}><span>{asset.original_filename} · {formatSize(asset.size_bytes)} · {asset.status}</span><div><button type="button" disabled={controlsLocked || asset.status !== 'ready'} onClick={() => openAsset(asset)}>{asset.mime_type === 'application/pdf' ? 'Download PDF' : 'View image'}</button><button type="button" disabled={controlsLocked || !asset.can_delete || asset.status !== 'ready'} onClick={() => prepareDelete(asset)}>Delete…</button></div></li>)}</ul>
+    <ul className="agent-file-list">{list?.items.map(asset => <li key={asset.id}><span>{asset.original_filename}{asset.origin === 'ai_enhanced' ? ' · AI optimized' : ''} · {formatSize(asset.size_bytes)} · {asset.status}</span><div><button type="button" disabled={controlsLocked || asset.status !== 'ready'} onClick={() => openAsset(asset)}>{asset.mime_type === 'application/pdf' ? 'Download PDF' : 'View image'}</button><button type="button" disabled={controlsLocked || !asset.can_delete || asset.status !== 'ready'} onClick={() => prepareDelete(asset)}>Delete…</button></div></li>)}</ul>
     {list?.has_more && <button type="button" disabled={controlsLocked} onClick={() => readList(true)}>More files</button>}
   </section>;
   return <section className="assets-panel" aria-labelledby={`${prefix}-title`} aria-busy={loading || pending !== null}>
@@ -386,7 +386,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
       const rowPending = pendingId === asset.id;
       const deleteHint = asset.status === 'deleted' ? '素材已删除' : !asset.can_delete ? '被引用，不可删除' : '删除前需二次确认';
       return <li key={asset.id} className="asset-row">
-        <div className="asset-row-content"><h3 className="asset-filename">{asset.original_filename}</h3><dl className="asset-meta">
+        <div className="asset-row-content"><h3 className="asset-filename">{asset.original_filename}{asset.origin === 'ai_enhanced' && <small> · AI optimized</small>}</h3><dl className="asset-meta">
           <div><dt>类型</dt><dd>{kindLabels[asset.kind]}</dd></div><div><dt>大小</dt><dd>{formatSize(asset.size_bytes)}</dd></div>
           <div><dt>上传时间</dt><dd><time dateTime={asset.created_at}>{formatTime(asset.created_at)}</time></dd></div><div><dt>状态</dt><dd>{asset.status === 'ready' ? '可用' : '已删除'}</dd></div>
         </dl></div>

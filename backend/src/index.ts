@@ -1,3 +1,4 @@
+import { cleanupPhotos } from './photos.js';
 import { loadConfig } from './config.js';
 import { assertAppDatabase, createPool } from './db.js';
 import { createApp } from './app.js';
@@ -15,6 +16,7 @@ async function main(): Promise<void> {
   const pool = createPool(config.databaseUrl);
   startupStage = 'APP_SETUP';
   const app = createApp({ pool, config });
+  let lastPhotoCleanup = 0;
   let stopping = false;
   let timer: ReturnType<typeof setInterval> | undefined;
   let flight: Promise<void> | undefined;
@@ -33,7 +35,14 @@ async function main(): Promise<void> {
       }).finally(() => { conversationFlight = undefined; });
     }
     if (!flight) {
-      flight = (async () => { await closeInterruptedAiCalls(pool); await runMenuJobs(pool, config); await runWebsiteJobs(pool, config); })().catch(() => {
+      flight = (async () => {
+        await closeInterruptedAiCalls(pool);
+        if (Date.now() - lastPhotoCleanup > 60000) {
+          lastPhotoCleanup = Date.now();
+          await cleanupPhotos(pool, config).catch(() => { process.stderr.write('图片候选清理暂未完成，将在下次清理时重试\n'); });
+        }
+        await runMenuJobs(pool, config); await runWebsiteJobs(pool, config);
+      })().catch(() => {
         process.stderr.write('网页任务处理异常；持久任务将按租约核查，不自动重复计费\n');
       }).finally(() => { flight = undefined; });
     }
@@ -60,6 +69,7 @@ async function main(): Promise<void> {
     await pool.query('SELECT id FROM conversation_actions LIMIT 0');
     await pool.query('SELECT id FROM conversation_events LIMIT 0');
     await pool.query('SELECT id FROM conversation_calls LIMIT 0');
+    await pool.query('SELECT id FROM photo_candidates LIMIT 0');
     startupStage = 'LISTEN';
     await app.listen({ host: config.host, port: config.port });
     timer = setInterval(work, 1500);

@@ -44,7 +44,7 @@ function readAsset(value: unknown, restaurantId: string, assetId?: string): Asse
   const validDimension = (dimension: unknown) => dimension === null || (typeof dimension === 'number' && Number.isSafeInteger(dimension) && dimension > 0);
   if (typeof data.id !== 'string' || !idPattern.test(data.id) || (assetId && data.id !== assetId)
     || data.restaurant_id !== restaurantId || !kinds.includes(data.kind as AssetKind)
-    || data.origin !== 'upload' || typeof data.original_filename !== 'string'
+    || !['upload', 'ai_enhanced'].includes(data.origin as string) || typeof data.original_filename !== 'string'
     || !['application/pdf', 'image/jpeg', 'image/png'].includes(data.mime_type as string)
     || (data.mime_type === 'application/pdf' && data.kind !== 'menu_source')
     || typeof data.size_bytes !== 'number' || !Number.isSafeInteger(data.size_bytes) || data.size_bytes <= 0
@@ -58,7 +58,7 @@ function readAsset(value: unknown, restaurantId: string, assetId?: string): Asse
   }
   // 只保留契约字段；不将服务端额外字段或存储内部信息带入界面。
   return {
-    id: data.id, restaurant_id: restaurantId, kind: data.kind as AssetKind, origin: 'upload',
+    id: data.id, restaurant_id: restaurantId, kind: data.kind as AssetKind, origin: data.origin as Asset['origin'],
     original_filename: data.original_filename, mime_type: data.mime_type as AssetMime,
     size_bytes: data.size_bytes, checksum: data.checksum, width_px: data.width_px as number | null,
     height_px: data.height_px as number | null, alt_text: data.alt_text as string | null,
