@@ -1,8 +1,10 @@
+import { loadDomainConfig, type DomainConfig } from './domain-config.js';
 import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export interface Config {
+  domains?: DomainConfig;
   nodeEnv: 'development' | 'test' | 'production';
   databaseUrl: string;
   migrationDatabaseUrl?: string;
@@ -160,7 +162,9 @@ function parseServiceConfig(env: NodeJS.ProcessEnv, sitesOnly = false): Config {
     photo = { project, location, model: photoModel };
   }
   const website = { apiKey: env.DEEPSEEK_API_KEY, baseUrl, model, publicOrigin, port: sitePort, host: siteHost, hosted, baseDomain: env.SITE_BASE_DOMAIN };
-  return { nodeEnv: nodeEnv as Config['nodeEnv'], databaseUrl, migrationDatabaseUrl: env.MIGRATION_DATABASE_URL, appOrigin: origin, host: env.HOST ?? '127.0.0.1', port: number('PORT', 4000), tokenPepper, cursorSecret, outboxEncryptionKey, storageMode: storageMode as Config['storageMode'], storageLocalRoot, s3, website, photo, emailMode: emailMode as Config['emailMode'], smtp, postmark };
+  const domains = loadDomainConfig(env, sitesOnly);
+  if (domains && !hosted) throw new Error('自定义域名需要开启 SITE_HOSTED_ENABLED');
+  return { domains, nodeEnv: nodeEnv as Config['nodeEnv'], databaseUrl, migrationDatabaseUrl: env.MIGRATION_DATABASE_URL, appOrigin: origin, host: env.HOST ?? '127.0.0.1', port: number('PORT', 4000), tokenPepper, cursorSecret, outboxEncryptionKey, storageMode: storageMode as Config['storageMode'], storageLocalRoot, s3, website, photo, emailMode: emailMode as Config['emailMode'], smtp, postmark };
 }
 
 export function validateDatabaseUrl(value: string, key: 'DATABASE_URL' | 'MIGRATION_DATABASE_URL' = 'DATABASE_URL'): void {

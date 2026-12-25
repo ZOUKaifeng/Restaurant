@@ -1,3 +1,4 @@
+import { registerWebsiteDomains } from './website-domains.js';
 import { registerPhotos } from './photos.js';
 import Fastify, { type FastifyError } from 'fastify';
 import cookie from '@fastify/cookie';
@@ -83,6 +84,7 @@ export function createApp({ pool, config }: { pool: Pool; config: Config }) {
     registerRestaurants(routes, pool, config);
     registerAssets(routes, pool, config);
     registerWebsites(routes, pool, config);
+    registerWebsiteDomains(routes, pool, config);
     registerWebsiteContent(routes, pool, config);
     registerMenus(routes, pool, config);
     registerConversation(routes, pool, config);

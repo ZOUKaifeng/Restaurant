@@ -1,3 +1,4 @@
+import { resolveRequestDomain, requestDomain, requestSiteOrigin, assertDomainRestaurant } from './domain-routing.js';
 import Fastify, { type FastifyError } from 'fastify';
 import rateLimit from '@fastify/rate-limit';
 import type { Pool } from 'pg';
@@ -33,8 +34,8 @@ export function rewritePublicAssetReferences(html: string, urls: ReadonlyMap<str
   visit(doc);
   return serialize(doc);
 }
-export function addPublishedMetadata(html: string, site: Awaited<ReturnType<typeof readPublicWebsite>> & {}, origin: string): string {
-  const url = new URL(`/s/${site.slug}`, origin).href;
+export function addPublishedMetadata(html: string, site: Awaited<ReturnType<typeof readPublicWebsite>> & {}, origin: string, customDomain = false): string {
+  const url = new URL(customDomain ? '/' : `/s/${site.slug}`, origin).href;
   const restaurant = site.snapshot.restaurant;
   const photo = site.assets.find(asset => ['image/jpeg', 'image/png'].includes(asset.mime_type));
   const tags = `<link rel="canonical" href="${escapeHtml(url)}"><meta property="og:type" content="website"><meta property="og:title" content="${escapeHtml(restaurant.name)}"><meta property="og:description" content="${escapeHtml((restaurant.description ?? '').slice(0, 240))}"><meta property="og:url" content="${escapeHtml(url)}">${photo ? `<meta property="og:image" content="${escapeHtml(new URL(`/s/${site.slug}/media/${photo.id}?version=${site.version_id}`, origin).href)}">` : ''}`;
@@ -64,7 +65,7 @@ function statusLabel(status: ReservationRecord['status']): string {
 function sameOrigin(request: { headers: Record<string, unknown>; }, config: Config): void {
   const origin = request.headers.origin;
   if (origin === undefined) return;
-  if (origin === websitePublicOrigin(config)) return;
+  if (origin === requestSiteOrigin(request, config)) return;
   // The local test runner can use localhost or 127.0.0.1 interchangeably. Hosted
   // requests must match the configured HTTPS origin, not merely a Host header.
   const host = request.headers.host;
@@ -157,10 +158,11 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
   // hosted mode, and only when it is a syntactically valid IP. trustProxy stays
   // false so no forwarded header ever influences Host, protocol or authorization.
   const visitorKey = (request: { ip: string; headers: Record<string, unknown> }): string => {
-    const real = request.headers['x-real-ip'];
+    const real = requestDomain(request) ? request.headers['x-tablefolk-client-ip'] : request.headers['x-real-ip'];
     if (mode === 'hosted' && typeof real === 'string' && real.length <= 45 && isIP(real) !== 0) return `edge:${real}`;
     return `socket:${request.ip}`;
   };
+  app.addHook('onRequest', async request => { await resolveRequestDomain(request, pool, config); });
   app.register(rateLimit, { max: 90, timeWindow: '1 minute', keyGenerator: visitorKey });
   // Register routes after plugins install their onRoute hooks; otherwise the
   // declared global/per-route rate limits never attach to these routes.
@@ -201,14 +203,15 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
     const analytics = installSiteAnalytics(app, pool, config);
     app.get('/health/ready', { config: { rateLimit: false } }, async () => { await pool.query('SELECT 1'); return { status: 'ready', mode,
       analytics_namespace: config.nodeEnv === 'production' ? 'production' : 'local_test', production_acceptance_complete: false }; });
-    app.get('/s/:slug', async (request, reply) => {
+    for (const route of ['/s/:slug', '/']) app.get(route, async (request, reply) => {
       if (Object.keys(request.query as object).length) return reply.code(404).send('Website not found');
-      const { slug } = request.params as { slug: string };
+      const slug = requestDomain(request)?.slug ?? (request.params as { slug?: string }).slug;
+      if (!slug) return reply.code(404).send('Website not found');
       const site = await readPublicWebsite(pool, slug, mode);
       if (!site) return reply.code(404).send('Website not found');
       const urls = new Map(site.assets.map(asset => [asset.id, `/s/${site.slug}/media/${asset.id}?version=${site.version_id}`]));
       let html = rewritePublicAssetReferences(site.html, urls).replaceAll('__SITE_RESERVE__', `/s/${site.slug}/go/reserve`);
-      if (mode === 'hosted') { html = addPublishedMetadata(html, site, origin); reply.header('X-Robots-Tag', 'index, follow'); }
+      if (mode === 'hosted') { html = addPublishedMetadata(html, site, requestSiteOrigin(request, config)!, Boolean(requestDomain(request))); reply.header('X-Robots-Tag', 'index, follow'); }
       analytics.track(request, reply, site, 'page_view');
       return reply.type('text/html; charset=utf-8').send(html);
     });
@@ -247,6 +250,7 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
       if (!TOKEN.test(token)) return reply.code(404).send('Reservation not found');
       try {
         const row = await readReservationByToken(pool, config, token);
+        assertDomainRestaurant(request, row.restaurant_id);
         const restaurant = (await pool.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [row.restaurant_id])).rows[0];
         reservationFormHeaders(reply);
         return reply.type('text/html; charset=utf-8').send(managePage(token, row, restaurant?.name ?? 'Restaurant'));
@@ -263,12 +267,15 @@ export function createSiteApp({ pool, config }: { pool: Pool; config: Config }) 
       const expected = Number(values.expected_revision);
       if (!Number.isSafeInteger(expected) || expected < 1) return reply.code(422).type('text/plain').send('Invalid revision');
       try {
+        const reservation = await readReservationByToken(pool, config, token);
+        assertDomainRestaurant(request, reservation.restaurant_id);
         await cancelGuestReservation(pool, config, token, expected, request.id, null);
         return reply.code(303).header('Location', `/r/${token}`).send();
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
         const row = await readReservationByToken(pool, config, token).catch(() => null);
         if (!row) return reply.code(404).type('text/plain').send('Reservation not found');
+        assertDomainRestaurant(request, row.restaurant_id);
         const restaurant = (await pool.query<{ name: string }>('SELECT name FROM restaurants WHERE id=$1', [row.restaurant_id])).rows[0];
         reservationFormHeaders(reply);
         return reply.code(error.status).type('text/html; charset=utf-8').send(managePage(token, row, restaurant?.name ?? 'Restaurant', formError(error)));

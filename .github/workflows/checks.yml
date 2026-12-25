@@ -57,6 +57,8 @@ jobs:
       - name: Install frontend from lock
         working-directory: frontend
         run: npm ci
+      - name: Test Cloudflare gateway
+        run: node --test cloudflare/site-proxy/worker.test.mjs
       - name: Validate contract
         run: node backend/scripts/validate-contract.mjs
       - name: Backend typecheck and build

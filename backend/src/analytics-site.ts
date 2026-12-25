@@ -1,3 +1,4 @@
+import { requestSiteOrigin } from './domain-routing.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
@@ -88,7 +89,7 @@ export function installSiteAnalytics(app: FastifyInstance, pool: Pool, config: C
       || typeof body.event_id !== 'string' || !eventIdPattern.test(body.event_id))
       return reply.code(422).send({ code: 'ANALYTICS_EVENT_INVALID' });
     // Only exact same-origin platform clients may submit. Host was checked by the site app onRequest hook.
-    if (request.headers.origin !== config.website?.publicOrigin || request.headers['sec-fetch-site'] === 'cross-site')
+    if (request.headers.origin !== requestSiteOrigin(request, config) || request.headers['sec-fetch-site'] === 'cross-site')
       return reply.code(403).send({ code: 'ANALYTICS_ORIGIN_INVALID' });
     try {
       const context = verifyAnalyticsContext(body.context, slug, config);

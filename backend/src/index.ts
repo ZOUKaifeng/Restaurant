@@ -1,3 +1,4 @@
+import { runDomainChecks } from './website-domains.js';
 import { cleanupPhotos } from './photos.js';
 import { loadConfig } from './config.js';
 import { assertAppDatabase, createPool } from './db.js';
@@ -17,6 +18,8 @@ async function main(): Promise<void> {
   startupStage = 'APP_SETUP';
   const app = createApp({ pool, config });
   let lastPhotoCleanup = 0;
+  let lastDomainCheck = 0;
+  let domainFlight: Promise<void> | undefined;
   let stopping = false;
   let timer: ReturnType<typeof setInterval> | undefined;
   let flight: Promise<void> | undefined;
@@ -24,11 +27,15 @@ async function main(): Promise<void> {
   app.addHook('onClose', async () => {
     stopping = true;
     if (timer) clearInterval(timer);
-    await Promise.all([flight, conversationFlight]);
+    await Promise.all([flight, conversationFlight, domainFlight]);
     await pool.end();
   });
   const work = () => {
     if (stopping) return;
+    if (!domainFlight && Date.now() - lastDomainCheck > 60000) {
+      lastDomainCheck = Date.now();
+      domainFlight = runDomainChecks(pool, config).catch(() => { process.stderr.write('域名检查暂未完成，将自动重试\n'); }).finally(() => { domainFlight = undefined; });
+    }
     if (!conversationFlight) {
       conversationFlight = runConversationBatch(pool, config).then(() => {}).catch(() => {
         process.stderr.write('对话任务处理异常；持久回执保留，中断调用不自动重发\n');
