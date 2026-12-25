@@ -1,4 +1,5 @@
 import { runDomainChecks } from './website-domains.js';
+import { databaseDiagnostics } from './database-diagnostics.js';
 import { cleanupPhotos } from './photos.js';
 import { loadConfig } from './config.js';
 import { assertAppDatabase, createPool } from './db.js';
@@ -84,6 +85,7 @@ async function main(): Promise<void> {
     work();
   } catch (error) {
     process.stderr.write(startupFailureLine(startupStage, error));
+    if (startupStage === 'DATABASE_READY') process.stderr.write(await databaseDiagnostics(pool, Boolean(config.domains)));
     await shutdown();
     process.exitCode = 1;
   }
