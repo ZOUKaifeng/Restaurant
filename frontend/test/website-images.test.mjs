@@ -104,7 +104,7 @@ function restaurant(overrides = {}) {
     description: '仅展示商家保存的事实', cuisine_label: null, country_code: null, region: null, city: null,
     address_line1: null, address_line2: null, postal_code: null, contact_email: null, phone: null,
     timezone: null, currency_code: null, primary_locale: 'zh-CN', reservation_enabled: false,
-    created_at: NOW, updated_at: NOW, readiness: { ready_for_publication: false, missing_fields: ['phone'] }, ...overrides,
+    created_at: NOW, updated_at: NOW, readiness: { profile_complete: false, missing_fields: ['phone'] }, ...overrides,
   };
 }
 function state(overrides = {}) {
@@ -385,7 +385,7 @@ test('内存类型检查：vision 为 optional true，runtime false/null 不合�
     type Optional = Assert<{} extends Pick<WebsiteGenerateInput, 'image_vision_confirmed'> ? true : false>;
     type Persisted = Assert<Equal<Extract<WebsiteAttempt, { kind: 'generate' }>['body'], WebsiteGenerateInput>>;
     type ThumbnailProps = Assert<Equal<keyof ComponentProps<typeof Thumbnail>, 'restaurantId' | 'asset' | 'selected' | 'active'>>;
-    type PanelProps = Assert<Equal<keyof ComponentProps<typeof WebsitePanel>, 'restaurant' | 'active' | 'busy' | 'restaurantDirty' | 'onBusyChange' | 'onJobsChange' | 'onDirtyChange' | 'onRestaurantConflict' | 'onContentSaved' | 'onContentVersionSelected' | 'onContentDirtyChange' | 'compact' | 'managedState' | 'onRefreshState' | 'onRepairBindings'>>;
+    type PanelProps = Assert<Equal<keyof ComponentProps<typeof WebsitePanel>, 'restaurant' | 'active' | 'busy' | 'restaurantDirty' | 'onBusyChange' | 'onJobsChange' | 'onDirtyChange' | 'onRestaurantConflict' | 'onContentSaved' | 'onContentVersionSelected' | 'onContentDirtyChange' | 'compact' | 'managedState' | 'onRefreshState' | 'onRepairBindings' | 'onPick'>>;
     type Compact = Assert<Equal<ComponentProps<typeof WebsitePanel>['compact'], boolean | undefined>>;
     type ManagedState = Assert<Equal<ComponentProps<typeof WebsitePanel>['managedState'], import('../src/website-types').WebsiteState | undefined>>;
     type RepairBindings = Assert<Equal<ComponentProps<typeof WebsitePanel>['onRepairBindings'], ((versionId: string) => void) | undefined>>;
@@ -882,4 +882,138 @@ test('后端合法幂等键含点/冒号的legacy恢复仍exactunknown，不补�
   const h = panelHarness(); await h.settle(); assert.equal(writes().length, 0);
   h.click('Check result / Retry same request'); await h.settle(); checkTransport(writes()[0], 'POST', input, key);
   assert.deepEqual(savedAttempt(), { kind: 'generate', key, body: input }); assert.equal(Object.hasOwn(JSON.parse(writes()[0].options.body), 'image_vision_confirmed'), false);
+});
+
+
+test('已保存图片只读取授权缩略图，保持原文件字节校验', async () => {
+  const item = asset();
+  responder = call => {
+    if (call.url === item.content_url + '?variant=thumbnail') return contentResponse(item, 'S');
+    if (call.url === item.content_url) return contentResponse(item, 'S');
+    throw new Error(call.url);
+  };
+  const h = hooksHarness('SavedAssetImage.tsx', { asset: item, alt: 'Photo' }); await h.settle();
+  assert.equal(calls.length, 1); assert.equal(calls[0].url, item.content_url + '?variant=thumbnail');
+  checkTransport(calls[0], 'GET', undefined, KEY, 'image/jpeg');
+  assert.equal(await created[0].blob.text(), 'S'); assert.equal(canvases.length, 0);
+  h.setProps({ asset: { ...item } }); await h.settle(); assert.equal(calls.length, 1);
+  await assert.rejects(assetApi.content(RID, item), { code: 'RESPONSE_INVALID' });
+});
+
+async function previewWithVariants(original) {
+  const photo = asset(), pdf = asset({ id: BID, kind: 'menu_source', mime_type: 'application/pdf' });
+  const v = version([AID, BID]), html = bookingPreviewPage();
+  panelResponses({ extra: call => {
+    if (call.url === `${BASE}/versions/${VID}/preview`) return response({ html, checksum: v.checksum, image_variants: true, assets: [photo, pdf] });
+    if (call.url === photo.content_url + '?variant=preview') return contentResponse(photo, 'S');
+    if (call.url === photo.content_url) return original ? original() : contentResponse(photo);
+    if (call.url === pdf.content_url) return contentResponse(pdf, '%PDF');
+    throw new Error(call.url);
+  } });
+  const h = panelHarness({ compact: true, restaurant: restaurant({ reservation_enabled: true }),
+    managedState: state({ versions: [v], publication: previewPublication() }) });
+  await h.settle(); await h.settle();
+  assert.equal(contentCalls().length, 0);
+  const reduced = calls.filter(call => call.url === photo.content_url + '?variant=preview');
+  assert.equal(reduced.length, 1); checkTransport(reduced[0], 'GET', undefined, KEY, 'image/jpeg');
+  const inline = decodeURIComponent(h.elements(node => node.type === 'iframe')[0].props.src.split(',').slice(1).join(','));
+  assert.match(inline, /data:image\/jpeg;base64,Uw==/);
+  assert.match(inline, /connect-src 'none'/); assert.doesNotMatch(inline, /\/api\/v1\//);
+  assert.equal(liveUrls.size, 0);
+  return { h, photo, pdf };
+}
+
+test('网站首屏仅下载小图，按需下载 PDF，完整预览复用原文件且弹窗被拦后提供链接', async () => {
+  const { h, photo, pdf } = await previewWithVariants();
+  const clicks = [];
+  document.createElement = name => {
+    assert.equal(name, 'a'); return { click() { clicks.push([this.download, this.href]); } };
+  };
+  h.click('Download original menu PDF'); await h.settle();
+  assert.deepEqual(contentCalls().map(call => call.url), [pdf.content_url]);
+  assert.deepEqual(clicks, [[`menu-${BID}.pdf`, created[0].url]]);
+  window.open = () => null;
+  h.click('Open full preview'); await h.settle(); await h.settle();
+  assert.match(h.text(), /Full preview ready/);
+  assert.deepEqual(contentCalls().map(call => call.url), [pdf.content_url, photo.content_url]);
+  const fullLink = h.elements(node => node.type === 'a' && content(node) === 'Open full preview')[0];
+  assert.equal(fullLink.props.rel, 'noopener noreferrer');
+  const html = await created.find(file => file.url === fullLink.props.href).blob.text();
+  assert.ok(html.includes(created[0].url)); assert.ok(html.includes(created[1].url));
+  assert.ok(html.includes(HOSTED_SITE + '/go/reserve')); assert.doesNotMatch(html, /\/api\/v1\//);
+  assert.equal(await created[1].blob.text(), 'JPEG');
+  assert.equal(writes().length, 0); h.click('Close preview'); assert.equal(liveUrls.size, 0);
+});
+
+for (const cancel of [false, true]) test(`新窗口完整预览在切换标签页后继续读取，关闭时取消 · cancel=${cancel}`, async () => {
+  const wait = deferred(), { h, photo } = await previewWithVariants(() => wait.promise);
+  let target;
+  const popup = { opener: {}, document: { body: {} }, closed: false, close() { this.closed = true; },
+    location: { replace(value) { target = value; } } };
+  window.open = () => popup;
+  h.click('Open full preview'); await h.settle();
+  assert.equal(popup.opener, null); assert.equal(contentCalls().length, 1);
+  if (cancel) h.click('Close preview');
+  else { document.hidden = true; h.setProps({ active: false }); }
+  assert.equal(contentCalls()[0].options.signal.aborted, cancel);
+  wait.resolve(contentResponse(photo)); await h.settle(); await h.settle();
+  assert.equal(popup.closed, cancel);
+  if (cancel) { assert.equal(target, undefined); assert.equal(liveUrls.size, 0); }
+  else {
+    assert.ok(liveUrls.has(target)); document.hidden = false; h.setProps({ active: true }); await h.settle();
+    assert.equal(contentCalls().length, 2); assert.equal(calls.filter(call => call.url.endsWith('/preview')).length, 1);
+    assert.equal(liveUrls.size, 3);
+  }
+});
+
+for (const [status, code] of [[400, 'REQUEST_INVALID'], [403, 'FORBIDDEN']]) test(`图片接口版本兼容仅在旧端拒绝参数时回退原图 · ${status}`, async () => {
+  const photo = asset(), v = version();
+  const html = `<html><head></head><body><img src="__SITE_ASSET_${AID}__"></body></html>`;
+  panelResponses({ extra: call => {
+    if (call.url.endsWith('/preview')) return response({ html, checksum: v.checksum, image_variants: true, assets: [photo] });
+    if (call.url === photo.content_url + '?variant=preview') return rejection(status, code);
+    if (call.url === photo.content_url) return contentResponse(photo);
+    throw new Error(call.url);
+  } });
+  const h = panelHarness({ compact: true, managedState: state({ versions: [v] }) });
+  await h.settle(); await h.settle();
+  assert.equal(contentCalls().length, status === 400 ? 1 : 0);
+  assert.equal(h.elements(node => node.type === 'iframe').length, status === 400 ? 1 : 0);
+  assert.equal(writes().length, 0);
+});
+
+test('读取原文件期间切换网站版本，丢弃旧下载并展示新版本', async () => {
+  const late = deferred();
+  const { h } = await previewWithVariants(() => late.promise);
+  const fresh = { ...version([]), version_number: 3, id: 'wsv_' + 'n'.repeat(24) };
+  h.click('Download image-1.jpg'); await h.settle();
+  const original = contentCalls()[0]; assert.ok(original);
+  const read = responder;
+  responder = call => call.url === BASE + '/versions/' + fresh.id + '/preview'
+    ? response({ html: '<html><head></head><body>New version</body></html>', checksum: fresh.checksum, assets: [], image_variants: true })
+    : read(call);
+  h.elements(node => node.type?.name === 'WebsiteWorkbench')[0].props.onPreview(fresh);
+  h.commit(); await h.settle();
+  assert.equal(original.options.signal.aborted, true); late.resolve(contentResponse()); await h.settle();
+  assert.match(decodeURIComponent(h.elements(node => node.type === 'iframe')[0].props.src), /New version/);
+  assert.equal(liveUrls.size, 1); assert.equal(writes().length, 0);
+});
+
+test('同版本工作台回报复用进行中的预览，重复选中不重下原图或销毁 iframe', async () => {
+  const photo = asset(), v = version(), wait = deferred();
+  const html = `<!doctype html><html><head><title>Saved</title></head><body><img src="__SITE_ASSET_${AID}__"></body></html>`;
+  panelResponses({ current: state({ versions: [v] }), extra: call => {
+    if (call.url === `${BASE}/versions/${VID}/preview`) return response({ html, checksum: v.checksum, assets: [photo] });
+    if (call.url === photo.content_url) return wait.promise;
+    throw new Error(`Unexpected ${call.url}`);
+  } });
+  const h = panelHarness({ managedState: state({ versions: [v] }) }); await h.settle();
+  assert.equal(contentCalls().length, 1); const first = contentCalls()[0];
+  h.tree.props.onPreview(v); h.commit(); await h.settle();
+  assert.equal(first.options.signal.aborted, false); assert.equal(contentCalls().length, 1);
+  wait.resolve(contentResponse(photo)); await h.settle(); await h.settle();
+  const source = h.elements(node => node.type === 'iframe')[0].props.src;
+  h.tree.props.onPreview(v); h.commit(); await h.settle();
+  assert.equal(h.elements(node => node.type === 'iframe')[0].props.src, source);
+  assert.equal(contentCalls().length, 1); assert.equal(revoked.length, 0);
 });

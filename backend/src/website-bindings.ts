@@ -4,7 +4,7 @@ import type { WebsiteSnapshot } from './website-html.js';
 import type { WebsiteDiagnostic } from './website-agent-types.js';
 
 const components = new Set(['restaurant-name', 'restaurant-description', 'restaurant-cuisine', 'restaurant-address',
-  'restaurant-contact', 'restaurant-hours', 'restaurant-menu', 'restaurant-image', 'restaurant-reservation']);
+  'restaurant-copy', 'restaurant-contact', 'restaurant-hours', 'restaurant-menu', 'restaurant-image', 'restaurant-reservation']);
 export function websiteBindingDiagnostics(raw: WebsiteRawSource, snapshot: WebsiteSnapshot): WebsiteDiagnostic[] {
   // 与现有渲染器一样展开合法自闭合组件，避免 parse5 把后续自由文本误吞进组件子树。
   const edits: Array<{ start: number; end: number; text: string }> = [];
@@ -44,7 +44,7 @@ export function websiteBindingDiagnostics(raw: WebsiteRawSource, snapshot: Websi
     if (!('tagName' in node)) return;
     for (const attr of node.attrs) {
       if ((node.tagName === 'a' || node.tagName === 'area') && attr.name === 'href' && /^(?:tel|mailto):/i.test(attr.value)) fixedContact ??= originalOffset(node.sourceCodeLocation?.attrs?.[attr.name]?.startOffset ?? 0);
-      if (['title', 'alt', 'aria-label'].includes(attr.name)) { free.push(attr.value); phoneAttributes.push(attr.value); pieces.push({ value: attr.value, offset: originalOffset(node.sourceCodeLocation?.attrs?.[attr.name]?.startOffset ?? 0) }); }
+      if (['title', 'alt', 'aria-label'].includes(attr.name) || (node.tagName === 'restaurant-copy' && ['en','zh','es'].includes(attr.name))) { free.push(attr.value); phoneAttributes.push(attr.value); pieces.push({ value: attr.value, offset: originalOffset(node.sourceCodeLocation?.attrs?.[attr.name]?.startOffset ?? 0) }); }
     }
     // 组件保留自身属性，仅替换子内容；电话只能在同一文案流中跨行内标签拼接。
     if (components.has(node.tagName)) { phoneText.push('\n'); return; }
@@ -82,15 +82,24 @@ export function websiteBindingDiagnostics(raw: WebsiteRawSource, snapshot: Websi
     }
     return false;
   };
+  // A country code can also be a pronoun (us), preposition (in) or conjunction (or).
+  // Keep matching a standalone code and address fragments, but allow ordinary prose.
+  const country = r.country_code;
+  if (country && pieces.some(({value}) => value.trim() === country ||
+      value.trim().split(/,\s*/).slice(1).includes(country))) report('restaurant-address', country);
+  const categoryFacts = snapshot.menu?.data.categories.filter(c => {
+    if (!/^(plates|sides|menu|mains|drinks|desserts|specials|starters|extras|lunch|dinner|breakfast)$/i.test(c.name.trim())) return true;
+    return pieces.some(({value}) => normalize(value) === normalize(c.name));
+  }).map(c => c.name) ?? [];
   const facts: Array<[string, string | null | undefined]> = [
     ['restaurant-name', r.name], ['restaurant-description', r.description], ['restaurant-cuisine', r.cuisine_type],
-    ...[r.address_line1, r.address_line2, r.city, r.region, r.postal_code, r.country_code].map(value => ['restaurant-address', value] as [string, string | null]),
+    ...[r.address_line1, r.address_line2, r.city, r.region, r.postal_code].map(value => ['restaurant-address', value] as [string, string | null]),
     ['restaurant-menu', r.currency], ['restaurant-contact', r.contact_email], ['restaurant-hours', r.timezone],
     ['restaurant-reservation', r.reservation_enabled ? r.reservation_notice : null],
     ...snapshot.opening_hours.flatMap(h => [h.opens_at_local, h.closes_at_local, h.opens_at_local.replace(/^0/, ''), h.closes_at_local.replace(/^0/, '')]
       .map(value => ['restaurant-hours', value] as [string, string])),
-    ...(snapshot.menu?.data.categories.flatMap(c => [c.name, ...c.items.flatMap(i => [i.name, i.description])]
-      .map(value => ['restaurant-menu', value] as [string, string | null])) ?? []),
+    ...[...categoryFacts, ...(snapshot.menu?.data.categories.flatMap(c => c.items.flatMap(i => [i.name, i.description])) ?? [])]
+      .map(value => ['restaurant-menu', value] as [string, string | null]),
   ];
   for (const [component, value] of facts) if (value && containsFact(value) &&
     !diagnostics.some(d => d.message.includes(`「${Array.from(value).slice(0, 70).join('')}」`))) report(component, value);
@@ -112,6 +121,14 @@ export function websiteBindingDiagnostics(raw: WebsiteRawSource, snapshot: Websi
     const numbers = price.match(/\d+(?:[.,]\d+)*/g) ?? [];
     if ((!numbers.length && containsFact(price)) || numbers.some(number => amounts.has(normalizeAmount(number))) ||
       (!new RegExp(`^${amount}$`).test(price) && containsFact(price))) report('restaurant-menu', price);
+  }
+  for (const translation of Object.values(snapshot.restaurant.website_languages?.translations ?? {})) {
+    if (!translation?.confirmed) continue;
+    const local=structuredClone(snapshot);delete local.restaurant.website_languages;
+    local.restaurant.name=translation.content.name;local.restaurant.description=translation.content.description;local.restaurant.cuisine_type=translation.content.cuisine_type;
+    if(local.menu && translation.content.categories.length===local.menu.data.categories.length)
+      local.menu.data.categories=local.menu.data.categories.map((c,ci)=>({...c,name:translation.content.categories[ci]!.name,items:c.items.map((i,ii)=>({...i,...translation.content.categories[ci]!.items[ii]}))}));
+    diagnostics.push(...websiteBindingDiagnostics(raw,local));
   }
   return diagnostics.slice(0, 20);
 }

@@ -191,7 +191,7 @@ test('真实 PG 商家账户与餐厅完整闭环', async t => {
     assert.equal(responses[0]!.json().id, responses[1]!.json().id);
     assert.deepEqual(responses.map(r => r.headers['idempotency-replayed']).sort(), ['false', 'true']);
     restaurant = responses[0]!.json(); etag = responses[0]!.headers.etag as string;
-    assert.equal(restaurant.name, '测试餐厅'); assert.equal(restaurant.status, 'draft'); assert.equal(restaurant.reservation_enabled, true); assert.equal(restaurant.revision, 1); assert.equal(restaurant.readiness.ready_for_publication, false);
+    assert.equal(restaurant.name, '测试餐厅'); assert.equal(restaurant.status, 'draft'); assert.equal(restaurant.reservation_enabled, true); assert.equal(restaurant.revision, 1); assert.equal(restaurant.readiness.profile_complete, false);
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM restaurant_members WHERE restaurant_id=$1', [restaurant.id])).rows[0].n, 1);
     assert.equal((await owner.query("SELECT count(*)::int AS n FROM audit_logs WHERE entity_id=$1 AND action='create_restaurant'", [restaurant.id])).rows[0].n, 1);
     assert.equal((await request('POST', '/restaurants', alice, { ...originalBody, name: '不同内容' }, { 'idempotency-key': key })).statusCode, 409);

@@ -1,3 +1,4 @@
+import { readAssetBytes } from './asset-reads';
 import { ApiError, getCsrfToken, notifySessionExpired, refreshCsrf } from './api';
 import type { ApiErrorBody } from './types';
 import type {
@@ -236,7 +237,7 @@ function readPreview(value: unknown, restaurantId: string, version: WebsiteVersi
     return asset;
   });
   if (new Set(assets.map(item => item.id)).size !== assets.length) throw invalid();
-  return { html: text(data.html), assets, checksum: text(data.checksum) };
+  return { html: text(data.html), assets, checksum: text(data.checksum), ...(data.image_variants === true ? { image_variants: true } : {}) };
 }
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -316,6 +317,9 @@ export const websiteApi = {
   generate: (restaurantId: string, body: WebsiteGenerateInput, key: string, signal?: AbortSignal) => {
     if (!body.brief.trim() || body.brief.length > 3000 || body.asset_ids.length > 8 || new Set(body.asset_ids).size !== body.asset_ids.length
       || body.asset_ids.some(id => !idPattern.test(id)) || body.public_assets_confirmed !== true
+      || (body.base_version_id !== undefined && !idPattern.test(body.base_version_id))
+      || (body.photo_layout !== undefined && (!body.required_asset_id || !['cover', 'inline'].includes(body.photo_layout)))
+      || (body.required_asset_id !== undefined && !body.asset_ids.includes(body.required_asset_id))
       || (body.image_vision_confirmed !== undefined && body.image_vision_confirmed !== true)
       || !Number.isSafeInteger(body.expected_restaurant_revision) || body.expected_restaurant_revision < 1
       || (body.expected_menu_revision !== undefined && (!Number.isSafeInteger(body.expected_menu_revision) || body.expected_menu_revision < 0))) throw new ApiError(422, 'REQUEST_INVALID');
@@ -340,12 +344,13 @@ export const websiteApi = {
     if (version.restaurant_id !== restaurantId) throw new ApiError(400, 'REQUEST_INVALID');
     return request(versionPath(restaurantId, version.id), async response => readPreview(await json(response), restaurantId, version), { signal, expectedStatus: 200 });
   },
-  assetContent: (restaurantId: string, asset: WebsitePreviewAsset, signal?: AbortSignal) => request(assetContentPath(restaurantId, asset), async response => {
+  assetContent: (restaurantId: string, asset: WebsitePreviewAsset, signal?: AbortSignal, variant?: 'preview') => readAssetBytes(signal, () => request(
+    assetContentPath(restaurantId, asset) + (variant && asset.mime_type !== 'application/pdf' ? '?variant=preview' : ''), async response => {
     if (response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== asset.mime_type) throw invalid();
     const blob = await response.blob();
     if (!blob.size || blob.size > (asset.mime_type === 'application/pdf' ? 20 : 10) * 1024 * 1024) throw invalid();
     return blob;
-  }, { signal, expectedStatus: 200, accept: asset.mime_type }),
+  }, { signal, expectedStatus: 200, accept: asset.mime_type })),
 };
 
 export {
@@ -363,6 +368,8 @@ const errorMessages: Record<string, string> = {
   MODEL_OUTPUT_INVALID: '模型输出未通过安全或格式检查，请核对任务记录并调整需求。',
   JOB_INTERRUPTED: '后台任务被中断，请核对任务与版本记录后再发起新任务。',
   WEBSITE_JOB_BUSY: '当前已有网页后台任务，请等待完成后再发送需求或生成。',
+  AGENT_NO_PROGRESS: '建站连续三次未取得进展，已停止调用。请查看校验提示并调整需求。',
+  AGENT_CALL_BUDGET_EXHAUSTED: '本次建站已达到 16 次模型调用上限，已停止。请检查草稿和诊断。',
   WEBSITE_VERSION_LIMIT: '这是旧任务的版本限额错误，并非当前生成限制；请核对任务记录后手动决定是否重新生成。',
   AGENT_CANCELLED: '你已确认停止本次生成；不会自动发布或重新生成，已发生的费用仍会累计。',
   WEBSITE_DAILY_LIMIT: '已达到每账号每日 30 个建站任务 / 对话 / 识图的合计上限（不是模型调用次数），请明日再试。',
@@ -373,6 +380,7 @@ const errorMessages: Record<string, string> = {
   AI_OUTPUT_INVALID: '模型输出未通过内容或格式检查，请核对任务记录并调整需求。',
   AI_PROVIDER_UNAVAILABLE: '模型服务暂时不可用，请核对任务记录后再决定是否重新提交。',
   AI_RESPONSE_INVALID: '模型服务响应未通过格式检查，请核对任务记录。',
+  WEBSITE_SAVE_FAILED: '网站草稿未能保存，原有版本和已保存素材不受影响。',
   WEBSITE_HTML_INVALID: '网页文档未通过安全或格式校验，不能使用该文档预览或发布。',
   WEBSITE_HTML_TOO_LARGE: '网页文档超过大小上限，请简化需求后重新确认生成。',
   WEBSITE_IMAGE_SOURCE_UNAVAILABLE: '所选照片读取或授权核验失败，未跳过图片生成。请核查素材，重新确认后再生成。',
@@ -415,7 +423,7 @@ export function websiteErrorMessage(error: unknown): string {
 }
 export function websiteJobErrorMessage(code: string | null): string {
   // 服务端 failed 是已知终态，不能套用网络提交“结果未知”的提示。
-  const reason = code && /(?:BUDGET|TOKEN|(?:MODEL_)?CALL|REPAIR|ROUND|ITERATION|DURATION|TIME).*(?:LIMIT|EXCEEDED|EXHAUSTED)/.test(code)
+  const reason = code && Object.hasOwn(errorMessages, code) ? errorMessages[code] : code && /(?:BUDGET|TOKEN|(?:MODEL_)?CALL|REPAIR|ROUND|ITERATION|DURATION|TIME).*(?:LIMIT|EXCEEDED|EXHAUSTED)/.test(code)
     ? '这是旧任务的累计 tokens、调用或修复限额错误，并非当前调试模式的限制；旧任务不会自动恢复。'
     : code === 'REQUEST_TIMEOUT' ? '后台处理超时，已终止本次任务。'
       : code === 'NETWORK_ERROR' ? '后台连接模型服务失败。'

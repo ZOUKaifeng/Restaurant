@@ -1,4 +1,5 @@
 import WebsiteDomainPanel from './WebsiteDomainPanel';
+import WebsitePicker, { type WebsiteSelection } from './WebsitePicker';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, onSessionExpired } from './api';
@@ -13,18 +14,23 @@ import {
   websiteApi, websiteSlugPattern,
 } from './website-api';
 import {
-  buildPreviewDocument, previewImageUrl, rewriteWebsitePreview, textDataUrl,
+  blobDataUrl, buildPreviewDocument, previewImageUrl, rewriteWebsitePreview, textDataUrl,
 } from './website-preview';
 import type { WebsiteContentReview, WebsiteContentVersion, WebsiteEditableContent, WebsiteWorkbenchReport, WebsitePublishInput } from './website-types';
 import WebsiteAssetThumbnail from './WebsiteAssetThumbnail';
-import type { WebsiteAccepted, WebsiteAttempt, WebsiteDiagnostic, WebsiteJob, WebsiteModelCall, WebsiteProgress, WebsiteState, WebsiteUsage, WebsiteVersion } from './website-types';
+import type { WebsiteAccepted, WebsiteAttempt, WebsiteDiagnostic, WebsiteJob, WebsiteModelCall, WebsiteProgress, WebsiteState, WebsiteUsage, WebsiteVersion, WebsitePreviewAsset, WebsitePublication } from './website-types';
 
 type Draft = { brief: string; assetIds: string[]; message: string; confirmed: boolean; visionConfirmed: boolean };
 type Saved = Pick<Draft, 'brief' | 'assetIds'>;
 type Preview = {
-  versionId: string; versionNumber: number; checksum: string; documentUrl: string; fullUrl: string; reducedImages: number;
-  pdfs: Array<{ id: string; url: string }>; originals: Array<{ id: string; url: string; label: string }>;
+  versionId: string; versionNumber: number; checksum: string; documentUrl: string; fullUrl: string | null; reducedImages: number;
+  html: string; bookingPublication?: WebsitePublication | null;
+  assets: WebsitePreviewAsset[]; originals: Map<string, string>;
 };
+
+function fullPreviewUrl(html: string, originals: Map<string, string>, booking?: WebsitePublication | null) {
+  return URL.createObjectURL(new Blob([rewriteWebsitePreview(html, originals, booking)], { type: 'text/html;charset=utf-8' }));
+}
 
 type Acknowledged = WebsiteAccepted & { kind: 'chat' | 'generate' };
 const kindLabels: Record<AssetKind, string> = { menu_source: 'Original menu file', logo: 'Logo', restaurant_photo: 'Restaurant photo', dish_photo: 'Dish photo' };
@@ -243,7 +249,7 @@ function waitForPoll(signal: AbortSignal): Promise<void> {
   });
 }
 
-export default function WebsitePanel({ restaurant, active, busy, restaurantDirty, onBusyChange, onJobsChange, onDirtyChange, onRestaurantConflict, onContentSaved, onContentVersionSelected, onContentDirtyChange, compact = false, managedState, onRefreshState, onRepairBindings }: {
+export default function WebsitePanel({ restaurant, active, busy, restaurantDirty, onBusyChange, onJobsChange, onDirtyChange, onRestaurantConflict, onContentSaved, onContentVersionSelected, onContentDirtyChange, compact = false, managedState, onRefreshState, onRepairBindings, onPick }: {
   restaurant: Restaurant;
   active: boolean;
   busy: boolean;
@@ -258,6 +264,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   compact?: boolean;
   managedState?: WebsiteState;
   onRefreshState?: () => void;
+  onPick?: (selection: WebsiteSelection) => void;
   onRepairBindings?: (versionId: string) => void;
 }) {
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -311,7 +318,12 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   sessionRef.current.selectedId = selectedId;
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewPending, setPreviewPending] = useState(false);
+  const [previewProgress, setPreviewProgress] = useState('');
+  const [originalsPending, setOriginalsPending] = useState(false);
+  const [popupBlocked, setPopupBlocked] = useState(false);
   const [previewError, setPreviewError] = useState<unknown>(null);
+  const [selecting,setSelecting] = useState(false);
+  useEffect(() => { setSelecting(false); }, [preview?.versionId,active]);
   const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [slug, setSlug] = useState(attempt?.kind === 'publish' ? attempt.body.slug ?? '' : '');
   const [publicationConfirmed, setPublicationConfirmed] = useState(false);
@@ -381,7 +393,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     urlsRef.current.forEach(url => URL.revokeObjectURL(url));
     urlsRef.current = [];
     setPreview(null);
-    setPreviewPending(false);
+    setPreviewPending(false); setPreviewProgress(''); setOriginalsPending(false); setPopupBlocked(false);
   }, []);
 
   useEffect(() => {
@@ -410,7 +422,9 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   useEffect(() => { onJobsChange(jobsActive); }, [jobsActive, onJobsChange]);
   useEffect(() => {
     if (active) return;
-    closePreview();
+    // Opening the full preview hides this tab. Keep the mounted version and its blob URLs
+    // alive through that visibility change. Session expiry and unmount always release them.
+    if (!document.hidden || !preview) closePreview();
     setCancelTargetId(null);
     if (flightRef.current) {
       flightRef.current.abort();
@@ -418,7 +432,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
       setPending(null);
       reportBusy(false);
     }
-  }, [active, closePreview]);
+  }, [active, closePreview, preview?.versionId]);
 
   const applyState = useCallback((next: WebsiteState, selectGeneratedVersion = true) => {
     const current = draftRef.current;
@@ -438,6 +452,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
       .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at))[0];
     if (first) setSelectedId(currentId => currentId ?? (compact ? [...next.versions].sort((a, b) => b.version_number - a.version_number)[0]?.id ?? next.publication.published_version_id : next.publication.published_version_id ?? next.versions[0]?.id) ?? null);
     if (selectGeneratedVersion && completed?.result_version_id) {
+      if (sessionRef.current.selectedId !== completed.result_version_id) closePreview();
       setSelectedId(completed.result_version_id);
       setPublicationConfirmed(false);
       setPublishTarget(null);
@@ -463,7 +478,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     setChecking(false);
     setPublicationNeedsCheck(false);
     setCancelNeedsCheck(false);
-  }, [updateDraft, updateSaved, compact]);
+  }, [updateDraft, updateSaved, compact, closePreview]);
 
   useEffect(() => {
     if (!managedState || !active || expired) return;
@@ -806,52 +821,101 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     const created: string[] = [];
     try {
       const previewDoc = await websiteApi.preview(restaurant.id, version, controller.signal);
-      const blobs = new Map<string, Blob>();
-      const downloadUrls = new Map<string, string>();
-      // 仅下载此版本列出的已知素材字节；原图 blob 地址用于新窗口预览与下载。
-      for (const asset of previewDoc.assets) {
-        const blob = await websiteApi.assetContent(restaurant.id, asset, controller.signal);
-        if (controller.signal.aborted) return;
-        blobs.set(asset.id, blob);
-        const url = URL.createObjectURL(blob);
-        created.push(url);
-        downloadUrls.set(asset.id, url);
-      }
-      const inlineUrls = new Map<string, string>();
+      const originals = new Map<string, string>(), inlineUrls = new Map<string, string>();
       const images: Array<{ id: string; length: number }> = [];
+      const imageCount = previewDoc.assets.filter(asset => asset.mime_type !== 'application/pdf').length;
       for (const asset of previewDoc.assets) {
-        if (asset.mime_type === 'application/pdf') {
-          inlineUrls.set(asset.id, textDataUrl('Download the original menu PDF below the preview.'));
-          continue;
+        const pdf = asset.mime_type === 'application/pdf';
+        if (pdf) inlineUrls.set(asset.id, textDataUrl('Download the original menu PDF below the preview.'));
+        if (pdf && previewDoc.image_variants) continue;
+        if (!pdf) setPreviewProgress(`Loading image ${images.length + 1} of ${imageCount}…`);
+        let reduced = previewDoc.image_variants === true;
+        let blob: Blob;
+        try { blob = await websiteApi.assetContent(restaurant.id, asset, controller.signal, reduced ? 'preview' : undefined); }
+        catch (error) {
+          if (!reduced || controller.signal.aborted || !(error instanceof ApiError && error.status === 400 && error.code === 'REQUEST_INVALID')) throw error;
+          // During a rolling deploy a previous server may handle this individual request.
+          reduced = false;
+          blob = await websiteApi.assetContent(restaurant.id, asset, controller.signal);
         }
-        const url = await previewImageUrl(blobs.get(asset.id)!);
+        if (controller.signal.aborted) return;
+        // Older servers only provide originals. Reuse those bytes for full preview and downloads.
+        if (!reduced) {
+          const url = URL.createObjectURL(blob);
+          created.push(url); originals.set(asset.id, url);
+        }
+        if (pdf) continue;
+        // Large lossless PNGs can exceed the isolated document budget even after resizing.
+        const url = await (reduced && !(blob.type === 'image/png' && blob.size > 100_000)
+          ? blobDataUrl(blob) : previewImageUrl(blob));
         if (controller.signal.aborted) return;
         inlineUrls.set(asset.id, url);
         images.push({ id: asset.id, length: url.length });
       }
       const bookingPublication = restaurant.reservation_enabled ? stateRef.current?.publication : null;
       const { documentUrl, reducedImages } = buildPreviewDocument(previewDoc.html, inlineUrls, images, bookingPublication);
-      const fullUrl = URL.createObjectURL(new Blob(
-        [rewriteWebsitePreview(previewDoc.html, downloadUrls, bookingPublication)],
-        { type: 'text/html;charset=utf-8' },
-      ));
-      created.push(fullUrl);
+      const fullUrl = originals.size === previewDoc.assets.length ? fullPreviewUrl(previewDoc.html, originals, bookingPublication) : null;
+      if (fullUrl) created.push(fullUrl);
       if (controller.signal.aborted || !sessionRef.current.active || sessionRef.current.expired || sessionRef.current.selectedId !== version.id) return;
       urlsRef.current = created;
-      setPreview({
-        versionId: version.id, versionNumber: version.version_number, checksum: previewDoc.checksum, documentUrl, fullUrl, reducedImages,
-        pdfs: previewDoc.assets.filter(asset => asset.mime_type === 'application/pdf')
-          .map(asset => ({ id: asset.id, url: downloadUrls.get(asset.id)! })),
-        originals: previewDoc.assets.filter(asset => asset.mime_type !== 'application/pdf')
-          .map((asset, index) => ({ id: asset.id, url: downloadUrls.get(asset.id)!,
-            label: `image-${index + 1}.${asset.mime_type === 'image/png' ? 'png' : 'jpg'}` })),
-      });
+      setPreview({ versionId: version.id, versionNumber: version.version_number, checksum: previewDoc.checksum,
+        documentUrl, fullUrl, reducedImages, html: previewDoc.html, bookingPublication, assets: previewDoc.assets, originals });
     } catch (caught) {
       if (mountedRef.current && !controller.signal.aborted) setPreviewError(caught);
     } finally {
       if (controller.signal.aborted || urlsRef.current !== created) created.forEach(url => URL.revokeObjectURL(url));
       if (previewFlightRef.current === controller) { previewFlightRef.current = null; setPreviewPending(false); }
     }
+  }
+  async function loadOriginals(saved: Preview, download?: { asset: WebsitePreviewAsset; filename: string }) {
+    if (!active || sessionRef.current.expired || sessionRef.current.selectedId !== saved.versionId || previewFlightRef.current) return;
+    const controller = new AbortController();
+    previewFlightRef.current = controller;
+    setOriginalsPending(true); setPreviewError(null); setPopupBlocked(false);
+    let popup: Window | null = null;
+    try {
+      if (!download) {
+        // Open synchronously during the click. Retain a normal link if the browser blocks popups.
+        popup = window.open('about:blank', '_blank');
+        if (popup) {
+          popup.opener = null;
+          popup.document.title = 'Website preview';
+          popup.document.body.textContent = 'Loading full preview…';
+        }
+      }
+      const originals = new Map(saved.originals);
+      for (const asset of download ? [download.asset] : saved.assets) {
+        if (originals.has(asset.id)) continue;
+        const bytes = await websiteApi.assetContent(restaurant.id, asset, controller.signal);
+        if (controller.signal.aborted || sessionRef.current.selectedId !== saved.versionId) return;
+        const url = URL.createObjectURL(bytes);
+        urlsRef.current.push(url); originals.set(asset.id, url);
+        setPreview({ ...saved, originals: new Map(originals) });
+      }
+      if (download) {
+        const anchor = document.createElement('a');
+        anchor.href = originals.get(download.asset.id)!;
+        anchor.rel = 'noopener'; anchor.download = download.filename;
+        anchor.click();
+      } else {
+        const fullUrl = fullPreviewUrl(saved.html, originals, saved.bookingPublication);
+        urlsRef.current.push(fullUrl);
+        setPreview({ ...saved, originals, fullUrl });
+        if (popup && !popup.closed) { popup.location.replace(fullUrl); popup = null; }
+        else setPopupBlocked(true);
+      }
+    } catch (caught) {
+      if (mountedRef.current && !controller.signal.aborted) setPreviewError(caught);
+    } finally {
+      popup?.close();
+      if (previewFlightRef.current === controller) { previewFlightRef.current = null; setOriginalsPending(false); }
+    }
+  }
+  function downloadControl(asset: WebsitePreviewAsset, filename: string, label: string) {
+    if (!preview) return null;
+    const url = preview.originals.get(asset.id);
+    return url ? <a key={asset.id} href={url} download={filename} rel="noopener">{label}</a>
+      : <button key={asset.id} type="button" disabled={!active || originalsPending} onClick={() => void loadOriginals(preview, { asset, filename })}>{label}</button>;
   }
   const publicUrl = state ? safePublicationUrl(state.publication.url, state.publication.slug, state.publication.deployment_mode) : null;
   const publicationAvailable = !!state && ['local', 'hosted'].includes(state.publication.deployment_mode);
@@ -891,10 +955,17 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   }, [active]);
   const selectVersion = useCallback((version: WebsiteContentVersion) => {
     if (contentReviewRef.current?.version_id !== version.id) contentReviewRef.current = null;
+    // The workbench often reports the version already being previewed on mount.
+    // Keep its in-flight download and decoded images when that selection has not changed.
+    if (sessionRef.current.selectedId === version.id) {
+      setExtraVersion(version);
+      if (!preview && !previewFlightRef.current) void openPreview(version);
+      return;
+    }
     closePreview();
     setExtraVersion(version); setSelectedId(version.id); setPublicationConfirmed(false); setPublishTarget(null); setPublishReview(null);
     autoPreviewRef.current = null;
-  }, [closePreview]);
+  }, [closePreview, preview, active, restaurant.id, restaurant.reservation_enabled]);
   const reportChanged = useCallback((report: WebsiteWorkbenchReport | null) => {
     if (!report || report.publication.published_version_id === contentReviewRef.current?.version_id) contentReviewRef.current = null;
     setWorkbenchReport(report);
@@ -930,7 +1001,7 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     <section className="website-section" aria-labelledby={`${prefix}-generate-title`}><h3 id={`${prefix}-generate-title`}>Create a new AI design</h3><p className="wb-small">A new AI-generated layout using saved restaurant facts. AI edits to an existing design are not available yet. Nothing publishes automatically.</p>
       {!state?.model_configured && <p className="wb-notice">Design generation is unavailable. Content updates and saved previews do not require AI.</p>}
       <label className="field" htmlFor={`${prefix}-brief`}>Design brief<textarea id={`${prefix}-brief`} rows={4} maxLength={3000} value={draft.brief} disabled={inputLocked} onChange={event => updateDraft({ ...draft, brief: event.target.value, confirmed: false })} placeholder="Describe the layout, style and what to highlight." /></label>
-      <details><summary>Saved facts & menu</summary><p>{restaurant.name} · {state?.menu.status === "confirmed" ? `${state.menu.item_count} confirmed menu items` : "No confirmed menu"}</p><p className="wb-small">Missing facts: {restaurant.readiness.missing_fields.join(", ") || "None reported"}</p><dl className="website-facts">{profileFields.map(field => <div key={field.key}><dt>{field.key}</dt><dd>{restaurant[field.key] || "Not set"}</dd></div>)}</dl></details>
+      <details><summary>Saved facts & menu</summary><p>{restaurant.name} · {state?.menu.status === "confirmed" ? `${state.menu.item_count} confirmed menu items` : "No confirmed menu"}</p><p className="wb-small">Optional details to add: {restaurant.readiness.missing_fields.join(", ") || "None reported"}</p><dl className="website-facts">{profileFields.map(field => <div key={field.key}><dt>{field.key}</dt><dd>{restaurant[field.key] || "Not set"}</dd></div>)}</dl></details>
       <div className="row-heading"><h3>Public assets</h3><button type="button" disabled={inputLocked || assetsLoading} onClick={() => setAssetReload(value => value + 1)}>Refresh assets</button></div>
       <p className="wb-small">Choose up to 8 real uploads. At most one logo and one menu file. Menu images / PDF are not sent for design vision analysis.</p>
       {assetsLoading && <p role="status">Reading assets…</p>}<ErrorMessage error={assetsError} readOnly />
@@ -946,12 +1017,21 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
     <details><summary>Ask about design</summary><ol className="website-messages">{state?.agent.messages.map((message, index) => <li key={index}><span>{message.role === "user" ? "You" : "Design assistant"}</span><p>{message.content}</p></li>)}</ol><form onSubmit={sendMessage}><label className="field" htmlFor={`${prefix}-message`}>Optional question<textarea id={`${prefix}-message`} rows={3} maxLength={2000} value={draft.message} disabled={inputLocked} onChange={event => updateDraft({ ...draft, message: event.target.value })} /></label><button type="submit" disabled={modelLocked || !draft.message.trim()}>Send question</button></form></details>
   </>;
   const previewPanel = <>
-    {previewPending && <p role="status">Loading the saved preview…</p>}<ErrorMessage error={previewError} readOnly />
-    {preview ? <section className="website-preview"><div className="row-heading"><h3>Preview v{preview.versionNumber}{preview.versionId === state?.publication.published_version_id ? " · Published" : " · Saved, not published"}</h3><div role="group" aria-label="Preview size"><button type="button" aria-pressed={viewport === "desktop"} onClick={() => setViewport("desktop")}>Desktop</button><button type="button" aria-pressed={viewport === "mobile"} onClick={() => setViewport("mobile")}>Mobile</button></div></div><p className="wb-small">Saved preview. Changes appear on your public website only after publishing.</p>
-      <div className={`website-preview-frame ${viewport}`}><iframe key={preview.versionId} src={preview.documentUrl} sandbox="allow-popups allow-popups-to-escape-sandbox allow-downloads" referrerPolicy="no-referrer" title={`Website preview: ${restaurant.name}`} /></div>
-      <a href={preview.fullUrl} target="_blank" rel="noopener noreferrer">Open full preview</a>
+    {previewPending && <p role="status">{previewProgress || 'Loading the saved preview…'}</p>}<ErrorMessage error={previewError} readOnly />
+    {preview ? <section className="website-preview"><div className="row-heading"><h3>Preview v{preview.versionNumber}{preview.versionId === state?.publication.published_version_id ? " · Published" : " · Saved, not published"}</h3><div role="group" aria-label="Preview size"><button type="button" aria-pressed={viewport === "desktop"} onClick={() => setViewport("desktop")}>Desktop</button><button type="button" aria-pressed={viewport === "mobile"} onClick={() => setViewport("mobile")}>Mobile</button>
+        {onPick && <button type="button" aria-pressed={selecting} disabled={!active || busy || inputLocked} onClick={()=>setSelecting(!selecting)}>{selecting ? 'Cancel selection' : 'Select to edit'}</button>}</div></div>
+      {selecting ? <p role="status">Choose text or an image, then describe the change in chat.</p> : !compact && <p className="wb-small">Saved preview. Changes appear on your public website only after publishing.</p>}
+      <div className={`website-preview-frame ${viewport}`}>{selecting && onPick ? <WebsitePicker version={preview.versionId} documentUrl={preview.documentUrl} onPick={selection=>{ setSelecting(false); onPick(selection); }}/> : <iframe key={preview.versionId} src={preview.documentUrl} sandbox="allow-popups allow-popups-to-escape-sandbox allow-downloads" referrerPolicy="no-referrer" title={`Website preview: ${restaurant.name}`} />}</div>
+      {preview.fullUrl ? <a href={preview.fullUrl} target="_blank" rel="noopener noreferrer">Open full preview</a>
+        : <button type="button" disabled={!active || originalsPending} onClick={() => void loadOriginals(preview)}>Open full preview</button>}
+      {originalsPending && <p role="status">Loading original files…</p>}
+      {popupBlocked && <p role="status">Full preview ready. Select Open full preview to view it in a new tab.</p>}
       {preview.reducedImages > 0 && <p className="wb-small">{preview.reducedImages} images could not fit in the isolated preview. Open the full preview or download originals.</p>}
-      <div className="button-row">{preview.originals.map(image => <a key={image.id} href={image.url} download={image.label} rel="noopener">Download {image.label}</a>)}{preview.pdfs.map(pdf => <a key={pdf.id} href={pdf.url} download={`menu-${pdf.id}.pdf`} rel="noopener">Download original menu PDF</a>)}</div>
+      <div className="button-row">{preview.assets.filter(asset => asset.mime_type !== 'application/pdf').map((asset, index) => {
+        const filename = `image-${index + 1}.${asset.mime_type === 'image/png' ? 'png' : 'jpg'}`;
+        return downloadControl(asset, filename, 'Download ' + filename);
+      })}{preview.assets.filter(asset => asset.mime_type === 'application/pdf').map(asset =>
+        downloadControl(asset, `menu-${asset.id}.pdf`, 'Download original menu PDF'))}</div>
       <button type="button" onClick={() => { autoPreviewRef.current = preview.versionId; closePreview(); }}>Close preview</button>
     </section> : !previewPending && <div className="wb-notice"><p>{selected ? "The saved preview is not open." : "Create a draft to preview your website."}</p>{selected && <button type="button" disabled={!active} onClick={() => void openPreview(selected)}>Open saved preview</button>}</div>}
   </>;
@@ -983,13 +1063,13 @@ export default function WebsitePanel({ restaurant, active, busy, restaurantDirty
   if (expired) return <p role="alert">Session expired. Sign in again; original requests will not be replayed.</p>;
   if (compact) return <section className="agent-website" aria-label="Saved website preview">
     <header className="agent-website-header"><button type="button" disabled={!active || historyPending} aria-expanded={historyOpen} onClick={() => { setHistoryOpen(value => !value); if (!historyOpen) void readHistory(); }}>History</button>
-      {publicUrl ? <><button type="button" disabled={!active} onClick={() => { void (navigator.clipboard ? navigator.clipboard.writeText(publicUrl) : Promise.reject(new Error('Clipboard unavailable'))).then(() => setNote('Website address copied.'), () => setNote('Copy was unavailable. Open the website and copy its address from your browser.')); }}>Copy website link</button><a href={publicUrl} target="_blank" rel="noopener noreferrer">Open website</a></> : preview && <a href={preview.fullUrl} target="_blank" rel="noopener noreferrer">Open website preview</a>}
+      {publicUrl ? <><button type="button" disabled={!active} onClick={() => { void (navigator.clipboard ? navigator.clipboard.writeText(publicUrl) : Promise.reject(new Error('Clipboard unavailable'))).then(() => setNote('Website address copied.'), () => setNote('Copy was unavailable. Open the website and copy its address from your browser.')); }}>Copy website link</button><a href={publicUrl} target="_blank" rel="noopener noreferrer">Open website</a></> : null}
     </header>
     {historyOpen && <section aria-label="Website history"><ErrorMessage error={historyError} readOnly /><ul className="agent-website-history">{historyVersions.map(version => <li key={version.id}><button type="button" disabled={!active || inputLocked} aria-pressed={selectedId === version.id} onClick={() => { selectVersion(version); setHistoryOpen(false); }}>Preview v{version.version_number} · {version.summary}</button></li>)}</ul>{historyCursor && <button type="button" disabled={historyPending || !active} onClick={() => void readHistory(true)}>More versions</button>}</section>}
     <ErrorMessage error={loadError} readOnly /><ErrorMessage error={error} submissionUnknown={!!attempt && isWebsiteWriteUncertain(error)} /><ErrorMessage error={cancelError} cancellation />
     {note && <p role="status" className="agent-muted">{note}</p>}
     {attempt && !pending && <div className="agent-notice"><p>Original publication request retained. Its target and review cannot be changed by selecting another preview.</p><button type="button" disabled={!active || busy} onClick={() => void run(attempt, true)}>Check / Retry original request</button><button type="button" disabled={discardDisabled} onClick={discardDraft}>Discard local request</button></div>}
-    {jobsActive && <details className="agent-tool-progress"><summary>Website generation is working</summary>{activeJobs.map(job => <p key={job.id}>{job.kind} · {job.status} · {job.id}</p>)}</details>}
+    {jobsActive && <details className="agent-tool-progress"><summary>Website generation is working</summary>{activeJobs.map(job => <p key={job.id}>{job.kind} · {job.status}</p>)}</details>}
     <details className="agent-content-editor"><summary>Update content · keep this design</summary><p>Use saved restaurant details or edit below. Save a new preview without AI, then review and publish.</p>
       <WebsiteWorkbench contentOnly onRepairBindings={onRepairBindings} restaurantId={restaurant.id} active={active} busy={busy || pending !== null || !!attempt || reviewPending} restaurantDirty={restaurantDirty} selectedId={selectedId} previewVersion={preview ? { id: preview.versionId, version_number: preview.versionNumber } : undefined}
         refreshToken={`${restaurant.revision}:${state?.menu.revision ?? 0}:${state?.publication.revision ?? 0}:${jobsActive}:${reload}`} design={null} preview={null} status={null} publication={null}

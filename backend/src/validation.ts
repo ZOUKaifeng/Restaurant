@@ -27,7 +27,7 @@ export function validateParameter(name: string, value: unknown, status = 400): v
   if (!ajv.validate(schema, value)) throw new ApiError(status);
 }
 export type Input = Record<string, unknown>;
-export const locales = ['en', 'zh-CN'];
+export const locales = ['en', 'zh-CN', 'es'];
 const timezones = new Set<string>(['UTC', ...Intl.supportedValuesOf('timeZone')]);
 const currencies = new Set<string>(Intl.supportedValuesOf('currency'));
 export function validTimezone(value: unknown): boolean {

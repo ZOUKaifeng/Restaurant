@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
+import sharp from 'sharp';
 import type { Config } from './config.js';
 import { id, transaction, type Database } from './db.js';
 import { ApiError, invalid } from './errors.js';
@@ -9,7 +10,7 @@ import { ASSET_KINDS, MAX_UPLOAD_BYTES, MAX_IMAGE_BYTES, checksum, sanitizeFilen
 import { createAssetStore, type AssetStore, type StorageBackend } from './asset-storage.js';
 
 interface AssetRow {
-  id: string; restaurant_id: string; kind: AssetKind; origin: 'upload' | 'ai_enhanced'; original_filename: string;
+  id: string; restaurant_id: string; kind: AssetKind; origin: 'upload' | 'ai_enhanced' | 'ai_illustration'; original_filename: string;
   mime_type: AssetMime; size_bytes: number; checksum: string; width_px: number | null; height_px: number | null;
   alt_text: string | null; rights_confirmed_at: Date; safety_status: 'approved'; status: 'ready' | 'deleted'; revision: number;
   created_at: Date; updated_at: Date; can_delete: boolean; cursor_created_at: string;
@@ -319,19 +320,35 @@ export function registerAssets(app: FastifyInstance, pool: Pool, config: Config)
   });
   app.get(`${base}/:assetId/content`, async (request, reply) => {
     const session = await requireSession(pool, config, request), { rid, aid } = parameters(request);
-    const row = await locked(pool, config, session, rid, async db => {
-      queryOnly(request, []);
+    const { row, variant } = await locked(pool, config, session, rid, async db => {
+      const { variant } = queryOnly(request, ['variant']);
+      if (variant !== undefined && variant !== 'thumbnail' && variant !== 'preview') throw new ApiError(400);
       const row = await asset(db, rid, aid!);
       if (row.status !== 'ready') throw new ApiError(404);
-      return row;
+      if (variant && row.mime_type === 'application/pdf') throw new ApiError(400);
+      return { row, variant };
     });
-    const bytes = await store.read(row.storage_backend, row.storage_key, row.size_bytes, row.checksum);
+    let bytes = await store.read(row.storage_backend, row.storage_key, row.size_bytes, row.checksum);
+    // Fixed bounds keep image work inside the existing transfer limit and outside DB locks.
+    if (variant) {
+      const edge = variant === 'thumbnail' ? 512 : 1200;
+      if (!row.width_px || !row.height_px || Math.max(row.width_px, row.height_px) > edge) {
+        const image = sharp(bytes, { limitInputPixels: 20000000, animated: false, failOn: 'warning' })
+          .resize(edge, edge, { fit: 'inside', withoutEnlargement: true });
+        bytes = await (row.mime_type === 'image/png' ? image.png() : image.jpeg({ quality: 78 })).toBuffer();
+      }
+    }
     // 存储读取不占用事务；读取结束后再检查撤销、归属及墓碑。
     await locked(pool, config, session, rid, async db => {
       const current = await asset(db, rid, aid!);
       if (current.status !== 'ready') throw new ApiError(404);
     });
-    privateHeaders(reply).header('ETag', etag(row)).header('Content-Length', bytes.length);
+    privateHeaders(reply).header('Content-Length', bytes.length);
+    if (variant) {
+      reply.header('Content-Disposition', `inline; filename="${variant}.${row.mime_type === 'image/jpeg' ? 'jpg' : 'png'}"`);
+      return reply.type(row.mime_type).send(bytes);
+    }
+    reply.header('ETag', etag(row));
     const disposition = row.mime_type === 'application/pdf' ? 'attachment' : 'inline';
     reply.header('Content-Disposition', `${disposition}; filename="${row.id}.${row.mime_type === 'application/pdf' ? 'pdf' : row.mime_type === 'image/jpeg' ? 'jpg' : 'png'}"; filename*=UTF-8''${encodeURIComponent(row.original_filename).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`);
     if (row.mime_type === 'application/pdf') reply.header('Content-Security-Policy', "sandbox; default-src 'none'");

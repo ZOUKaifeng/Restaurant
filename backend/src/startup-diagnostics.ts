@@ -15,6 +15,7 @@ const messages = [
   '数据库连接协议无效',
   'APP_ORIGIN 必须为精确 origin',
   '生产 APP_ORIGIN 必须 HTTPS',
+  'ADMIN_ORIGIN 必须为独立的 HTTPS 管理域名',
   'TOKEN_PEPPER/CURSOR_SECRET 至少32字节',
   'OUTBOX_ENCRYPTION_KEY 必须64位hex',
   '生产素材必须配置 S3，不能回退本地存储',

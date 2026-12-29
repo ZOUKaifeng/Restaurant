@@ -258,10 +258,11 @@ test('SSE有限连接关闭或读取网络失败只结束当前GET，由工作�
   await assert.rejects(client.conversationClient.stream(RID, TID, () => assert.fail()), { status: 0, code: 'NETWORK_ERROR' }); assert.equal(calls.length, 2);
 });
 
-test('空餐厅SSR只显示一条英文指南和聊天输入，没有内部tab或右栏占位', () => {
+test('初始SSR显示对话加载状态和聊天输入，不将未读历史误判为空餐厅', () => {
   const AgentWorkspace = require(resolve(root, 'src/AgentWorkspace.tsx')).default;
   const html = renderToStaticMarkup(React.createElement(AgentWorkspace, { id: RID, active: true, locales: ['en'], busy: false, onBusyChange() {}, onDirtyChange() {}, onUpdated() {} }));
-  assert.equal((html.match(/Start with your menu or opening hours\./g) ?? []).length, 1);
+  assert.match(html, /Loading your conversation/);
+  assert.doesNotMatch(html, /Start with your menu or opening hours\./);
   assert.match(html, /Message your restaurant agent/); assert.doesNotMatch(html, /<aside|tab-nav|role="tab|Preview v|No design job|Restaurant details|type="checkbox"/);
   assert.equal(calls.length, 0);
 });

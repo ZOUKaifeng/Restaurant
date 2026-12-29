@@ -1,3 +1,4 @@
+import { readAssetBytes } from './asset-reads';
 import { ApiError, getCsrfToken, notifySessionExpired, readResourceEtag, refreshCsrf } from './api';
 import type { Asset, AssetKind, AssetList, AssetMime, AssetUploadAttempt } from './assets-types';
 import type { ApiErrorBody, Versioned } from './types';
@@ -44,7 +45,7 @@ function readAsset(value: unknown, restaurantId: string, assetId?: string): Asse
   const validDimension = (dimension: unknown) => dimension === null || (typeof dimension === 'number' && Number.isSafeInteger(dimension) && dimension > 0);
   if (typeof data.id !== 'string' || !idPattern.test(data.id) || (assetId && data.id !== assetId)
     || data.restaurant_id !== restaurantId || !kinds.includes(data.kind as AssetKind)
-    || !['upload', 'ai_enhanced'].includes(data.origin as string) || typeof data.original_filename !== 'string'
+    || !['upload', 'ai_enhanced', 'ai_illustration'].includes(data.origin as string) || typeof data.original_filename !== 'string'
     || !['application/pdf', 'image/jpeg', 'image/png'].includes(data.mime_type as string)
     || (data.mime_type === 'application/pdf' && data.kind !== 'menu_source')
     || typeof data.size_bytes !== 'number' || !Number.isSafeInteger(data.size_bytes) || data.size_bytes <= 0
@@ -168,18 +169,18 @@ export const assetApi = {
   },
   get: async (restaurantId: string, assetId: string, signal?: AbortSignal): Promise<Versioned<Asset>> =>
     versionedAsset(await assetRequest(itemPath(restaurantId, assetId), readJson, { expectedStatus: 200, signal }), restaurantId, assetId),
-  content: async (restaurantId: string, asset: Asset, signal?: AbortSignal): Promise<Blob> => {
-    if (asset.restaurant_id !== restaurantId || asset.status !== 'ready') throw new ApiError(400, 'REQUEST_INVALID');
+  content: async (restaurantId: string, asset: Asset, signal?: AbortSignal, variant?: 'thumbnail'): Promise<Blob> => {
+    if (asset.restaurant_id !== restaurantId || asset.status !== 'ready' || (variant && asset.mime_type === 'application/pdf')) throw new ApiError(400, 'REQUEST_INVALID');
     // 始终构造当前店的授权地址，不导航到响应中的任意 URL。
-    const { data } = await assetRequest(`${itemPath(restaurantId, asset.id)}/content`, async (response) => {
+    const path = `${itemPath(restaurantId, asset.id)}/content` + (variant ? '?variant=thumbnail' : '');
+    return readAssetBytes(signal, () => assetRequest(path, async (response) => {
       if (response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== asset.mime_type) {
         throw new ApiError(502, 'RESPONSE_INVALID');
       }
       const blob = await response.blob();
-      if (blob.size !== asset.size_bytes) throw new ApiError(502, 'RESPONSE_INVALID');
+      if (variant ? !blob.size || blob.size > 10 * 1024 * 1024 : blob.size !== asset.size_bytes) throw new ApiError(502, 'RESPONSE_INVALID');
       return blob;
-    }, { expectedStatus: 200, signal, headers: { Accept: asset.mime_type } });
-    return data;
+    }, { expectedStatus: 200, signal, headers: { Accept: asset.mime_type } }).then(result => result.data));
   },
   delete: async (restaurantId: string, asset: Versioned<Asset>, signal?: AbortSignal): Promise<void> => {
     if (asset.data.restaurant_id !== restaurantId || asset.etag !== assetEtag(asset.data)) throw new ApiError(400, 'REQUEST_INVALID');

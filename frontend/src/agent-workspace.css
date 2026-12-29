@@ -91,15 +91,7 @@
 .table-folk-dashboard .agent-modal > button { margin: 10px 10px 0 0; }
 .table-folk-dashboard .agent-workspace [hidden] { display: none !important; }
 .table-folk-dashboard .agent-workspace :is(button, input, select):focus-visible { outline: 2px solid #333; outline-offset: 3px; }
-@media (max-width: 1050px) {
-  .table-folk-dashboard .agent-workspace.agent-with-panel { grid-template-columns: minmax(0, 1fr) minmax(280px, 34%); }
-  .table-folk-dashboard .agent-with-panel .agent-chat { padding: 0 14px; }
-  .table-folk-dashboard .agent-right { padding-inline: 18px; }
-}
 @media (max-width: 760px) {
-  .table-folk-dashboard .agent-workspace, .table-folk-dashboard .agent-workspace.agent-with-panel { display: flex; flex-direction: column; height: calc(100dvh - 175px); min-height: 420px; }
-  .table-folk-dashboard .agent-chat { flex: 1; padding-inline: 0; }
-  .table-folk-dashboard .agent-with-panel .agent-right { position: fixed; inset: 90px 10px 12px; z-index: 10; border: 1px solid #e6e6e6; border-radius: 12px; background: #fff; box-shadow: 0 14px 60px #0000001a; padding-inline: 18px; }
   .table-folk-dashboard .agent-guide { font-size: 15px; padding-inline: 10px; }
   .table-folk-dashboard .agent-composer > textarea { font-size: 16px; }
   .table-folk-dashboard .agent-modal-backdrop { padding: 12px; }
@@ -133,3 +125,178 @@
   .table-folk-dashboard .agent-workspace button { min-height: 44px; }
   .table-folk-dashboard .agent-composer-area { max-height: 100%; overflow-y: auto; }
 }
+
+/* Reserve a readable conversation viewport even with the setup checklist and a long draft. */
+@media (max-width: 760px), (max-height: 780px) {
+  .table-folk-dashboard .agent-chat:not(.agent-chat-empty) .agent-composer-area {
+    max-height: 46%;
+    overflow-y: auto;
+    padding-block: 6px;
+  }
+  .table-folk-dashboard .agent-chat:not(.agent-chat-empty) .agent-setup {
+    padding: 4px;
+    margin-bottom: 6px;
+  }
+  .table-folk-dashboard .agent-chat:not(.agent-chat-empty) .agent-setup ol { display: none; }
+  .table-folk-dashboard .agent-quick-actions { flex-wrap: nowrap; overflow-x: auto; }
+  .table-folk-dashboard .agent-quick-actions button { flex: none; }
+  .table-folk-dashboard .agent-chat:not(.agent-chat-empty) .agent-expand {
+    position: static;
+    align-self: flex-end;
+    flex: none;
+  }
+  .table-folk-dashboard .agent-chat-picker-open .agent-saved-assets { position: static; }
+}
+@media (max-width: 760px) {
+  .table-folk-dashboard .photo-comparison { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .table-folk-dashboard .photo-comparison img { height: clamp(130px, 50vw, 210px); }
+}
+
+/* Give the editor the remaining space after the nav and variable-height restaurant title. */
+.management-shell:has(.agent-workspace) { height:100dvh; grid-template-rows:minmax(0,1fr); }
+.management-body:has(.agent-workspace),
+.restaurant-workspace-main:has(.agent-workspace),
+.restaurant-workspace-main > :has(.agent-workspace),
+.dashboard-selected-workspace:has(.agent-workspace),
+.dashboard-workspace:has(.agent-workspace) {
+  display:flex; flex-direction:column; min-height:0; min-width:0; flex:1;
+}
+.management-body:has(.agent-workspace) .management-header { flex:none; }
+.dashboard-selected-workspace:has(.agent-workspace) > .workspace-title {
+  font-size:clamp(21px,2vw,28px); margin:8px 0 0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:none;
+}
+.management-body > main.restaurant-workspace-main:has(.agent-workspace) {
+  max-width: 1680px; padding: 0 clamp(12px,2vw,32px) 10px;
+}
+.management-body:has(.agent-workspace) .management-footer { display: none; }
+.table-folk-dashboard .agent-workspace {
+  grid-template-rows:auto minmax(0,1fr); flex:1; height:auto; min-height:360px;
+}
+.table-folk-dashboard .agent-workspace.agent-with-panel { grid-template-columns: minmax(300px,32%) minmax(0,1fr); }
+.table-folk-dashboard .agent-panel-header {
+  grid-column:1/-1; grid-row:1; margin:0; padding:8px 0; gap:8px; z-index:6;
+  flex-wrap:wrap; background:white; border-color:var(--workspace-line);
+}
+.table-folk-dashboard .agent-panel-header > [role=group] {
+  padding:3px; background:#f1f4f0; border-radius:12px; gap:2px;
+}
+.table-folk-dashboard .agent-panel-header button { min-height:36px; padding:7px 15px; font-weight:550; color:#44574c; }
+.table-folk-dashboard .agent-panel-header button[aria-pressed=true] {
+  color:#183b2b; background:white; box-shadow:0 1px 4px #183b2b20; border-radius:9px;
+}
+.table-folk-dashboard .agent-chat {grid-column:1; grid-row:2; min-width:0; padding:0;}
+.table-folk-dashboard .agent-with-panel .agent-chat {padding:0 16px 0 0;}
+.table-folk-dashboard .agent-messages {overscroll-behavior:contain; padding:16px 4px 10px;}
+.table-folk-dashboard .agent-turn { margin:0 0 20px; line-height:1.65; }
+.table-folk-dashboard .agent-user-message {background:#edf3eb; color:#1e392c; padding:10px 14px; margin-bottom:10px;}
+.table-folk-dashboard .agent-tool-progress {margin:6px 0; color:#59645e;}
+.table-folk-dashboard .agent-composer-area {padding:10px 0; max-height:52%; overflow:auto;}
+.table-folk-dashboard .agent-chat-empty .agent-composer-area {max-height:100%;}
+.table-folk-dashboard .agent-with-panel .agent-composer {background:#fff; border:1px solid #c8d4ca;}
+.table-folk-dashboard .agent-with-panel .agent-composer:focus-within {border-color:#537560;}
+.table-folk-dashboard .agent-workspace .agent-send {background:#214835; border-color:#214835;}
+.table-folk-dashboard .agent-workspace .agent-send:hover:not(:disabled) {background:#315e48;}
+.table-folk-dashboard .agent-with-panel .agent-setup {margin-bottom:6px; padding:0; border:none; background:none;}
+.table-folk-dashboard .agent-with-panel .agent-setup ol {display:none;}
+.table-folk-dashboard .agent-with-panel .agent-quick-actions {flex-wrap:nowrap; overflow:auto;}
+.table-folk-dashboard .agent-quick-actions button {flex:none;}
+.table-folk-dashboard .agent-right {
+  grid-row:2; grid-column:2; overflow:hidden; border:0; border-left:1px solid var(--workspace-line); padding:0;
+}
+.table-folk-dashboard .agent-tab {height:100%; overflow:auto; overscroll-behavior:contain; padding:14px 18px 36px; scrollbar-width:thin;}
+.table-folk-dashboard .agent-tab:has(>.agent-website) {background:#f7f8f5;}
+.table-folk-dashboard .agent-website {display:flow-root;}
+.table-folk-dashboard .agent-website-header {float:right; padding:0; align-items:center; font-size:13px;}
+.table-folk-dashboard .agent-content-editor {padding:9px 0 13px;}
+.table-folk-dashboard .agent-content-editor > summary {font-size:13px; color:#284f3c;}
+.table-folk-dashboard .agent-website .website-preview {clear:both; margin:0; padding:0; border:0;}
+.table-folk-dashboard .website-preview .row-heading {gap:8px; padding-top:5px;}
+.table-folk-dashboard .agent-website .website-preview-frame {background:white; border-radius:10px; border:1px solid #dfe5df; box-shadow:0 3px 14px #132e2010;}
+.table-folk-dashboard .agent-website .website-preview-frame iframe {height:clamp(340px,calc(100dvh - 292px),980px);}
+.table-folk-dashboard .agent-website .website-preview-frame.mobile {width:min(390px,100%); max-width:100%;}
+.table-folk-dashboard .agent-website h3 {font-weight:600; font-size:14px;}
+.table-folk-dashboard .agent-website button {min-height:36px;}
+.table-folk-dashboard .website-preview [role=group] {display:flex; flex-wrap:wrap; gap:4px;}
+.table-folk-dashboard .website-preview button[aria-pressed=true] {background:#e3ede5; color:#163d2b; border-color:#bcd1c0;}
+.table-folk-dashboard .website-preview > a, .table-folk-dashboard .website-preview .button-row {display:inline-flex; flex-wrap:wrap; gap:10px; margin-right:12px; font-size:13px;}
+.table-folk-dashboard .agent-selection, .table-folk-dashboard .placement-status {display:flex; gap:8px; align-items:center; color:#215338; font-size:13px;}
+.table-folk-dashboard .placement-status {flex-wrap:wrap;min-width:0;}
+.table-folk-dashboard .agent-selection {justify-content:space-between; margin-bottom:8px; padding:0 8px; border-radius:8px; background:#edf3eb;}
+.table-folk-dashboard .agent-selection span {overflow:hidden; white-space:nowrap; text-overflow:ellipsis;}
+.table-folk-dashboard .agent-selection button {border:none; background:none; font-size:18px;}
+.table-folk-dashboard .agent-assets {font-size:14px; line-height:1.55;}
+.table-folk-dashboard .agent-assets header, .table-folk-dashboard .asset-preset {display:flex;align-items:center; justify-content:space-between; gap:10px;}
+.table-folk-dashboard .agent-assets details {padding:12px 0; border-bottom:1px solid var(--workspace-line);}
+.table-folk-dashboard .agent-assets summary {cursor:pointer; font-weight:600;}
+.table-folk-dashboard .agent-assets label {margin:12px 0;}
+.table-folk-dashboard .agent-assets input[type=file] {display:block; width:100%; padding:8px 0;}
+.table-folk-dashboard .agent-workspace select {border:1px solid #c8d4ca; border-radius:8px; background:#fff; color:#20372a; padding:8px; min-height:40px;}
+.table-folk-dashboard .agent-assets p {color:#53655a; font-size:13px;}
+.table-folk-dashboard .agent-file-list {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,215px),1fr));gap:18px;margin-top:14px;}
+.table-folk-dashboard .agent-file-list li {min-width:0;}
+.table-folk-dashboard .agent-file-list small {display:block;color:#53655a;}
+.table-folk-dashboard .agent-file-list li > div, .photo-adjust {display:flex; gap:6px; flex-wrap:wrap;}
+.table-folk-dashboard .agent-file-list button.asset-thumbnail {display:block; background:#f3f4ef; border:0; padding:0; width:100%; margin-bottom:10px; aspect-ratio:4/3; overflow:hidden;}
+.table-folk-dashboard .asset-thumbnail img {width:100%; height:100%; object-fit:contain; display:block;}
+.table-folk-dashboard .photo-candidate {padding:12px; background:#f7f9f6; border-color:#dce3de;}
+.table-folk-dashboard .photo-candidate p {margin:6px 0; color:#526056;}
+.table-folk-dashboard .photo-actions {margin-top:10px; gap:6px;}
+.table-folk-dashboard .photo-comparison img {height:clamp(140px,15vw,240px);}
+.table-folk-dashboard .photo-comparison figure:only-child img {height:auto;max-height:320px;}
+.table-folk-dashboard .agent-chat-picker-open .agent-saved-assets {position:static;}
+.table-folk-dashboard .agent-expand, .table-folk-dashboard .agent-collapse {display:none;}
+@media(max-width:1060px) {
+  .table-folk-dashboard .agent-workspace, .table-folk-dashboard .agent-workspace.agent-with-panel,
+  .table-folk-dashboard .agent-workspace:not(.agent-with-panel) {display:flex;flex-direction:column;min-height:320px;height:auto;}
+  .table-folk-dashboard .agent-with-panel .agent-chat {display:none;}
+  .table-folk-dashboard .agent-chat {flex:1; padding:0;}
+  .table-folk-dashboard .agent-with-panel .agent-right {position:static;flex:1;min-height:0;padding:0;overflow:hidden;border:0;box-shadow:none;}
+  .table-folk-dashboard .agent-tab {padding:10px 6px 32px;}
+  .table-folk-dashboard .agent-panel-header {flex:none;}
+  .table-folk-dashboard .agent-panel-header > [role=group] {width:100%;}
+  .table-folk-dashboard .agent-panel-header > [role=group] button {flex:1; padding:7px 4px; min-height:40px;}
+  .table-folk-dashboard .agent-website .website-preview-frame iframe {height:clamp(360px,calc(100dvh - 300px),860px);}
+}
+@media(max-width:720px){
+  .management-shell:has(.agent-workspace) {display:flex;flex-direction:column;}
+  .management-shell:has(.agent-workspace) .management-sidebar {padding:6px 12px;display:flex;flex:none;flex-direction:row;justify-content:flex-start;align-items:center;gap:14px;overflow-x:auto;scrollbar-width:thin;}
+  .management-shell:has(.agent-workspace) .management-sidebar .wordmark {font-size:18px;margin:0;flex:none;}
+  .management-shell:has(.agent-workspace) .management-sidebar :is(nav,.sidebar-bottom) {margin:0; flex:none;flex-wrap:nowrap;gap:6px;}
+  .management-shell:has(.agent-workspace) .shell-nav-link {padding:7px 9px;min-height:34px;white-space:nowrap;}
+  .management-shell:has(.agent-workspace) .management-header {padding:5px 12px;min-height:44px;}
+  .management-body > main.restaurant-workspace-main:has(.agent-workspace) {padding:0 10px 4px;}
+  .table-folk-dashboard .agent-tab {padding:8px 2px 24px;}
+  .table-folk-dashboard .agent-panel-header {padding:5px 0;}
+  .table-folk-dashboard .agent-website .website-preview-frame iframe {height:clamp(320px,calc(100dvh - 324px),860px);}
+  .table-folk-dashboard .agent-chat:not(.agent-chat-empty) .agent-composer-area {max-height:max(165px,52%);}
+  .table-folk-dashboard .agent-composer > textarea {min-height:50px;}
+  .table-folk-dashboard .agent-website .agent-content-editor {font-size:12px;}
+  .table-folk-dashboard .agent-website .agent-content-editor summary {font-size:12px;}
+  .table-folk-dashboard .agent-website .website-preview-frame {margin:8px 0;}
+  .table-folk-dashboard .agent-website .row-heading {gap:5px;}
+  .table-folk-dashboard .agent-website button {font-size:12px;padding-inline:8px;}
+  .table-folk-dashboard .agent-website-header {margin-left:6px;}
+  .table-folk-dashboard .photo-comparison img {height:clamp(130px,42vw,220px);}
+}
+.table-folk-dashboard .asset-loading {display:grid;place-items:center;min-height:44px;color:#526056;font-size:12px;}
+/* Keep the desktop layout visible beside chat. Browser zoom scales the entire
+   iframe, so pick targets, scrolling and the normal preview share coordinates. */
+.table-folk-dashboard .agent-website .website-preview-frame {container-type:inline-size;}
+@container (min-width: 580px) and (max-width: 920px) {
+  .table-folk-dashboard .agent-website .website-preview-frame.desktop iframe {
+    --preview-scale:.72;
+    width:100%;
+    height:calc(clamp(340px,100dvh - 298px,980px) / var(--preview-scale));
+    zoom:var(--preview-scale);
+  }
+}
+@container (min-width: 580px) and (max-width: 660px) {
+  .table-folk-dashboard .agent-website .website-preview-frame.desktop iframe {--preview-scale:.67;}
+}
+@container (min-width: 760px) and (max-width: 920px) {
+  .table-folk-dashboard .agent-website .website-preview-frame.desktop iframe {--preview-scale:.82;}
+}
+.table-folk-dashboard .agent-assets .asset-preset select {width:auto;min-width:150px;}
+.table-folk-dashboard .photo-layout-select {display:grid;gap:5px;margin:12px 0;font-size:.84rem;font-weight:600;color:#304837}
+.table-folk-dashboard .photo-layout-select select {min-width:0;max-width:100%;width:100%;min-height:40px;padding:7px 9px;background:#fff;color:#203329;border:1px solid #bccac0;border-radius:7px;font:inherit}
+.table-folk-dashboard .photo-layout-select small {font-weight:400;font-size:.79rem;color:#53655a}

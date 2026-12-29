@@ -5,7 +5,7 @@ import { id, transaction, type Database } from './db.js';
 import { ApiError } from './errors.js';
 import { callWebsiteAgent, generateWebsite, parseAiTokenUsage } from './deepseek.js';
 import { startAiCall, finishAiCall } from './ai-metering.js';
-import { renderWebsite } from './website-html.js';
+import { includesWebsitePhoto, renderWebsite } from './website-html.js';
 import { websiteSourceBindingsAvailable } from './website-bindings.js';
 import { insertWebsiteSource, readWebsiteSource, websiteSourceChecksum, websiteSourceStatus } from './website-source.js';
 import type { WebsiteRawSource } from './website-content-types.js';
@@ -20,7 +20,7 @@ import {
 
 export interface WebsiteJobClient { chat: typeof callWebsiteAgent; generate: typeof generateWebsite; react?: typeof runWebsiteAgent }
 const actualClient: WebsiteJobClient = { chat: callWebsiteAgent, generate: generateWebsite, react: runWebsiteAgent };
-const safeErrors = new Set(['AI_NOT_CONFIGURED', 'AI_CONFIGURATION_INVALID', 'AI_BALANCE_INSUFFICIENT', 'AI_RATE_LIMITED', 'AI_AUTH_FAILED',
+const safeErrors = new Set(['AGENT_NO_PROGRESS', 'AGENT_CALL_BUDGET_EXHAUSTED', 'WEBSITE_TRANSLATION_REQUIRED', 'AI_NOT_CONFIGURED', 'AI_CONFIGURATION_INVALID', 'AI_BALANCE_INSUFFICIENT', 'AI_RATE_LIMITED', 'AI_AUTH_FAILED',
   'AI_PROVIDER_UNAVAILABLE', 'AI_REQUEST_REJECTED', 'AI_TIMEOUT', 'AI_RESPONSE_INVALID', 'AI_OUTPUT_INVALID', 'AI_USAGE_UNAVAILABLE', 'AI_USAGE_INVALID', 'AI_OUTPUT_TRUNCATED', 'WEBSITE_HTML_INVALID',
   'WEBSITE_HTML_TOO_LARGE', 'WEBSITE_CHECKSUM_INVALID', 'WEBSITE_MANIFEST_INVALID',
   'WEBSITE_IMAGE_SOURCE_UNAVAILABLE', 'WEBSITE_VISION_LIMIT', 'WEBSITE_VISION_INVALID',
@@ -244,7 +244,7 @@ async function observeJob(pool: Pool, config: Config, original: WebsiteJob, obse
       await startAiCall(db, { requestingUserId: original.requesting_user_id, restaurantId: original.restaurant_id,
         websiteJobId: original.id, runnerToken: original.lease_token!, callIndex: call.index, model: config.website?.model ?? 'deepseek-flash' });
     }
-    const progress = JSON.stringify(observation.progress), event = JSON.stringify({ ...observation.event, ...(call ? { model_call: call } : {}) });
+    const progress = JSON.stringify(observation.progress.phase === 'ready' ? { ...observation.progress, phase: 'checking' } : observation.progress), event = JSON.stringify({ ...observation.event, ...(call ? { model_call: call } : {}) });
     const draft = observation.draft === undefined ? null : JSON.stringify(observation.draft);
     if (Buffer.byteLength(progress) > 64 * 1024 || Buffer.byteLength(event) > 24 * 1024 ||
         (draft !== null && (Buffer.byteLength(draft) > 1024 * 1024 ||
@@ -421,8 +421,12 @@ async function perform(pool: Pool, config: Config, job: WebsiteJob, client: Webs
   const images = (job.input as WebsiteImageJob['input']).image_vision_confirmed === true
     ? await prepareJobImages(pool, config, job, target) : [];
   // 旧单次生成仅服务于显式注入的历史 fixture；有视觉输入必须使用原生 ReAct，不能丢弃照片。
+  const requiredImages = [...new Set([...(job.input.preserve_image_ids ?? []),
+    ...(job.input.required_asset_id ? [job.input.required_asset_id] : [])])];
+  const placement = job.input.required_asset_id && job.input.photo_layout
+    ? { id: job.input.required_asset_id, layout: job.input.photo_layout } : undefined;
   const output = client.react
-    ? await client.react(config, job.input.brief!, job.snapshot, observe!, undefined, undefined, images)
+    ? await client.react(config, job.input.brief!, job.snapshot, observe!, undefined, undefined, images, requiredImages, placement)
     : await singleModelCall(pool, config, job,
       beforeSend => client.generate(config, job.input.brief!, job.snapshot, beforeSend),
       client.generate === generateWebsite || client.generate.length >= 4, target);
@@ -443,6 +447,7 @@ async function perform(pool: Pool, config: Config, job: WebsiteJob, client: Webs
     throw new ApiError(503, 'WEBSITE_HTML_INVALID');
   }
   if (!rendered.html.trim() || Buffer.byteLength(rendered.html, 'utf8') > 200 * 1024) throw new ApiError(503, 'WEBSITE_HTML_TOO_LARGE');
+  if (requiredImages.some(id => !includesWebsitePhoto(rendered.html, id, placement?.id === id ? placement.layout : undefined))) throw new ApiError(503, 'WEBSITE_HTML_INVALID');
   const version: WebsiteVersion = { id: id('wsv'), restaurant_id: job.restaurant_id, version_number: 0,
     html: rendered.html, checksum: rendered.checksum, snapshot: job.snapshot, summary: output.summary,
     model: output.model, usage: output.usage, asset_ids: job.snapshot.assets.map(asset => asset.id), created_at: new Date() };
@@ -515,7 +520,15 @@ async function processClaimedWebsiteJob(pool: Pool, config: Config, claimed: Awa
     result = await perform(pool, config, structuredClone(claimed.job), client,
       observation => observeJob(pool, config, claimed.job!, observation, target), target);
   } catch (error) { failure = errorCode(error); }
-  await finishJob(pool, claimed.job, result, failure, target);
+  try {
+    await finishJob(pool, claimed.job, result, failure, target);
+  } catch (error) {
+    // A deferred source/asset guard can reject COMMIT after the last model event.
+    // Re-lock in a fresh transaction. A committed, cancelled or re-leased job is a no-op.
+    if (failure) throw error;
+    const code = error instanceof ApiError && safeErrors.has(error.code) ? error.code : 'WEBSITE_SAVE_FAILED';
+    await finishJob(pool, claimed.job, undefined, code, target);
+  }
   return 1;
 }
 

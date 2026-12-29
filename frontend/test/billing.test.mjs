@@ -41,19 +41,19 @@ function deferred() {
 const turn = () => new Promise(done => setImmediate(done));
 const id = (prefix, index) => `${prefix}_${String(index).padStart(24, '0')}`;
 function catalog() {
-  return { schema_version: 'billing-catalog-v1', billing_model: 'subscription_with_credit_addons', currency: 'USD', payment_enabled: false,
-    plans: ['maintain', 'build', 'unlimited'].map((code, index) => ({ id: id('bpv', index + 1), code, name: ['Maintain', 'Build', 'Unlimited'][index], version: 1, status: 'draft',
-      ai: { mode: index === 2 ? 'unlimited' : 'limited', monthly_credits: [1000, 10000, null][index], tokens_per_credit: 100, allocation_status: 'proposed', grant_schedule: 'unconfirmed' }, hosted_site_limit: null,
-      prices: [{ id: id('bpr', index * 2 + 1), interval: 'month', amount_minor: [5900, 9900, 19900][index], currency: 'USD', status: 'draft' },
-        { id: id('bpr', index * 2 + 2), interval: 'year', amount_minor: [41300, 69300, 139300][index], currency: 'USD', status: 'draft' }] })),
-    credit_packs: [], addons_status: 'not_configured', seed_offer: { plan_code: 'unlimited', amount_minor: 3990, interval: 'month', requires_approval: true, duration_status: 'unconfirmed', purchasable: false } };
+  return { schema_version: 'billing-catalog-v2', billing_model: 'subscription_with_credit_addons', currency: 'USD', payment_enabled: false,
+    plans: ['maintain', 'build'].map((code, index) => ({ id: id('bpv', index + 4), code, name: ['Maintain', 'Build'][index], version: 2, status: 'draft',
+      ai: { mode: 'limited', monthly_credits: [0, 2000][index], tokens_per_credit: 100, allocation_status: 'confirmed', grant_schedule: 'service_month' }, hosted_site_limit: 1,
+      prices: [{ id: id('bpr', index + 8), interval: 'month', amount_minor: [990, 2900][index], currency: 'USD', status: 'draft' }] })),
+    credit_packs: [500, 1000, 2000, 5000].map((credits, i) => creditPack({ id: id('bcp', i + 1), name: credits + ' credits', credits,
+      amount_minor: [700, 1400, 2800, 7000][i], validity_policy: 'never_expires' })), addons_status: 'draft' };
 }
 function creditPack(patch = {}) {
   return { id: id('bcp', 1), name: 'Recorded draft pack', credits: 500, amount_minor: 1234, currency: 'USD', tokens_per_credit: 100, validity_policy: 'unconfirmed', validity_days: null, status: 'draft', ...patch };
 }
 function packCatalog(packs = [creditPack()]) { return { ...catalog(), credit_packs: packs, addons_status: packs.length ? 'draft' : 'not_configured' }; }
 function subscription(patch = {}) {
-  return { id: id('bsu', 1), plan_id: id('bpv', 2), plan_code: 'build', plan_name: 'Build', price_id: id('bpr', 3), interval: 'month', amount_minor: 9900, currency: 'USD', status: 'incomplete',
+  return { id: id('bsu', 1), plan_id: id('bpv', 5), plan_code: 'build', plan_name: 'Build', price_id: id('bpr', 9), interval: 'month', amount_minor: 2900, currency: 'USD', status: 'incomplete',
     period_start: null, period_end: null, paid_through: null, cancel_requested_at: null, revision: 1, ...patch };
 }
 function overview(patch = {}) {
@@ -94,8 +94,8 @@ function nodes(node, predicate) {
 }
 const attr = (node, key) => (node.attrs ?? []).find(item => item.name === key)?.value;
 const text = node => node.nodeName === '#text' ? node.value : (node.childNodes ?? []).map(text).join('');
-function pricingMarkup(data = catalog(), interval = 'month', extra = {}) {
-  return renderToStaticMarkup(React.createElement(pricing.PricingCatalogView, { catalog: client.validateCatalog(data), interval, busy: false, onIntervalChange() {}, ...extra }));
+function pricingMarkup(data = catalog(), extra = {}) {
+  return renderToStaticMarkup(React.createElement(pricing.PricingCatalogView, { catalog: client.validateCatalog(data), onPackChange() {}, ...extra }));
 }
 const billingMarkup = data => renderToStaticMarkup(React.createElement(billing.BillingOverviewView, { overview: client.validateOverview(data) }));
 
@@ -197,7 +197,7 @@ test('configured Billing SSR真实10000/9990/百分位/负余额，不声称订�
     assert.deepEqual(nodes(section, node => node.tagName === 'dd').map(text), [granted, available, consumed, '0']);
     for (const phrase of ['Test allowance · this month', 'This calendar month · UTC', '2026-11-01 – 2026-11-30', 'Not a paid subscription', 'No paid plan',
       'Test credits applied to calls started after grant. Earlier history is not deducted.', '2026-12-01 00:00:00.000000 UTC', '(exclusive)', 'No automatic renewal or next-month grant', 'no hard limit is enforced']) assert.ok(text(section).includes(phrase), phrase);
-    assert.match(text(doc), /No subscription/); assert.doesNotMatch(text(doc), /PayPal|Payment successful|Current plan|Not configured —|1000000|1,000,000|\btokens?\b|\$/i);
+    assert.match(text(doc), /No subscription/); assert.doesNotMatch(text(doc), /PayPal|Payment successful|Current plan|No credit allowance yet|1000000|1,000,000|\btokens?\b|\$/i);
     assert.equal(nodes(doc, node => ['a', 'button'].includes(node.tagName)).length, 0);
   }
   const changed = billingMarkup(testOverview({ granted: 123.45, available: 120.15, consumed: 3, reserved: 0.3 }));
@@ -210,7 +210,7 @@ test('测试额度与订阅记录独立，不推断付款/Unlimited权益，Pric
   assert.match(text(doc), /Subscription records do not prove a paid plan/); assert.doesNotMatch(text(doc), /No paid plan|Payment successful/);
   setup(catalog(), testOverview()); const h = pricingReader({ authenticated: true, userId: UID }); await h.settle();
   assert.doesNotMatch(h.text(), /Test allowance|Credits left|Payment successful/);
-  assert.equal(requests('overview').length, 1); assert.equal(requests('catalog').length, 1); calls.forEach(checkGet);
+  assert.equal(requests('overview').length, 0); assert.equal(requests('catalog').length, 1); calls.forEach(checkGet);
 });
 test('Billing hooks展示真实配置额度，暂停后同user只新GET，旧晚包不能恢复余额', async () => {
   setup(catalog(), testOverview()); const h = overviewReader(); await h.settle(); assert.match(h.text(), /Credits left10,000/);
@@ -223,13 +223,13 @@ test('Billing hooks展示真实配置额度，暂停后同user只新GET，旧晚
 });
 test('Billing配置余额user首次render、expiry和卸载隔离，不渲染未校验quota', async () => {
   setup(catalog(), testOverview()); const h = billingReader(); await h.settle(); assert.match(h.text(), /10,000/);
-  setup(); h.renderProps({ userId: UID2 }); assert.doesNotMatch(h.text(), /10,000|Test allowance/); h.commit(); await h.settle(); assert.match(h.text(), /Not configured —/);
+  setup(); h.renderProps({ userId: UID2 }); assert.doesNotMatch(h.text(), /10,000|Test allowance/); h.commit(); await h.settle(); assert.match(h.text(), /No credit allowance yet/);
   setup(catalog(), testOverview()); h.setProps({ userId: UID }); await h.settle(); assert.match(h.text(), /10,000/);
   transport.notifySessionExpired(); h.commit(); assert.doesNotMatch(h.text(), /10,000|Test allowance/); h.unmount();
   const late = deferred(); responder = () => late.promise; const fresh = billingReader(); fresh.unmount(); const updates = fresh.updates.length;
   late.resolve(response(testOverview())); await turn(); assert.equal(fresh.updates.length, updates);
   setup(catalog(), testOverview({ available: null })); const invalid = billingReader(); await invalid.settle();
-  assert.match(invalid.text(), /failed validation/); assert.doesNotMatch(invalid.text(), /10,000|Test allowance|Not configured —/);
+  assert.match(invalid.text(), /failed validation/); assert.doesNotMatch(invalid.text(), /10,000|Test allowance|No credit allowance yet/);
 });
 test('真实ReactDOM Billing与TokenBalance hooks读取配置number、不启动浏览器、不接模型或支付', async () => {
   setup(catalog(), testOverview({ consumed: 0.01, available: 9999.99 }));
@@ -251,7 +251,7 @@ test('真实ReactDOM Billing与TokenBalance hooks读取配置number、不启动�
     t.prompt_tokens = 1000; t.total_tokens = 1000; usage.by_feature[0].prompt_tokens = 1000; usage.by_feature[0].total_tokens = 1000;
     await balance.setProps({ refreshKey: '/account/usage' }); await balance.settle(); assert.equal(balance.text(), 'Credits left · 9,990');
     await balance.setProps({ active: false }); assert.equal(balance.text(), '');
-    assert.equal(calls.length, 3); calls.forEach(checkGet);
+    assert.equal(calls.length, 4); calls.forEach(checkGet);
   } finally { await balance.unmount(); }
 });
 
@@ -261,7 +261,7 @@ test('正式Pricing公开路由不等待me，Billing路由在会话未确认前�
   window.location.pathname = '/account/billing'; assert.equal(routing.readRoute().page, 'billing');
   const App = load('App.tsx').default;
   const publicHtml = renderToStaticMarkup(React.createElement(App, { initialRoute: { page: 'pricing', path: '/pricing', token: null } }));
-  assert.match(publicHtml, /Explore Table Folk during testing/); assert.doesNotMatch(publicHtml, /Checking your account session/);
+  assert.match(publicHtml, /Plans for your restaurant/); assert.doesNotMatch(publicHtml, /Checking your account session/);
   assert.match(publicHtml, /href="\/pricing"/);
   const privateHtml = renderToStaticMarkup(React.createElement(App, { initialRoute: { page: 'billing', path: '/account/billing', token: null } }));
   assert.match(privateHtml, /Checking your account session/);
@@ -348,8 +348,8 @@ function hooksHarness(filename, initialProps, options = {}) {
   };
   render(); commit(); harnesses.add(h); return h;
 }
-const pricingReader = (props = {}) => hooksHarness('PricingPage.tsx', { navigate() {}, busy: false, authenticated: false, userId: null, ...props }, { reactModules: ['BillingPage.tsx'] });
-const billingReader = (props = {}) => hooksHarness('BillingPage.tsx', { userId: UID, busy: false, navigate() {}, ...props }, { select: value => value.default({ userId: UID, active: true, busy: false, navigate() {} }).type });
+const pricingReader = (props = {}) => hooksHarness('PricingPage.tsx', { navigate() {}, busy: false, authenticated: false, userId: null, ...props });
+const billingReader = (props = {}) => hooksHarness('BillingPage.tsx', { userId: UID, busy: false, navigate() {}, ...props }, { reactModules: ['PricingPage.tsx'], select: value => value.default({ userId: UID, active: true, busy: false, navigate() {} }).type });
 function overviewReader(props = {}) {
   return hooksHarness('BillingPage.tsx', { userId: UID, active: true, ...props }, { select: value => current => {
     const state = value.useBillingOverview(current.userId, current.active);
@@ -416,44 +416,34 @@ test('目录与概览精确匹配真实共享 OpenAPI，null 与拟定额度完�
   const schemas = JSON.parse(readFileSync(resolve(root, '../backend/contracts/billing.openapi.json'), 'utf8')).components.schemas;
   const data = client.validateCatalog(catalog()), personal = client.validateOverview(overview());
   assert.deepEqual(data, catalog()); assert.deepEqual(personal, overview());
-  for (const [value, name] of [[data, 'BillingCatalog'], [data.plans[0], 'BillingPlan'], [data.plans[0].ai, 'BillingAi'], [data.plans[0].prices[0], 'BillingPrice'], [data.seed_offer, 'BillingSeedOffer'], [personal, 'BillingOverview'], [personal.credits, 'BillingCreditsObservation'], [client.validateOverview(overview({ account: account(), subscription: subscription() })).subscription, 'BillingSubscriptionView']]) {
+  for (const [value, name] of [[data, 'BillingCatalog'], [data.plans[0], 'BillingPlan'], [data.plans[0].ai, 'BillingAi'], [data.plans[0].prices[0], 'BillingPrice'], [data.credit_packs[0], 'BillingCreditPack'], [personal, 'BillingOverview'], [personal.credits, 'BillingCreditsObservation'], [client.validateOverview(overview({ account: account(), subscription: subscription() })).subscription, 'BillingSubscriptionView']]) {
     assert.deepEqual(Object.keys(value).sort(), (schemas[name].required ?? schemas[name].oneOf[0].required).toSorted());
   }
-  assert.deepEqual(data.plans.map(item => item.prices.map(price => price.amount_minor)), [[5900, 41300], [9900, 69300], [19900, 139300]]);
-  assert.deepEqual(data.plans.map(item => item.ai.monthly_credits), [1000, 10000, null]);
+  assert.deepEqual(data.plans.map(item => item.prices.map(price => price.amount_minor)), [[990], [2900]]);
+  assert.deepEqual(data.plans.map(item => item.ai.monthly_credits), [0, 2000]);
 });
-for (const [name, get] of [['根', data => data], ['套餐', data => data.plans[0]], ['AI', data => data.plans[0].ai], ['价格', data => data.plans[0].prices[0]], ['Seed', data => data.seed_offer]]) {
+for (const [name, get] of [['根', data => data], ['套餐', data => data.plans[0]], ['AI', data => data.plans[0].ai], ['价格', data => data.plans[0].prices[0]]]) {
   test(`目录${name}拒绝未知字段与每一个缺失必填字段`, () => {
     const extra = catalog(); get(extra).private_field = '不得显示'; assert.throws(() => client.validateCatalog(extra), apiError());
     for (const key of Object.keys(get(catalog()))) { const data = catalog(); delete get(data)[key]; assert.throws(() => client.validateCatalog(data), apiError()); }
   });
 }
-for (const [label, mutate, count, interval, expected] of [
-  ['缺少套餐', data => data.plans.pop(), 2, 'month', '$59.00'],
-  ['缺少年价', data => data.plans[0].prices.pop(), 3, 'year', 'Price not configured'],
-]) test(`目录合法${label}保留服务器结果并真实渲染，不拒绝整份目录`, async () => {
-  const data = catalog(); mutate(data); assert.deepEqual(client.validateCatalog(data), data);
-  const html = pricingMarkup(data, interval), cards = nodes(parseFragment(html), node => node.tagName === 'article');
-  assert.equal(cards.length, count); assert.ok(text(cards[0]).includes(expected)); assert.doesNotMatch(html, /NaN|undefined/);
-  assert.ok(cards.every(card => nodes(card, node => node.tagName === 'button' && attr(node, 'disabled') !== undefined).length === 1));
-  if (label === '缺少套餐') { assert.doesNotMatch(html, /Unlimited AI usage|\$199\.00/); }
-  else { assert.doesNotMatch(text(cards[0]), /\$413\.00|Equivalent to|Save 5 months|Full annual charge/); }
-  setup(data); assert.deepEqual(await client.readCatalog(), data); assert.equal(calls.length, 1); calls.forEach(checkGet);
-});
 for (const [label, mutate] of [
-  ['第四个套餐', data => data.plans.push(structuredClone(data.plans[0]))],
+  ['第三档', data => data.plans.push({ ...data.plans[0], code: 'pro' })],
+  ['旧版目录', data => data.schema_version = 'billing-catalog-v1'],
+  ['种子报价', data => data.seed_offer = { amount_minor: 3990 }],
+  ['已删除无限档', data => data.plans[1].code = 'unlimited'],
   ['重复 code', data => data.plans[1].code = 'maintain'], ['重复套餐 ID', data => data.plans[1].id = data.plans[0].id],
-  ['三个价格', data => data.plans[0].prices.push(structuredClone(data.plans[0].prices[0]))],
-  ['重复周期', data => data.plans[0].prices[1].interval = 'month'], ['跨套餐重复价格 ID', data => data.plans[1].prices[0].id = data.plans[0].prices[0].id],
+  ['额外报价', data => data.plans[0].prices.push(structuredClone(data.plans[0].prices[0]))],
+  ['年价', data => data.plans[0].prices[0].interval = 'year'], ['跨套餐重复价格 ID', data => data.plans[1].prices[0].id = data.plans[0].prices[0].id],
   ['错误套餐前缀', data => data.plans[0].id = id('bpr', 1)], ['错误价格前缀', data => data.plans[0].prices[0].id = id('bpv', 1)],
   ['错误币种', data => data.currency = 'EUR'], ['零币种', data => data.plans[0].prices[0].currency = 0],
-  ['启用支付', data => data.payment_enabled = true], ['已配置加购', data => data.credit_packs.push({ amount_minor: 100 })],
-  ['有限档 null 额度', data => data.plans[0].ai.monthly_credits = null], ['Unlimited 有限额度', data => data.plans[2].ai.monthly_credits = 10000],
-  ['有限档 Unlimited mode', data => data.plans[0].ai.mode = 'unlimited'], ['Proposed 已授予', data => data.plans[0].ai.grant_schedule = 'service_month'],
-  ['Seed 可买', data => data.seed_offer.purchasable = true], ['Seed 无须审批', data => data.seed_offer.requires_approval = false], ['Seed 假价格', data => data.seed_offer.amount_minor = 3900],
+  ['启用支付', data => data.payment_enabled = true], ['残缺加购', data => data.credit_packs.push({ amount_minor: 100 })],
+  ['有限档 null 额度', data => data.plans[0].ai.monthly_credits = null], ['Build 零额度', data => data.plans[1].ai.monthly_credits = 0],
+  ['有限档 Unlimited mode', data => data.plans[0].ai.mode = 'unlimited'], ['Proposed 已授予', data => data.plans[0].ai.allocation_status = 'proposed'],
 ]) test(`目录拒绝${label}`, () => { const data = catalog(); mutate(data); assert.throws(() => client.validateCatalog(data), apiError()); });
 for (const [name, get, key, minimum] of [
-  ['月价', data => data.plans[0].prices[0], 'amount_minor', 0], ['年价', data => data.plans[0].prices[1], 'amount_minor', 0],
+  ['月价', data => data.plans[0].prices[0], 'amount_minor', 0],
   ['版本', data => data.plans[0], 'version', 1], ['额度', data => data.plans[0].ai, 'monthly_credits', 0],
   ['积分换算', data => data.plans[0].ai, 'tokens_per_credit', 1], ['站点预算', data => data.plans[0], 'hosted_site_limit', 0],
 ]) test(`${name}必须为安全整数，最小值 ${minimum}`, () => {
@@ -483,7 +473,7 @@ for (const [label, mutate] of [
 test('订阅校验已知价格归属与 code，允许真实历史和私有 Seed ID，不猜成当前价格', () => {
   const data = overview({ account: account(), subscription: subscription() });
   assert.deepEqual(client.validateOverview(data, catalog()), data);
-  for (const patch of [{ plan_code: 'maintain' }, { price_id: id('bpr', 1) }, { amount_minor: 100 }, { interval: 'year' }]) {
+  for (const patch of [{ plan_code: 'maintain' }, { price_id: id('bpr', 8) }, { amount_minor: 100 }, { interval: 'year' }]) {
     assert.throws(() => client.validateOverview({ ...data, subscription: subscription(patch) }, catalog()), apiError());
   }
   const seed = overview({ account: account(), subscription: subscription({ plan_id: id('bpv', 3), plan_code: 'unlimited', plan_name: 'Unlimited', price_id: id('bpr', 7), amount_minor: 3990 }) });
@@ -519,84 +509,66 @@ test('错误响应不变成成功，预取消不请求，网络和超时 status 
   assert.match(client.billingErrorMessage(new transport.ApiError(0, 'REQUEST_TIMEOUT')), /timed out/);
 });
 
-test('纯 SSR 三卡按服务端月价，年价全额优先、正确折算和 Save 5 months；所有购买按钮 inactive', () => {
-  const month = parseFragment(pricingMarkup()), year = parseFragment(pricingMarkup(catalog(), 'year'));
-  assert.equal(nodes(month, node => node.tagName === 'article').length, 3);
-  for (const amount of ['$59.00', '$99.00', '$199.00']) assert.ok(text(month).includes(amount));
-  for (const amount of ['$413.00', '$693.00', '$1,393.00', '$34.42', '$57.75', '$116.08', 'Full annual charge', 'Not billed monthly']) assert.ok(text(year).includes(amount), amount);
-  assert.equal(nodes(year, node => attr(node, 'class') === 'billing-saving').length, 3);
-  const buttons = nodes(year, node => node.tagName === 'button');
-  assert.deepEqual(buttons.slice(0, 2).map(node => attr(node, 'aria-pressed')), ['false', 'true']);
-  const pay = buttons.filter(node => text(node) === 'Payments not enabled'); assert.equal(pay.length, 3); assert.ok(pay.every(node => attr(node, 'disabled') !== undefined));
-  assert.equal(nodes(year, node => node.tagName === 'a').length, 0);
-  assert.ok(nodes(year, node => node.tagName === 'details').every(node => attr(node, 'open') === undefined));
-  for (const phrase of ['Proposed', 'not a confirmed allocation', 'not guaranteed hosting', 'not storage or hosted websites', 'Prices are not configured']) assert.ok(text(year).includes(phrase), phrase);
-  assert.doesNotMatch(text(year), /PayPal|Checkout|Unlimited websites|Unlimited storage|\$39\.90/i); assert.equal(calls.length, 0);
+test('真实两档按月定价，四个积分包独立显示，三个付款按钮均锁定', () => {
+  const doc = parseFragment(pricingMarkup());
+  const cards = nodes(doc, node => node.tagName === 'article');
+  assert.deepEqual(cards.map(node => attr(node, 'aria-label')), ['Maintain plan', 'Build plan']);
+  assert.match(text(cards[0]), /\$9\.90.*1 hosted website.*No monthly AI credits/);
+  assert.match(text(cards[1]), /\$29\.00.*1 hosted website.*2,000 AI credits per month.*Save \$8\.90/);
+  const packs = nodes(doc, node => node.tagName === 'label');
+  assert.equal(packs.length, 4);
+  for (const [i, amount] of ['$7.00', '$14.00', '$28.00', '$70.00'].entries()) assert.ok(text(packs[i]).includes(amount));
+  assert.match(text(doc), /Plan credits reset every month and are used first.*Purchased credits never expire/);
+  assert.doesNotMatch(text(doc), /PayPal|checkout|Unlimited|\bPro\b|year|seed|\$99\.00|\$199\.00/i);
+  const buttons = nodes(doc, node => node.tagName === 'button');
+  assert.equal(buttons.length, 3); assert.ok(buttons.every(node => attr(node, 'disabled') !== undefined));
+  assert.equal(nodes(doc, node => node.tagName === 'a' || node.tagName === 'form').length, 0);
 });
-test('金额变化真实呈现，无硬编码三档价格；只有恰好七个月价才显示节省五个月', () => {
-  const data = catalog(); data.plans[0].prices[0].amount_minor = 6101; data.plans[0].prices[1].amount_minor = 47003;
-  const html = pricingMarkup(data, 'year'); assert.match(html, /\$470\.03/); assert.match(html, /\$39\.17/); assert.doesNotMatch(html, /\$413\.00/);
-  assert.equal(nodes(parseFragment(html), node => attr(node, 'class') === 'billing-saving').length, 2);
-  data.plans[0].prices[1].amount_minor = 42707; assert.equal(client.savesFiveMonths(client.validateCatalog(data).plans[0]), true);
-  data.plans[0].prices[0].amount_minor = Number.MAX_SAFE_INTEGER; data.plans[0].prices[1].amount_minor = Number.MAX_SAFE_INTEGER;
-  assert.equal(client.savesFiveMonths(client.validateCatalog(data).plans[0]), false);
+for (const [name, mutate, expected] of [
+  ['匹配包', () => {}, 890],
+  ['加购涨价', data => data.credit_packs[2].amount_minor = 3101, 1191],
+  ['低价加购', data => data.credit_packs[2].amount_minor = 1800, null],
+  ['不匹配积分', data => data.plans[1].ai.monthly_credits = 1999, null],
+  ['过期', data => data.credit_packs[2].status = 'retired', null],
+  ['缺少托管价', data => data.plans[0].prices = [], null],
+  ['不同托管范围', data => data.plans[1].hosted_site_limit = 2, null],
+  ['比率不同', data => data.credit_packs[2].tokens_per_credit = 10, null],
+  ['缺少档位', data => data.plans.pop(), null],
+  ['同额度多包', data => data.credit_packs[0].credits = 2000, null],
+  ['超界', data => data.plans[0].prices[0].amount_minor = Number.MAX_SAFE_INTEGER, null],
+]) test(`节省金额按目录比较 ${name}`, () => {
+  const data = catalog(); mutate(data);
+  assert.equal(client.monthlySaving(client.validateCatalog(data)), expected);
+  const html = pricingMarkup(data);
+  if (expected === null) assert.doesNotMatch(html, /Save \$/);
+  else assert.ok(html.includes('Save ' + client.formatBillingAmount(expected)));
 });
-test('真实 onclick 切换月年金额，无重新 GET、无支付回调；busy 不锁定只读周期', async () => {
-  setup(); const h = pricingReader(); await h.settle(); assert.match(h.text(), /\$59\.00/);
-  h.click('Yearly'); assert.match(h.text(), /\$413\.00/); assert.match(h.text(), /\$34\.42/); assert.doesNotMatch(h.text(), /\$59\.00/);
-  assert.equal(h.button('Yearly').props['aria-pressed'], true);
-  h.setProps({ busy: true }); h.click('Monthly'); assert.match(h.text(), /\$59\.00/); assert.equal(h.button('Monthly').props['aria-pressed'], true);
-  const pay = h.elements(node => node.type === 'button' && h.content(node) === 'Payments not enabled');
-  assert.equal(pay.length, 3); assert.ok(pay.every(node => node.props.disabled && node.props.onClick === undefined));
-  assert.equal(requests('catalog').length, 1); assert.equal(requests('overview').length, 0); assert.equal(calls.length, 1);
+for (const authenticated of [true, false]) test(`公开目录只请求一次，不请求私人账单，模拟已登录 ${authenticated}`, async () => {
+  setup(catalog(), overview({ seed_eligibility: 'approved' }));
+  const h = pricingReader({ authenticated, userId: UID }); await h.settle();
+  assert.match(h.text(), /Payments are not enabled/);
+  assert.doesNotMatch(h.text(), /Seed|Unlimited|\$39\.90/);
+  assert.equal(h.elements(node => node.type === 'a')[0].props.href, authenticated ? '/app' : '/auth/register');
+  h.setProps({ authenticated: !authenticated, userId: UID2 });
+  const radios = h.elements(node => node.type === 'input');
+  assert.deepEqual(radios.map(node => node.props.checked), [true, false, false, false]);
+  radios[3].props.onChange(); h.commit();
+  assert.match(h.text(), /5,000 credits · No expiryBuy for \$70\.00/);
+  assert.deepEqual(h.elements(node => node.type === 'input').map(node => node.props.checked), [false, false, false, true]);
+  assert.equal(requests('catalog').length, 1); assert.equal(requests('overview').length, 0); calls.forEach(checkGet);
 });
-test('公开 Pricing 不等待 me，不调用 overview；资格慢或失败都不阻断标准目录', async () => {
-  setup(); const publicPage = pricingReader({ userId: UID, authenticated: false }); await publicPage.settle();
-  assert.match(publicPage.text(), /\$199\.00/); assert.doesNotMatch(publicPage.text(), /Seed eligibility approved|\$39\.90/); assert.equal(requests('overview').length, 0);
-  const late = deferred(); responder = request => request.url.endsWith('/catalog') ? response(catalog()) : late.promise;
-  const signedIn = pricingReader({ userId: UID, authenticated: true }); await signedIn.settle(); assert.match(signedIn.text(), /\$59\.00/);
-  late.resolve(response({ bad: 'private' })); await signedIn.settle(); assert.match(signedIn.text(), /failed validation/); assert.match(signedIn.text(), /\$59\.00/);
-  assert.doesNotMatch(signedIn.text(), /Seed eligibility approved|\$39\.90/);
-});
-for (const state of ['not_granted', 'pending', 'approved', 'ended']) test(`Seed ${state} 仅真实 approved 显示本人资格，不提供种子购买 CTA`, async () => {
-  setup(catalog(), overview({ account: account(), seed_eligibility: state }));
-  const h = pricingReader({ authenticated: true, userId: UID }); await h.settle();
-  assert.equal(h.text().includes('Seed eligibility approved'), state === 'approved');
-  assert.equal(h.text().includes('$39.90'), state === 'approved');
-  if (state === 'approved') assert.match(h.text(), /not purchasable/); else assert.match(h.text(), /Seed offer requires approval/);
-  assert.equal(h.elements(node => node.type === 'a').length, 1);
-  assert.ok(h.elements(node => node.type === 'button').every(node => !/Seed/.test(h.content(node))));
-});
-test('Pricing 登出首次 render 撤下资格、取消请求；同用户再认证只接收新包', async () => {
-  setup(catalog(), overview({ account: account(), seed_eligibility: 'approved' })); const h = pricingReader({ authenticated: true, userId: UID }); await h.settle();
-  assert.match(h.text(), /Seed eligibility approved/);
-  h.renderProps({ authenticated: false }); assert.doesNotMatch(h.text(), /Seed eligibility approved|\$39\.90/); h.commit();
-  const late = deferred(); setup(); const base = responder; responder = request => request.url.endsWith('/overview') ? late.promise : base(request);
-  h.setProps({ authenticated: true }); const pending = requests('overview').at(-1); h.renderProps({ authenticated: false }); h.commit(); assert.ok(pending.options.signal.aborted);
-  setup(catalog(), overview()); h.setProps({ authenticated: true }); await h.settle();
-  late.resolve(response(overview({ account: account(), seed_eligibility: 'approved' }))); await h.settle();
-  assert.doesNotMatch(h.text(), /Seed eligibility approved|\$39\.90/); assert.equal(requests('catalog').length, 1);
-});
-test('Pricing user 切换未 commit 时晚包不 setState；新用户绝不显示旧资格', async () => {
-  const late = deferred(); responder = request => request.url.endsWith('/catalog') ? response(catalog()) : late.promise;
-  const h = pricingReader({ authenticated: true, userId: UID }); await h.settle();
-  h.renderProps({ userId: UID2 }); const updates = h.updates.length;
-  late.resolve(response(overview({ account: account(), seed_eligibility: 'approved' }))); await turn(); assert.equal(h.updates.length, updates);
-  setup(); h.commit(); await h.settle(); assert.equal(requests('overview').length, 2); assert.doesNotMatch(h.text(), /Seed eligibility approved|\$39\.90/);
-});
-
 test('Billing 新账户正常显示无订阅与未配置积分，不造零余额或 Unlimited；私有记录仅呈现 server fields', async () => {
-  const html = billingMarkup(overview()); assert.match(html, /No subscription/); assert.match(html, /No subscription/); assert.match(html, /Not configured —/); assert.match(html, /No offers available/);
+  const html = billingMarkup(overview()); assert.match(html, /No subscription/); assert.match(html, /No subscription/); assert.match(html, /No credit allowance yet/); assert.doesNotMatch(html, /Credit add-ons/);
   assert.doesNotMatch(html, /Unlimited|\$|PayPal/i);
   const creditSection = nodes(parseFragment(html), node => node.tagName === 'section' && attr(node, 'aria-label') === 'Credits')[0];
   assert.doesNotMatch(text(creditSection), /\b0\b/);
   setup(); const paths = [], h = billingReader({ busy: true, navigate: path => paths.push(path) }); await h.settle();
-  assert.match(h.text(), /No subscription/); assert.equal(requests('overview').length, 1); assert.equal(requests('catalog').length, 0); calls.forEach(checkGet);
+  assert.match(h.text(), /No subscription/); assert.match(h.text(), /2,000 AI credits per month/); assert.equal(requests('overview').length, 1); assert.equal(requests('catalog').length, 1); calls.forEach(checkGet);
   h.setProps({ busy: false }); const links = h.elements(node => node.type === 'a'); assert.deepEqual(links.map(node => node.props.href), ['/pricing', '/account/usage']);
-  links[0].props.onClick({ button: 0, preventDefault() {} }); assert.deepEqual(paths, ['/pricing']); assert.equal(calls.length, 1);
+  links[0].props.onClick({ button: 0, preventDefault() {} }); assert.deepEqual(paths, ['/pricing']); assert.equal(calls.length, 2);
   const record = billingMarkup(overview({ account: account(), subscription: subscription({ status: 'active', period_start: NOW, period_end: '2026-04-01T10:00:00.123456Z' }) }));
   assert.match(record, /Recorded subscription/); assert.match(record, /not proof of payment or entitlement/); assert.doesNotMatch(record, /Current plan|No active subscription/);
-  assert.match(record, /Build/); assert.match(record, /\$99\.00/); assert.match(record, /UTC/);
+  assert.match(record, /Build/); assert.match(record, /\$29\.00/); assert.match(record, /UTC/);
   assert.ok(nodes(parseFragment(record), node => node.tagName === 'details').every(node => attr(node, 'open') === undefined));
 });
 for (const status of ['incomplete', 'active', 'past_due', 'suspended', 'cancelled', 'expired']) test(`Billing ${status} 仅展示记录，不宣称付款或权益`, () => {
@@ -621,19 +593,22 @@ test('Billing hook 暂停立即隐藏私有数据并 abort；resume 同 user 也
   assert.ok(lateRequest.options.signal.aborted); assert.doesNotMatch(h.text(), /PRIVATE FIRST|STALE RESUME/); assert.match(h.text(), /No subscription/);
 });
 test('Billing user 切换首次 render 隔离；旧请求在 cleanup 前到达也不 setState', async () => {
-  const late = deferred(); responder = () => late.promise; const h = billingReader();
+  const late = deferred(); responder = request => request.url.endsWith('/catalog') ? response(catalog()) : late.promise;
+  const h = billingReader(); await h.settle();
   h.renderProps({ userId: UID2 }); const count = h.updates.length;
   late.resolve(response(overview({ account: account(), subscription: subscription({ plan_name: 'OLD PRIVATE' }) }))); await turn(); assert.equal(h.updates.length, count);
   setup(catalog(), overview({ account: account(), subscription: subscription({ plan_name: 'SECOND USER' }) })); h.commit(); await h.settle();
   assert.equal(requests('overview').length, 2); assert.match(h.text(), /SECOND USER/); assert.doesNotMatch(h.text(), /OLD PRIVATE/);
 });
-test('会话 expiry 撤下已读 Billing 和 Seed，迟到响应不恢复 private data，公共价格保留', async () => {
+test('会话 expiry 撤下已读 Billing，迟到响应不恢复 private data，公共价格保留', async () => {
   setup(catalog(), overview({ account: account(), subscription: subscription({ plan_name: 'PRIVATE PLAN' }), seed_eligibility: 'approved' }));
   const h = billingReader(), p = pricingReader({ authenticated: true, userId: UID }); await h.settle(); await p.settle();
-  assert.match(h.text(), /PRIVATE PLAN/); assert.match(p.text(), /Seed eligibility approved/);
-  transport.notifySessionExpired(); h.commit(); p.commit(); assert.doesNotMatch(h.text(), /PRIVATE PLAN|Recorded subscription/); assert.doesNotMatch(p.text(), /Seed eligibility approved|\$39\.90/); assert.match(p.text(), /\$59\.00/);
+  assert.match(h.text(), /PRIVATE PLAN/); assert.doesNotMatch(p.text(), /Seed eligibility approved/);
+  transport.notifySessionExpired(); h.commit(); p.commit(); assert.doesNotMatch(h.text(), /PRIVATE PLAN|Recorded subscription/); assert.doesNotMatch(p.text(), /Seed eligibility approved|\$39\.90/); assert.match(p.text(), /\$9\.90/);
   assert.match(h.text(), /session has expired/);
-  h.unmount(); p.unmount(); const late = deferred(); responder = () => late.promise; const fresh = billingReader();
+  h.unmount(); p.unmount(); const late = deferred();
+  responder = request => request.url.endsWith('/catalog') ? response(catalog()) : late.promise;
+  const fresh = billingReader(); await fresh.settle();
   transport.notifySessionExpired(); fresh.commit(); const count = fresh.updates.length;
   late.resolve(response(overview({ account: account(), subscription: subscription({ plan_name: 'EXPIRED LATE PRIVATE' }) }))); await fresh.settle();
   assert.equal(fresh.updates.length, count); assert.doesNotMatch(fresh.text(), /EXPIRED LATE PRIVATE/);
@@ -641,86 +616,47 @@ test('会话 expiry 撤下已读 Billing 和 Seed，迟到响应不恢复 privat
 for (const [status, data, pattern] of [[401, { code: 'UNAUTHENTICATED' }, /session has expired/], [403, { code: 'FORBIDDEN' }, /access is no longer/], [200, { invalid: true }, /failed validation/], [503, { code: 'SERVICE_UNAVAILABLE' }, /Unable to load billing/]]) {
   test(`Billing ${status} 错误明确，不造订阅积分或支付成功`, async () => {
     responder = () => response(data, status); const h = billingReader(); await h.settle(); assert.match(h.text(), pattern);
-    assert.doesNotMatch(h.text(), /No subscription|Not configured —|Payment successful|Recorded subscription/); assert.equal(requests('overview').length, 1);
+    assert.doesNotMatch(h.text(), /No subscription|No credit allowance yet|Payment successful|Recorded subscription/); assert.equal(requests('overview').length, 1);
   });
 }
 test('Pricing 接口失败不回落硬编码价格，卸载 catalog late 包不 setState', async () => {
-  responder = () => response({ invalid: true }); const h = pricingReader(); await h.settle(); assert.match(h.text(), /failed validation/); assert.doesNotMatch(h.text(), /\$59|\$99|\$199|Payments not enabled/);
+  responder = () => response({ invalid: true }); const h = pricingReader(); await h.settle(); assert.match(h.text(), /failed validation/); assert.doesNotMatch(h.text(), /\$9\.90|\$29|\$99|\$199|Choose Build/);
   const late = deferred(); responder = () => late.promise; const fresh = pricingReader(); const request = requests('catalog').at(-1); fresh.unmount(); const count = fresh.updates.length;
   late.resolve(response(catalog())); await turn(); assert.ok(request.options.signal.aborted); assert.equal(fresh.updates.length, count);
 });
-test('真实 ReactDOM hooks 与委托事件切换月年，busy 只读切换不锁定且无额外请求或写入', async () => {
-  setup(); const h = await reactRoot(pricing.default, { navigate() {}, busy: false, authenticated: false, userId: null });
-  try {
-    await h.settle(); assert.match(h.text(), /\$59\.00/);
-    await h.click('Yearly'); assert.match(h.text(), /\$413\.00/); assert.match(h.text(), /\$34\.42/); assert.doesNotMatch(h.text(), /\$59\.00/);
-    await h.setProps({ busy: true }); await h.click('Monthly'); assert.match(h.text(), /\$59\.00/);
-    const periods = h.elements(node => node.tagName === 'BUTTON' && ['Monthly', 'Yearly'].includes(node.textContent));
-    assert.deepEqual(periods.map(node => node.getAttribute('aria-pressed')), ['true', 'false']);
-    const pay = h.elements(node => node.tagName === 'BUTTON' && node.textContent === 'Payments not enabled');
-    assert.equal(pay.length, 3); assert.ok(pay.every(node => node.getAttribute('disabled') !== null));
-    assert.equal(calls.length, 1); calls.forEach(checkGet);
-  } finally { await h.unmount(); }
-});
-test('真实 React hooks 新用户作用域拒绝旧 Seed 晚包，NULL 余额保持未知且 approved 不表示权益', async () => {
-  const late = deferred(); responder = request => request.url.endsWith('/catalog') ? response(catalog()) : late.promise;
-  const h = await reactRoot(pricing.default, { navigate() {}, busy: false, authenticated: true, userId: UID });
-  try {
-    const oldRequest = requests('overview')[0];
-    setup(catalog(), overview({ account: account(), seed_eligibility: 'pending' })); await h.setProps({ userId: UID2 });
-    assert.ok(oldRequest.options.signal.aborted);
-    late.resolve(response(overview({ account: account(), seed_eligibility: 'approved' }))); await h.settle();
-    assert.doesNotMatch(h.text(), /Seed eligibility approved|\$39\.90/); assert.match(h.text(), /Seed offer requires approval/);
-    assert.equal(requests('overview').length, 2); assert.equal(requests('catalog').length, 1);
-  } finally { await h.unmount(); }
+test('真实 ReactDOM 订阅与额度独立，失效后撤下账单', async () => {
   setup(catalog(), overview({ account: account(), subscription: subscription({ status: 'active', paid_through: null }), seed_eligibility: 'approved' }));
   const b = await reactRoot(billing.default, { navigate() {}, busy: false, active: true, userId: UID });
   try {
     await b.settle(); assert.match(b.text(), /Recorded subscription/); assert.match(b.text(), /not proof of payment or entitlement/);
-    assert.match(b.text(), /Not configured —/); assert.match(b.text(), /Paid throughNot set/); assert.doesNotMatch(b.text(), /Current plan|Payment successful/);
+    assert.match(b.text(), /No credit allowance yet/); assert.match(b.text(), /Paid throughNot set/); assert.doesNotMatch(b.text(), /Current plan|Payment successful/);
     const credits = b.elements(node => node.tagName === 'SECTION' && node.getAttribute('aria-label') === 'Credits')[0];
     assert.doesNotMatch(credits.textContent, /\b0\b/);
     await React.act(async () => { transport.notifySessionExpired(); });
-    assert.doesNotMatch(b.text(), /Recorded subscription|Seed eligibility approved|Not configured —/); assert.match(b.text(), /session has expired/);
+    assert.doesNotMatch(b.text(), /Recorded subscription|Seed eligibility approved|No credit allowance yet/); assert.match(b.text(), /session has expired/);
   } finally { await b.unmount(); }
 });
-test('金额边界遵循真实 SafeInteger：零报价保留，小数 minor units 仅允许月均比较', () => {
-  const data = catalog(); data.plans[0].prices.forEach(price => { price.amount_minor = 0; }); data.plans[0].ai.monthly_credits = 0;
-  assert.equal(client.validateCatalog(data).plans[0].prices[0].amount_minor, 0);
-  assert.equal(client.validateOverview(overview({ account: account(), subscription: subscription({ amount_minor: 0 }) })).subscription.amount_minor, 0);
-  assert.equal(client.formatBillingAmount(0), '$0.00'); assert.equal(client.formatBillingAmount(41300 / 12, 'USD', 'equivalent'), '$34.42');
-  assert.equal(client.savesFiveMonths(client.validateCatalog(data).plans[0]), false);
-  assert.match(pricingMarkup(data), /\$0\.00/); assert.match(pricingMarkup(data), /0 monthly credits/);
-  for (const value of [41300 / 12, -1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '100', null]) assert.throws(() => client.formatBillingAmount(value), apiError());
-  for (const value of [-1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '100', null]) assert.throws(() => client.formatBillingAmount(value, 'USD', 'equivalent'), apiError());
+test('整数美分与历史订阅精度校验，不接受小数报价', () => {
+  const data = catalog(); data.plans[0].prices[0].amount_minor = 0;
+  assert.match(pricingMarkup(data), /\$0\.00/);
+  for (const value of [0.1, -1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '100', null]) assert.throws(() => client.formatBillingAmount(value), apiError());
   assert.throws(() => client.validateOverview(overview({ account: account(), subscription: subscription({ amount_minor: 0.5 }) })), apiError());
 });
 for (const [field, value] of [['mode', 'enforced'], ['payment_enabled', true], ['seed_eligibility', false]]) test(`概览拒绝 ${field}=${value}，不推断成功、额度或种子资格`, () => {
   assert.throws(() => client.validateOverview(overview({ [field]: value })), apiError());
 });
-test('真实 draft 积分包字段匹配 OpenAPI 并完整保留，展示记录而非虚构报价或购买入口', async () => {
-  const data = packCatalog(), validated = client.validateCatalog(data);
-  const schema = JSON.parse(readFileSync(resolve(root, '../backend/contracts/billing.openapi.json'), 'utf8')).components.schemas.BillingCreditPack;
-  assert.deepEqual(validated, data); assert.deepEqual(Object.keys(validated.credit_packs[0]).sort(), schema.required.toSorted());
-  const html = pricingMarkup(data), section = nodes(parseFragment(html), node => node.tagName === 'section' && attr(node, 'aria-label') === 'Credit add-ons')[0];
-  for (const phrase of ['Recorded draft pack', 'draft · currently unavailable', '500 credits', 'Recorded price $12.34', 'Validity not confirmed']) assert.ok(text(section).includes(phrase), phrase);
-  assert.doesNotMatch(text(section), /Prices are not configured|No offers available/); assert.equal(nodes(section, node => ['button', 'a'].includes(node.tagName)).length, 0);
-  const changed = pricingMarkup(packCatalog([creditPack({ amount_minor: 6789, credits: 2500, validity_policy: 'days', validity_days: 30 })]));
-  assert.match(changed, /\$67\.89/); assert.match(changed, /2,500 credits/); assert.match(changed, /30 days/); assert.doesNotMatch(changed, /\$12\.34/);
-  const draftOverview = billingMarkup(overview({ addons_status: 'draft' })); assert.match(draftOverview, /Draft credit add-ons recorded/); assert.match(draftOverview, /currently unavailable/); assert.doesNotMatch(draftOverview, /Prices are not configured|\$/);
-  setup(data, overview({ addons_status: 'draft' })); assert.deepEqual(await client.readCatalog(), data); assert.equal((await client.readOverview()).addons_status, 'draft');
-});
-for (const status of ['draft', 'active', 'retired']) test(`积分包真实 ${status} 状态不会开启付款或加购权益`, () => {
+for (const status of ['draft', 'active', 'retired']) test(`加购包状态 ${status} 不能启用支付`, async () => {
   const data = packCatalog([creditPack({ status })]), html = pricingMarkup(data);
-  assert.ok(html.includes(`${status} · currently unavailable`)); assert.match(html, /Purchases are not enabled/);
-  assert.equal(nodes(parseFragment(html), node => node.tagName === 'button' && attr(node, 'disabled') !== undefined).length, 3);
+  assert.equal(html.includes('Buy for $12.34'), status !== 'retired');
+  assert.equal(nodes(parseFragment(html), node => node.tagName === 'button' && attr(node, 'disabled') !== undefined).length, status === 'retired' ? 2 : 3);
+  setup(data); assert.deepEqual(await client.readCatalog(), data); calls.forEach(checkGet);
 });
 test('积分包拒绝未知字段、缺失必填字段与重复 ID，addons_status 与目录真实一致', () => {
   const extra = packCatalog(); extra.credit_packs[0].unknown = true; assert.throws(() => client.validateCatalog(extra), apiError());
   for (const key of Object.keys(creditPack())) { const data = packCatalog(); delete data.credit_packs[0][key]; assert.throws(() => client.validateCatalog(data), apiError()); }
   assert.throws(() => client.validateCatalog(packCatalog([creditPack(), creditPack()])), apiError());
   assert.throws(() => client.validateCatalog({ ...packCatalog(), addons_status: 'not_configured' }), apiError());
-  assert.throws(() => client.validateCatalog({ ...catalog(), addons_status: 'draft' }), apiError());
+  assert.throws(() => client.validateCatalog({ ...packCatalog([]), addons_status: 'draft' }), apiError());
 });
 for (const [field, values] of [
   ['credits', [0, -1, 0.5, null, Number.MAX_SAFE_INTEGER + 1]], ['tokens_per_credit', [0, -1, 0.5]],
@@ -732,7 +668,7 @@ for (const [field, values] of [
 test('积分包零价及未知有效期合法，文本由 React 转义而非 HTML 注入', () => {
   const data = packCatalog([creditPack({ amount_minor: 0, name: '<img src=x onerror=alert(1)>' })]);
   assert.equal(client.validateCatalog(data).credit_packs[0].validity_days, null);
-  const html = pricingMarkup(data); assert.match(html, /Recorded price \$0\.00/); assert.match(html, /&lt;img/);
+  const html = pricingMarkup(data); assert.match(html, /Buy for \$0\.00/); assert.doesNotMatch(html, /<img/);
   assert.equal(nodes(parseFragment(html), node => node.tagName === 'img').length, 0);
 });
 for (const paidThrough of [null, '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z']) test(`active + paid_through=${paidThrough} 仍是观测记录，显式提示不构成付款或权益`, () => {
@@ -742,110 +678,36 @@ for (const paidThrough of [null, '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:0
   assert.match(visible, /not proof of payment or entitlement/); assert.match(visible, /Payments are not enabled/); assert.match(visible, /Recorded statusactive/);
   assert.doesNotMatch(visible, /Current plan|No active subscription|Payment successful/);
 });
-for (const count of [0, 1, 2, 3]) test(`公开目录 ${count} 个真实套餐合法，SSR 不补齐已退役套餐`, async () => {
-  const data = catalog(); data.plans = data.plans.slice(0, count);
-  assert.deepEqual(client.validateCatalog(data), data);
-  for (const interval of ['month', 'year']) {
-    const html = pricingMarkup(data, interval), fragment = parseFragment(html);
-    assert.equal(nodes(fragment, node => node.tagName === 'article').length, count);
-    assert.equal(nodes(fragment, node => node.tagName === 'button' && attr(node, 'disabled') !== undefined).length, count);
-    assert.doesNotMatch(html, /NaN|undefined/);
-    if (count === 0) {
-      assert.match(html, /No plans currently available/); assert.doesNotMatch(html, /\$|Maintain|Build|Unlimited AI usage|Monthly grants are scheduled/);
-      assert.equal(nodes(fragment, node => attr(node, 'class') === 'billing-plan-grid').length, 0);
-    } else assert.equal(attr(nodes(fragment, node => attr(node, 'class') === 'billing-plan-grid')[0], 'data-plan-count'), String(count));
-  }
-  setup(data); assert.deepEqual(await client.readCatalog(), data); assert.equal(calls.length, 1); calls.forEach(checkGet);
+for (const count of [0, 1, 2]) test(`稀疏公开目录 ${count} 档，禁止补齐推荐报价`, async () => {
+  const data = packCatalog([]); data.plans = data.plans.slice(0, count);
+  const html = pricingMarkup(data), fragment = parseFragment(html);
+  assert.equal(nodes(fragment, node => node.tagName === 'article').length, count);
+  assert.equal(nodes(fragment, node => node.tagName === 'button' && attr(node, 'disabled') !== undefined).length, count);
+  assert.doesNotMatch(html, /NaN|undefined|Save \$|Extra AI credits/);
+  if (count === 0) { assert.match(html, /No plans currently available/); assert.doesNotMatch(html, /\$|Maintain|Build/); }
+  if (count < 2) assert.doesNotMatch(html, /\$29\.00/);
+  setup(data); assert.deepEqual(await client.readCatalog(), data); calls.forEach(checkGet);
 });
-for (const intervals of [[], ['month'], ['year'], ['month', 'year']]) test(`套餐报价 [${intervals.join(',')}] 合法，按当前月年周期 SSR 显示或明确未配置`, () => {
-  const data = catalog(); data.plans = [data.plans[0]]; data.plans[0].prices = data.plans[0].prices.filter(price => intervals.includes(price.interval));
-  assert.deepEqual(client.validateCatalog(data), data);
-  for (const interval of ['month', 'year']) {
-    const html = pricingMarkup(data, interval), card = nodes(parseFragment(html), node => node.tagName === 'article')[0];
-    assert.equal(nodes(card, node => node.tagName === 'button' && attr(node, 'disabled') !== undefined).length, 1);
-    if (intervals.includes(interval)) {
-      assert.ok(text(card).includes(interval === 'year' ? '$413.00' : '$59.00')); assert.doesNotMatch(text(card), /Price not configured/);
-      if (interval === 'year') assert.match(text(card), /Equivalent to \$34\.42/);
-    } else {
-      assert.match(text(card), /Price not configured/); assert.doesNotMatch(text(card), /\$|Equivalent to|Full annual charge|Save 5 months|NaN|undefined/);
-    }
-    assert.equal(text(card).includes('Save 5 months'), interval === 'year' && intervals.length === 2);
-  }
+test('报价缺失不显示历史价格，目录请求失败可重试，重试无私有请求', async () => {
+  const data = catalog(); data.plans[0].prices = [];
+  responder = () => response({}, 503); const h = pricingReader(); await h.settle();
+  assert.match(h.text(), /Unable to load/); setup(data); h.click('Try again'); await h.settle();
+  assert.match(h.text(), /Price not configured/); assert.match(h.text(), /\$29\.00/);
+  assert.doesNotMatch(h.text(), /Save \$|\$9\.90|\$59/); assert.equal(requests('catalog').length, 2);
+  assert.equal(requests('overview').length, 0); calls.forEach(checkGet);
 });
-test('稀疏目录仍拒绝重复 code、plan ID、price ID、interval、非法数组及未校验价格', () => {
-  const base = () => { const data = catalog(); data.plans = data.plans.slice(0, 2); data.plans.forEach(plan => { plan.prices = [plan.prices[0]]; }); return data; };
-  for (const mutate of [
-    data => { data.plans[1].code = data.plans[0].code; }, data => { data.plans[1].id = data.plans[0].id; },
-    data => { data.plans[1].prices[0].id = data.plans[0].prices[0].id; },
-    data => { data.plans[0].prices.push({ ...data.plans[0].prices[0], id: id('bpr', 99) }); },
-    data => { data.plans[0].prices[0].amount_minor = 1.5; }, data => { data.plans[0].prices[0].interval = 'week'; },
-    data => { data.plans[0].prices[0].currency = 'EUR'; },
-  ]) { const data = base(); mutate(data); assert.throws(() => client.validateCatalog(data), apiError()); }
-  for (const value of [null, {}, '[]', 0]) {
-    assert.throws(() => client.validateCatalog({ ...catalog(), plans: value }), apiError());
-    const data = base(); data.plans[0].prices = value; assert.throws(() => client.validateCatalog(data), apiError());
-  }
-  const unknown = base(); unknown.plans[0].code = 'future_plan'; assert.throws(() => client.validateCatalog(unknown), apiError());
+test('账单读取与公开价格独立，目录故障仍能查看本人测试余额', async () => {
+  responder = request => request.url.endsWith('/catalog') ? response({}, 503) : response(testOverview());
+  const h = billingReader(); await h.settle();
+  assert.match(h.text(), /Credits left10,000/); assert.match(h.text(), /Unable to load/);
+  assert.doesNotMatch(h.text(), /\$|Choose Build/); calls.forEach(checkGet);
 });
-test('真实 React hooks 在部分报价间月年切换：缺价不崩溃、不引用别的报价、不重新请求', async () => {
-  const data = catalog(); data.plans[0].prices.pop(); data.plans[1].prices.shift(); data.plans[2].prices = [];
-  setup(data); const h = await reactRoot(pricing.default, { navigate() {}, busy: true, authenticated: false, userId: null });
-  try {
-    await h.settle(); assert.match(h.text(), /\$59\.00/); assert.doesNotMatch(h.text(), /\$99\.00|\$199\.00/);
-    const cards = () => h.elements(node => node.tagName === 'ARTICLE');
-    assert.equal(cards().length, 3); assert.match(cards()[1].textContent, /Price not configured/); assert.match(cards()[2].textContent, /Price not configured/);
-    await h.click('Yearly'); assert.match(cards()[0].textContent, /Price not configured/); assert.match(cards()[1].textContent, /\$693\.00/); assert.match(cards()[1].textContent, /Equivalent to \$57\.75/);
-    assert.doesNotMatch(h.text(), /\$413\.00|\$1,393\.00|Save 5 months|NaN|undefined/);
-    await h.click('Monthly'); assert.match(cards()[0].textContent, /\$59\.00/); assert.match(cards()[1].textContent, /Price not configured/);
-    const pay = h.elements(node => node.tagName === 'BUTTON' && node.textContent === 'Payments not enabled'); assert.equal(pay.length, 3); assert.ok(pay.every(node => node.getAttribute('disabled') !== null));
-    assert.equal(calls.length, 1); calls.forEach(checkGet);
-  } finally { await h.unmount(); }
-});
-test('真实公共空目录保留付款关闭和种子审批说明，不调用本人接口或伪造三档', async () => {
-  const data = catalog(); data.plans = []; setup(data);
-  const h = await reactRoot(pricing.default, { navigate() {}, busy: false, authenticated: false, userId: null });
-  try {
-    await h.settle(); assert.match(h.text(), /No plans currently available/); assert.match(h.text(), /Payments are not enabled/); assert.match(h.text(), /Seed offer requires approval/);
-    assert.doesNotMatch(h.text(), /\$|Seed eligibility approved|Maintain|Unlimited AI usage|failed validation|NaN/);
-    await h.click('Yearly'); assert.equal(h.elements(node => node.tagName === 'ARTICLE').length, 0);
-    assert.equal(calls.length, 1); assert.equal(requests('overview').length, 0); calls.forEach(checkGet);
-  } finally { await h.unmount(); }
-});
-test('空公开目录不否认独立本人 Seed 审批，已知全局报价可读但不补 Unlimited 套餐或权益', async () => {
-  const data = catalog(); data.plans = [];
-  setup(data, overview({ account: account(), seed_eligibility: 'approved' })); const h = pricingReader({ authenticated: true, userId: UID }); await h.settle();
-  assert.match(h.text(), /No plans currently available/); assert.match(h.text(), /Seed eligibility approved/); assert.match(h.text(), /\$39\.90/); assert.match(h.text(), /not purchasable/);
-  assert.equal(h.elements(node => node.type === 'article').length, 0); assert.equal(h.elements(node => node.type === 'button' && node.props.disabled).length, 0);
-  assert.equal(requests('catalog').length, 1); assert.equal(requests('overview').length, 1); calls.forEach(checkGet);
-  assert.deepEqual(client.validateOverview(overview({ account: account(), subscription: subscription() }), data).subscription, subscription());
-  for (const patch of [{ amount_minor: 3900 }, { requires_approval: false }, { purchasable: true }]) assert.throws(() => client.validateCatalog({ ...data, seed_offer: { ...data.seed_offer, ...patch } }), apiError());
-});
-for (const scenario of ['all_service_month', 'mixed', 'all_unconfirmed', 'empty']) test(`Plan details 按真实 grant_schedule ${scenario} 说明，不把所有授予周期硬写未确认`, () => {
-  const data = catalog();
-  if (scenario === 'empty') data.plans = [];
-  else data.plans.forEach((plan, index) => {
-    if (scenario === 'all_service_month' || (scenario === 'mixed' && index === 0)) {
-      plan.ai.allocation_status = 'confirmed'; plan.ai.grant_schedule = 'service_month';
-    }
-  });
-  const html = pricingMarkup(data), details = nodes(parseFragment(html), node => node.tagName === 'details')[0];
-  assert.doesNotMatch(text(details), /Monthly grants have not been confirmed/);
-  if (scenario === 'all_service_month') {
-    assert.match(text(details), /Monthly grants are scheduled by service month/); assert.doesNotMatch(text(details), /unconfirmed|marked proposed/);
-  } else if (scenario === 'empty') {
-    assert.match(text(details), /No plan grant schedules are configured/); assert.doesNotMatch(text(details), /Monthly grants are scheduled|Some monthly grant schedules/);
-  } else {
-    assert.match(text(details), /Some monthly grant schedules remain unconfirmed/); assert.match(text(details), /marked proposed/);
-  }
-  if (scenario !== 'empty') assert.match(text(details), /This catalog does not grant credits/);
-  assert.match(html, /Payments are not enabled/);
-});
-for (const [policy, days, expected] of [['unconfirmed', null, 'Validity not confirmed'], ['never_expires', null, 'No expiry'], ['days', 30, '30 days']]) test(`积分包 ${policy} 有效期契约完整保留并按真实策略展示 ${expected}`, async () => {
+for (const [policy, days, expected] of [['unconfirmed', null, 'Validity to be confirmed'], ['never_expires', null, 'No expiry'], ['days', 30, '30 days']]) test(`积分包 ${policy} 有效期契约完整保留并按真实策略展示 ${expected}`, async () => {
   const data = packCatalog([creditPack({ validity_policy: policy, validity_days: days })]);
   assert.deepEqual(client.validateCatalog(data), data);
   const section = nodes(parseFragment(pricingMarkup(data)), node => node.tagName === 'section' && attr(node, 'aria-label') === 'Credit add-ons')[0];
-  assert.ok(text(section).includes(expected)); assert.match(text(section), /currently unavailable/);
-  for (const phrase of ['Validity not confirmed', 'No expiry', '30 days']) if (phrase !== expected) assert.ok(!text(section).includes(phrase));
+  assert.ok(text(section).includes(expected)); assert.equal(nodes(section, node => node.tagName === 'button' && attr(node, 'disabled') !== undefined).length, 1);
+  for (const phrase of ['Validity to be confirmed', 'No expiry', '30 days']) if (phrase !== expected) assert.ok(!text(section).includes(phrase));
   setup(data); assert.deepEqual(await client.readCatalog(), data); assert.equal(calls.length, 1); calls.forEach(checkGet);
 });
 test('积分包 validity_policy 必填且严格保持 null 与正整数天数一致，旧缺字段响应不得猜测有效期', async () => {
@@ -859,28 +721,11 @@ test('积分包 validity_policy 必填且严格保持 null 与正整数天数一
   assert.throws(() => client.validateCatalog(data), apiError()); setup(data); await assert.rejects(client.readCatalog(), apiError());
   const h = pricingReader(); await h.settle(); assert.match(h.text(), /failed validation/); assert.doesNotMatch(h.text(), /No expiry|Recorded draft pack|\$12\.34/);
 });
-test('三档套餐在所有响应式规则中保持横排，窄屏使用最小卡宽与容器滚动', () => {
-  const cssTree = require('css-tree'), gridRules = [], siblingRules = [];
-  const tree = cssTree.parse(readFileSync(resolve(root, 'src/billing-page.css'), 'utf8'), { onParseError(error) { throw error; } });
-  cssTree.walk(tree, { visit: 'Rule', enter(node) {
-    const selectors = node.prelude.children.toArray().map(selector => cssTree.generate(selector).replace(/\s*\+\s*/g, ' + '));
-    const declarations = node.block.children.toArray().filter(item => item.type === 'Declaration')
-      .map(item => [item.property, cssTree.generate(item.value).trim()]);
-    if (selectors.includes('.billing-page .billing-plan-grid')) gridRules.push(declarations);
-    if (selectors.includes('.billing-page .billing-plan + .billing-plan')) siblingRules.push(declarations);
-  } });
-  const columns = gridRules.flat().filter(([property]) => property === 'grid-template-columns').map(([, value]) => value);
-  assert.equal(columns.length, 2);
-  assert.ok(columns.every(value => /^repeat\(3,/.test(value)), '三档不能在响应式规则中折叠成单列');
-  assert.ok(columns.some(value => value.includes('220px')), '窄屏卡片保留可读的最小宽度');
-  assert.ok(gridRules.flat().some(([property, value]) => property === 'overflow-x' && value === 'auto'));
-  assert.ok(siblingRules.flat().some(([property, value]) => property === 'border-left' && value.startsWith('1px solid')));
-  assert.ok(!siblingRules.flat().some(([property]) => property === 'border-top'), '保持横向分隔线');
-  const fragment = parseFragment(pricingMarkup(catalog()));
-  const grid = nodes(fragment, node => attr(node, 'class') === 'billing-plan-grid')[0];
-  assert.equal(attr(grid, 'data-plan-count'), '3');
-  assert.deepEqual((grid.childNodes ?? []).filter(node => node.tagName === 'article').map(node => attr(node, 'aria-label')),
-    ['Maintain plan', 'Build plan', 'Unlimited plan']);
+test('两档套餐横排，窄容器可以折叠到单列，积分包两列', () => {
+  const css = readFileSync(resolve(root, 'src/billing-page.css'), 'utf8');
+  assert.match(css, /billing-plan-grid \{[^}]*repeat\(2,/);
+  assert.match(css, /@container[^}]*billing-plan-grid \{[^}]*minmax\(0,1fr\)/);
+  assert.match(css, /billing-pack-picker fieldset \{[^}]*repeat\(2,/);
 });
 test('样式全部 scoped、正文14px标签11px、黑白灰细线，无依赖全局或大装饰', () => {
   const cssTree = require('css-tree'), selectors = [], declarations = [];

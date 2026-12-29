@@ -2,15 +2,15 @@
   "openapi": "3.1.0",
   "info": {
     "title": "账单目录与本人观测概览",
-    "version": "billing-v1",
-    "description": "仅提供只读目录与已验证商家本人概览。未实现 PayPal、结账、跳转或支付受理，GET 不授予或消费额度。本人已显式登记且当前有效的自然月测试授额仅以 development_test 积分展示，月底到期不续发；未配置账户保持原 null 结构。所有 payment_enabled 固定为 false；拟定积分和 Unlimited 套餐不构成当前权限。禁止所有查询参数，包括账户、餐厅、套餐和价格 ID。"
+    "version": "billing-v2",
+    "description": "仅提供只读目录与已验证商家本人概览。未实现 PayPal、结账、跳转或支付受理，GET 不授予或消费额度。本人已显式登记且当前有效的自然月测试授额仅以 development_test 积分展示，月底到期不续发；未配置账户保持原 null 结构。所有 payment_enabled 固定为 false；目录只公示 Maintain、Build 月付和独立积分包，旧套餐仅在本人历史订阅可见。禁止所有查询参数，包括账户、餐厅、套餐和价格 ID。"
   },
   "paths": {
     "/api/v1/billing/catalog": {
       "get": {
         "operationId": "getBillingCatalog",
-        "summary": "公开读取当前未退役的标准套餐版本与月年价格",
-        "description": "无需会话，不依赖初始 me 请求。种子优惠仅提供固定全局说明，不公开种子价格 ID、资格、审批或账户信息。站点上限 null 表示未确认，不表示无限。",
+        "summary": "公开读取当前两档标准月付方案与加购价格",
+        "description": "无需会话，不依赖初始 me 请求。不公开历史报价、种子优惠或用户信息。站点上限 null 表示未确认，不表示无限。",
         "security": [],
         "parameters": [],
         "responses": {
@@ -61,7 +61,7 @@
         "required": ["id", "interval", "amount_minor", "currency", "status"],
         "properties": {
           "id": { "type": "string", "minLength": 1 },
-          "interval": { "$ref": "#/components/schemas/BillingInterval" },
+          "interval": { "type": "string", "const": "month" },
           "amount_minor": { "$ref": "#/components/schemas/SafeInteger" },
           "currency": { "const": "USD", "type": "string" },
           "status": { "$ref": "#/components/schemas/BillingVersionStatus" }
@@ -71,8 +71,8 @@
         "type": "object", "additionalProperties": false,
         "required": ["mode", "monthly_credits", "tokens_per_credit", "allocation_status", "grant_schedule"],
         "properties": {
-          "mode": { "type": "string", "enum": ["limited", "unlimited"] },
-          "monthly_credits": { "$ref": "#/components/schemas/NullableSafeInteger" },
+          "mode": { "type": "string", "const": "limited" },
+          "monthly_credits": { "$ref": "#/components/schemas/SafeInteger" },
           "tokens_per_credit": { "$ref": "#/components/schemas/PositiveSafeInteger" },
           "allocation_status": { "type": "string", "enum": ["proposed", "confirmed"], "description": "如实返回目录确认状态，仍不激活或授予实际额度。" },
           "grant_schedule": { "type": "string", "enum": ["unconfirmed", "service_month"], "description": "如实返回目录发放规则状态，本批不产生额度授予。" }
@@ -83,13 +83,13 @@
         "required": ["id", "code", "name", "version", "status", "ai", "hosted_site_limit", "prices"],
         "properties": {
           "id": { "type": "string", "minLength": 1 },
-          "code": { "$ref": "#/components/schemas/BillingPlanCode" },
+          "code": { "type": "string", "enum": ["maintain", "build"] },
           "name": { "type": "string", "minLength": 1 },
           "version": { "$ref": "#/components/schemas/PositiveSafeInteger" },
           "status": { "$ref": "#/components/schemas/BillingVersionStatus" },
           "ai": { "$ref": "#/components/schemas/BillingAi" },
           "hosted_site_limit": { "$ref": "#/components/schemas/NullableSafeInteger", "description": "null 仅表示上限未确认，不能声称站点无限。" },
-          "prices": { "type": "array", "items": { "$ref": "#/components/schemas/BillingPrice" } }
+          "prices": { "type": "array", "maxItems": 1, "items": { "$ref": "#/components/schemas/BillingPrice" } }
         }
       },
       "BillingCreditPack": {
@@ -107,30 +107,17 @@
           "status": { "$ref": "#/components/schemas/BillingVersionStatus" }
         }
       },
-      "BillingSeedOffer": {
-        "type": "object", "additionalProperties": false,
-        "required": ["plan_code", "amount_minor", "interval", "requires_approval", "duration_status", "purchasable"],
-        "properties": {
-          "plan_code": { "type": "string", "const": "unlimited" },
-          "amount_minor": { "type": "integer", "const": 3990 },
-          "interval": { "type": "string", "const": "month" },
-          "requires_approval": { "type": "boolean", "const": true },
-          "duration_status": { "type": "string", "const": "unconfirmed" },
-          "purchasable": { "type": "boolean", "const": false }
-        }
-      },
       "BillingCatalog": {
         "type": "object", "additionalProperties": false,
-        "required": ["schema_version", "billing_model", "currency", "payment_enabled", "plans", "credit_packs", "addons_status", "seed_offer"],
+        "required": ["schema_version", "billing_model", "currency", "payment_enabled", "plans", "credit_packs", "addons_status"],
         "properties": {
-          "schema_version": { "type": "string", "const": "billing-catalog-v1" },
+          "schema_version": { "type": "string", "const": "billing-catalog-v2" },
           "billing_model": { "type": "string", "const": "subscription_with_credit_addons" },
           "currency": { "type": "string", "const": "USD" },
           "payment_enabled": { "type": "boolean", "const": false },
-          "plans": { "type": "array", "items": { "$ref": "#/components/schemas/BillingPlan" } },
+          "plans": { "type": "array", "maxItems": 2, "items": { "$ref": "#/components/schemas/BillingPlan" } },
           "credit_packs": { "type": "array", "items": { "$ref": "#/components/schemas/BillingCreditPack" } },
-          "addons_status": { "type": "string", "enum": ["not_configured", "draft"] },
-          "seed_offer": { "$ref": "#/components/schemas/BillingSeedOffer" }
+          "addons_status": { "type": "string", "enum": ["not_configured", "draft"] }
         }
       },
       "BillingAccount": {

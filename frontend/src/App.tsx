@@ -196,7 +196,7 @@ export default function App({ initialRoute }: { initialRoute: RouteState }) {
     {notice && <div className="notice global-notice" role="status">{notice}</div>}
     {leaveIntent && <section className="notice global-leave" aria-labelledby="leave-title"><h2 id="leave-title">Leave your unsaved changes?</h2><p>Your current changes or unconfirmed creation request will be left behind. This does not cancel a request already accepted by the server or replay any request.</p><div className="button-row"><button type="button" disabled={busy} onClick={leave}>{leaveIntent.type === 'logout' ? 'Discard and sign out' : 'Discard and leave'}</button><button type="button" className="text-button" disabled={busy} onClick={() => setLeaveIntent(null)}>Keep editing</button></div></section>}
     <ActionFeedback action={action} />
-    {publicPage ? (route.page === 'home' ? <HomePage {...marketingProps} /> : route.page === 'pricing' ? <PricingPage {...marketingProps} userId={session?.user.id ?? null} /> : <ExamplesPage {...marketingProps} />)
+    {publicPage ? (route.page === 'home' ? <HomePage {...marketingProps} /> : route.page === 'pricing' ? <PricingPage {...marketingProps} /> : <ExamplesPage {...marketingProps} />)
       : booting ? <section className="boot-state" aria-busy="true" role="status"><p>Checking your account session…</p><div className="skeleton-line" /><div className="skeleton-line short" /></section>
       : <>
         {Boolean(bootError) && <section className="boot-error"><ErrorNotice error={bootError} /><button type="button" disabled={busy} onClick={() => setBootVersion((value) => value + 1)}>Check service & session again</button><p className="micro">The session is not confirmed. No simulated sign-in is used.</p></section>}

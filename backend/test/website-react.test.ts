@@ -5,6 +5,7 @@ import type { Config } from '../src/config.js';
 import { ApiError } from '../src/errors.js';
 import { runWebsiteAgent } from '../src/website-react.js';
 import { renderWebsite, type WebsiteSnapshot } from '../src/website-html.js';
+import { readWebsiteSkill } from '../src/website-skills.js';
 import { websiteAgentTools } from '../src/website-agent-capabilities.js';
 import type { WebsiteAgentObservation, WebsiteToolCall, WebsiteToolExchange, WebsiteToolMessage } from '../src/website-agent-types.js';
 
@@ -185,46 +186,36 @@ test('新的 draft revision 不能复用旧校验', async () => {
   assert.equal(result.progress.round, 2);
 });
 
-test('超过12轮纯正文或普通 JSON 仍反馈继续，不伪造计划和完成', async () => {
-  const events: WebsiteAgentObservation[] = []; let calls = 0;
-  const result = await runWebsiteAgent(config, '需求', snapshot, collect(events), async (_config, messages) => {
-    assert.ok(calls < 17, '测试脚本必须明确结束，不能无限回传正文');
-    if (calls > 0) {
-      const state = executionState(messages);
-      assert.deepEqual(state.last_observations, [{ tool_name: 'model_response', ok: false, code: 'AGENT_TOOL_REQUIRED' }]);
-      assert.deepEqual(state.execution_state.plan, []);
-      assert.equal(state.current_validation_passed, false);
-      assert.equal(messages.length, 4);
-      assert.equal(messages[3]!.role, 'user');
-      assert.equal(messages[3]!.content, '必须选择提供的原生函数工具。普通正文或 JSON 不能完成任务。请继续工具调用。');
-      assert.ok(messages.every(message => message.role === 'system' || message.role === 'user'));
-      assert.ok(!JSON.stringify(messages).includes('{"finish":true,"valid":true}'));
-    }
-    calls++;
-    if (calls === 17) return response([call('update_plan', plan('completed')), call('write_draft', draft), call('validate_draft'), call('finish')]);
-    return { ...response([]), message: { role: 'assistant', content: '{"finish":true,"valid":true}', tool_calls: [] } };
-  });
-  assert.equal(calls, 17);
-  assert.equal(events.filter(event => event.event.action === 'model_response').length, 16);
-  assert.ok(events.filter(event => event.progress.model_calls <= 16).every(event => event.progress.plan.length === 0 && event.progress.phase !== 'ready'));
-  assert.equal(result.progress.phase, 'ready');
-  assert.deepEqual(result.usage, { prompt_tokens: 17, completion_tokens: 34, total_tokens: 51 });
+test('连续三轮没有工具调用则停止，保留真实用量', async () => {
+  const events: WebsiteAgentObservation[] = [];
+  await assert.rejects(runWebsiteAgent(config, '需求', snapshot, collect(events), async () => response([])), { code: 'AGENT_NO_PROGRESS' });
+  assert.equal(events.at(-1)?.progress.model_calls, 3);
+  assert.equal(events.at(-1)?.progress.total_tokens, 9);
 });
 
-test('第五次写稿允许成功，修复前保留最近真实诊断且不自动发布', async () => {
+test('相同诊断即使行号变化也会停止修复', async () => {
+  const events: WebsiteAgentObservation[] = [];
+  await assert.rejects(runWebsiteAgent(config, '需求', snapshot, collect(events), script([
+    [call('update_plan', plan())],
+    ...Array.from({ length: 3 }, (_, i) => [call('write_draft', { ...badDraft, html_body: '<main>' + '<br>'.repeat(i) + '<script>x</script></main>' }), call('validate_draft')]),
+  ])), { code: 'AGENT_NO_PROGRESS' });
+  assert.equal(events.at(-1)?.progress.model_calls, 4);
+  assert.ok(events.at(-1)?.progress.diagnostics.length);
+});
+
+test('两次相同错误后允许成功，修复前保留最近真实诊断且不自动发布', async () => {
   const events: WebsiteAgentObservation[] = [];
   const result = await runWebsiteAgent(config, '需求', snapshot, collect(events), script([
     [call('update_plan', plan()), call('write_draft', badDraft), call('validate_draft')],
-    [call('write_draft', badDraft), call('validate_draft'), call('write_draft', badDraft), call('validate_draft')],
     [call('write_draft', badDraft), call('validate_draft')],
     [call('write_draft', draft), call('validate_draft'), call('update_plan', plan('completed')), call('finish')],
   ]));
-  assert.equal(events.filter(event => event.draft).length, 5);
+  assert.equal(events.filter(event => event.draft).length, 3);
   const latestInvalid = events.filter(event => event.event.action === 'validate_draft' && event.event.status === 'error').at(-1)!;
-  const fifthWrite = events.filter(event => event.draft).at(-1)!;
-  assert.deepEqual(fifthWrite.progress.diagnostics, latestInvalid.progress.diagnostics);
+  const lastWrite = events.filter(event => event.draft).at(-1)!;
+  assert.deepEqual(lastWrite.progress.diagnostics, latestInvalid.progress.diagnostics);
   assert.ok(latestInvalid.progress.diagnostics.length > 0);
-  assert.equal(result.progress.round, 5);
+  assert.equal(result.progress.round, 3);
   assert.equal(result.progress.phase, 'ready');
   assert.deepEqual(result.progress.diagnostics, []);
   assert.ok(events.every(event => !event.event.action.includes('publish')));
@@ -241,35 +232,12 @@ test('每响应最多4工具仍是协议限制，拒绝前已提交真实用量'
   assert.equal(events.at(-1)!.progress.total_tokens, 3);
 });
 
-test('无累计门禁：16模型调用、62动作、15写稿及328000实测token仍真实完成', async () => {
-  const rounds = [[call('read_context'), call('update_plan', plan())],
-    ...Array.from({ length: 14 }, () => [call('write_draft', badDraft), call('validate_draft'), call('read_context'), call('update_plan', plan())]),
-    [call('write_draft', draft), call('validate_draft'), call('update_plan', plan('completed')), call('finish')]];
-  const next = script(rounds);
+test('建站最多调用16次，达到上限不再发起请求', async () => {
   const events: WebsiteAgentObservation[] = [];
-  const perCall = { prompt_tokens: 4500, completion_tokens: 16000, total_tokens: 20500 };
-  const result = await runWebsiteAgent(config, '需求', snapshot, collect(events), async (...args) => ({ ...await next(...args), usage: perCall }));
-  assert.equal(result.progress.model_calls, 16);
-  assert.equal(result.progress.round, 15);
-  assert.equal(events.filter(event => ['read_context', 'update_plan', 'write_draft', 'validate_draft', 'finish'].includes(event.event.action)).length, 62);
-  assert.equal(result.progress.phase, 'ready');
-  assert.deepEqual(result.usage, { prompt_tokens: 72000, completion_tokens: 256000, total_tokens: 328000 });
-  assert.deepEqual(result.progress.diagnostics, []);
-  const completed = events.filter(event => event.event.action === 'model_call_completed');
-  assert.equal(completed.length, 16);
-  completed.forEach((event, index) => {
-    assert.deepEqual(event.event.model_call, { index: index + 1, ...perCall, elapsed_ms: event.event.model_call!.elapsed_ms, status: 'completed' });
-    assert.equal(event.progress.prompt_tokens, (index + 1) * 4500);
-    assert.equal(event.progress.completion_tokens, (index + 1) * 16000);
-    assert.equal(event.progress.total_tokens, (index + 1) * 20500);
-    const started = events.find(item => item.event.action === 'model_call_started' && item.event.model_call?.index === index + 1)!;
-    assert.equal(started.progress.model_calls, index + 1);
-    assert.equal(started.event.model_call!.prompt_tokens, null);
-    assert.equal(started.event.model_call!.completion_tokens, null);
-    assert.equal(started.event.model_call!.total_tokens, null);
-    assert.ok(started.progress.total_tokens < event.progress.total_tokens);
-  });
-  assert.ok(events.every(event => !event.event.action.includes('publish')));
+  await assert.rejects(runWebsiteAgent(config, '需求', snapshot, collect(events), async () => response([call('read_context')])),
+    { code: 'AGENT_CALL_BUDGET_EXHAUSTED' });
+  assert.equal(events.filter(e => e.event.action === 'model_call_started').length, 16);
+  assert.equal(events.at(-1)?.progress.total_tokens, 48);
 });
 
 test('32959实际token与5calls之后仍可继续，输入字节预留不误拦且输出不缩水', async () => {
@@ -764,4 +732,78 @@ test('写死事实即使 HTML 合法也不能完成；工具反馈驱动引用�
   assert.doesNotMatch(html, /真实餐厅|¥18/);
   assert.equal((html.match(/新店名/g) ?? []).length >= 2, true);
   assert.match(html, /¥28/);
+});
+
+test('design skills 按需读取且压缩后保留；未知路径不能读取文件', async()=>{
+  const rounds=[[call('read_context'),call('read_design_skill',{id:'../../.env'})],
+    [call('read_design_skill',{id:'editorial'}),call('read_design_skill',{id:'multilingual'})],
+    [call('update_plan',plan('completed')),call('write_draft',draft),call('validate_draft')],[call('finish')]];
+  await runWebsiteAgent(config,'Editorial bilingual style',snapshot,async()=>{},script(rounds,(messages,index)=>{
+    if(index===1){const feedback=toolResults(messages);assert.equal(feedback[1]!.value.error.code,'DESIGN_SKILL_UNKNOWN');assert.ok(feedback[0]!.value.design_skills.some((s:{id:string})=>s.id==='photo-cover'));}
+    if(index>=2){const loaded=executionState(messages).loaded_design_skills;assert.deepEqual(loaded.map((s:any)=>s.id),['editorial','multilingual']);assert.ok(loaded[0].instructions.includes('asymmetric'));}
+  }));
+});
+
+test('Memphis 英文口语不与国家码和通用分类冲突，真实菜名、分类标题、地址仍需绑定', async () => {
+  const { websiteBindingDiagnostics } = await import('../src/website-bindings.js');
+  const fixture = structuredClone(snapshot);
+  fixture.restaurant.country_code = 'US';
+  fixture.menu = { revision: 1, data: { categories: [{ name: 'Plates', items: [
+    { name: 'Baked Half Chicken', price_text: null, description: null, review_note: null }
+  ] }], warnings: [] } };
+  const check = (html_body: string) => websiteBindingDiagnostics({ ...draft, html_body }, fixture);
+  assert.deepEqual(check('<h2>Visit Us</h2><p>Call us for Southern plates.</p>'), []);
+  for (const text of ['Plates','Memphis, US','Try Baked Half Chicken']) assert.ok(check('<h2>'+text+'</h2>').length);
+});
+
+test('编辑时保留每张已展示图片，遗漏任何一张都要求模型修复', async () => {
+  const facts = structuredClone(snapshot);
+  const ids = ['a','b'].map(c => 'ast_'+c.repeat(24));
+  facts.assets = ids.map(id => ({id,kind:'restaurant_photo',mime_type:'image/jpeg',checksum:'0'.repeat(64),width_px:640,height_px:480}));
+  const design = (count: number) => ({...draft,html_body:draft.html_body.replace('</main>',
+    ids.slice(0,count).map(id=>`<restaurant-image data-asset-id="${id}"></restaurant-image>`).join('')+'</main>')});
+  const result = await runWebsiteAgent(config,'调整标题',facts,async()=>{},script([
+    [call('read_context'),call('update_plan',plan('completed')),call('write_draft',design(1)),call('validate_draft')],
+    [call('write_draft',design(2)),call('validate_draft'),call('finish')],
+  ],(messages,index)=>{
+    if(index!==1) return;
+    const diagnostic = toolResults(messages).at(-1)!.value.diagnostics[0];
+    assert.equal(diagnostic.code,'REQUIRED_IMAGE_MISSING');
+    assert.ok(diagnostic.message.includes(ids[1]));
+  }), undefined, [], ids);
+  assert.equal(result.progress.round,2);
+});
+
+test('明确要求满屏时普通配图不能通过校验，Agent 收到结构提示后修正', async () => {
+  const id = 'ast_'+'d'.repeat(24);
+  const facts = { ...snapshot, assets:[{id,kind:'restaurant_photo',mime_type:'image/jpeg',checksum:'0'.repeat(64),width_px:640,height_px:960}] };
+  const design = (layout:string) => ({...draft,html_body:`<section><restaurant-image data-asset-id="${id}" ${layout}></restaurant-image><div><h1><restaurant-name></restaurant-name></h1></div></section>`+draft.html_body});
+  const result = await runWebsiteAgent(config,'门店照片满屏',facts,async()=>{},script([
+    [call('read_context'),call('update_plan',plan('completed')),call('write_draft',design('')),call('validate_draft')],
+    [call('write_draft',{...design('data-layout="cover"'),css:'section{--cover-focus:38%}'}),call('validate_draft')],
+    [call('write_draft',design('data-layout="cover"')),call('validate_draft'),call('finish')],
+  ],(messages,index)=>{
+    const state = index ? executionState(messages) : JSON.parse(messages[2]!.content as string);
+    assert.deepEqual(state.photo_placement, {id,layout:'cover'});
+    assert.deepEqual(state.loaded_design_skills, [readWebsiteSkill('photo-cover')]);
+    if(!index) return;
+    const diagnostic = toolResults(messages).at(-1)!.value.diagnostics[0];
+    if(index===2) return assert.equal(diagnostic.code,'COVER_FOCUS_INCOMPLETE');
+    assert.equal(diagnostic.code,'REQUIRED_IMAGE_MISSING');
+    assert.match(diagnostic.message,/data-layout="cover"/);
+  }), undefined, [], [id], {id,layout:'cover'});
+  assert.match(result.html,/data-site-cover/);
+});
+
+test('普通配图不自动加载 photo-cover，模型仍可按需选取品牌风格', async () => {
+  const id = 'ast_'+'p'.repeat(24);
+  const facts = {...snapshot,assets:[{id,kind:'restaurant_photo',mime_type:'image/jpeg',checksum:'0'.repeat(64),width_px:640,height_px:960}]};
+  const inline = {...draft,html_body:`<restaurant-image data-asset-id="${id}"></restaurant-image>`+draft.html_body};
+  const result = await runWebsiteAgent(config,'Keep proportions',facts,async()=>{},script([
+    [call('read_context'),call('read_design_skill',{id:'garden'})],
+    [call('update_plan',plan('completed')),call('write_draft',inline),call('validate_draft'),call('finish')],
+  ],(messages,index)=>{
+    if(index===1) assert.deepEqual(executionState(messages).loaded_design_skills,[readWebsiteSkill('garden')]);
+  }),undefined,[],[id],{id,layout:'inline'});
+  assert.doesNotMatch(result.html,/data-site-cover/);
 });

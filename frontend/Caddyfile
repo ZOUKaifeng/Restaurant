@@ -16,6 +16,23 @@
 		}
 	}
 
+	@adminPage {
+		host {$ADMIN_HOST:admin.tablefolk.work}
+		not path /api/* /brand/* /assets/* /healthz
+	}
+	handle @adminPage {
+		header Cache-Control "no-store"
+		header X-Frame-Options "DENY"
+		header Content-Security-Policy "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+		try_files /admin.html
+		file_server
+	}
+
+	@privateFile path /admin.html
+	handle @privateFile {
+		respond 404
+	}
+
 	handle {
 		route {
 			try_files {path} /index.html

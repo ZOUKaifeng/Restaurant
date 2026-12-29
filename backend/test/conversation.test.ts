@@ -1702,7 +1702,7 @@ test('真实 PostgreSQL 对话 Agent：授权、回执、确认、图片、任�
             lease_expires_at>clock_timestamp()+interval '2 minutes' AS renewed FROM conversation_turns WHERE id=$1`, [tid])).rows[0];
           assert.deepEqual(parent, { status: 'running', lease_token: runner, renewed: true });
           const stored = (await owner.query('SELECT progress,trace FROM website_jobs WHERE id=$1', [jid])).rows[0];
-          assert.deepEqual(stored.progress, synthetic.progress); assert.deepEqual(stored.trace.at(-1), synthetic.event);
+          assert.deepEqual(stored.progress, synthetic.progress.phase === 'ready' ? { ...synthetic.progress, phase: 'checking' } : synthetic.progress); assert.deepEqual(stored.trace.at(-1), synthetic.event);
           observed.push(synthetic);
         }, async (_config, _messages, _tools, options) => {
           assert.ok(count < rounds.length, '假网站客户端禁止额外调用');
@@ -2386,4 +2386,105 @@ test('真实图片候选闭环：工具生成不入库、Save 幂等、隔离、
   await run([exchange([tool('save_photo_to_library',{candidate_id:cid})]),finish()]);
   assert.equal((await actions(saveTid)).find(a=>a.tool_name==='save_photo_to_library')!.status,'succeeded');
   delete config.photo;
+});
+
+test('Info 多语言配置：租户隔离、CSRF、修订冲突、译文确认与原文变更失效',async()=>{
+ const f=await fixture(),other=await fixture(),url=`/restaurants/${f.rid}/website-languages`;
+ const initial=await request('GET',url,f.actor);assert.equal(initial.statusCode,200,initial.body);
+ const view=initial.json(),etag=String(initial.headers.etag);
+ assert.equal(view.source_locale,'en');assert.deepEqual(view.locales,['en']);
+ const body={primary_locale:'en',locales:['en','es','zh-CN'],source_hash:view.source_hash,translations:{es:{source_hash:view.source_hash,content:{...view.source,name:'Restaurante'},confirmed:false}}};
+ assert.equal((await request('GET',url,other.actor)).statusCode,404);
+ assert.equal((await request('PUT',url,{...f.actor,csrf:'bad'},body,{'if-match':etag})).statusCode,403);
+ const saved=await request('PUT',url,f.actor,body,{'if-match':etag});assert.equal(saved.statusCode,200,saved.body);
+ assert.equal(saved.json().status.es,'draft');assert.equal(saved.json().status['zh-CN'],'missing');
+ assert.equal((await request('PUT',url,f.actor,body,{'if-match':etag})).statusCode,412);
+ body.translations.es.confirmed=true;body.locales=['en','es'];
+ const confirmed=await request('PUT',url,f.actor,body,{'if-match':String(saved.headers.etag)});assert.equal(confirmed.statusCode,200,confirmed.body);assert.equal(confirmed.json().status.es,'confirmed');
+ const changed=await request('PATCH',`/restaurants/${f.rid}`,f.actor,{name:'New source name'},{'if-match':String(confirmed.headers.etag)});assert.equal(changed.statusCode,200,changed.body);
+ const stale=await request('GET',url,f.actor);assert.equal(stale.json().status.es,'stale');
+ assert.equal((await request('PUT',url,f.actor,body,{'if-match':String(stale.headers.etag)})).statusCode,409);
+});
+
+test('原创插画不需要上传，明确保存后才入库，保留来源且禁止转作实拍', async t => {
+  config.photo = { project: 'photo-fixture-project', location: 'global', model: 'gemini-nano-banana-3' };
+  t.after(() => { delete config.photo; });
+  const f = await fixture(), other = await fixture();
+  const tid = await enqueue(f, 'Draw a screen print');
+  const script = scripted([exchange([tool('generate_illustration',{prompt:'A screen print'})]),finish()]);
+  const png = await sharp({create:{width:160,height:160,channels:3,background:'#b75'}}).png().toBuffer();
+  await processConversationBatch(diagnosticDatabase(pool),config,script.client,undefined,noWebsiteClient,async (_,prompt,images,mode)=>{
+    assert.equal(mode,'illustration'); assert.equal(prompt,'A screen print'); assert.deepEqual(images,[]);
+    return {bytes:png,mime:'image/png',usage:null};
+  });
+  const url = '/restaurants/'+f.rid+'/photo-candidates';
+  const candidate = (await request('GET',url,f.actor)).json().items[0];
+  assert.equal(candidate?.status,'ready', JSON.stringify(await actions(tid)));
+  assert.equal(candidate.original_url,null);
+  assert.equal(candidate.source_asset_id,null);
+  assert.equal((await request('GET','/restaurants/'+f.rid+'/assets',f.actor)).json().items.length,0);
+  const save = url+'/'+candidate.id+'/save';
+  assert.equal((await request('POST',save,other.actor,{})).statusCode,404);
+  const saved = await request('POST',save,f.actor,{});
+  assert.equal(saved.statusCode,200,saved.body);
+  const aid = saved.json().saved_asset_id;
+  assert.equal((await request('POST',save,f.actor,{})).json().saved_asset_id,aid);
+  assert.equal((await request('GET','/restaurants/'+f.rid+'/assets/'+aid,f.actor)).json().origin,'ai_illustration');
+  const web = await enqueue(f,'Use this illustration on the site',{public_assets_confirmed:true});
+  await run([exchange([tool('generate_website',{brief:'Display the selected illustration',asset_ids:[aid],use_uploaded_images:true})]),finish()],
+    undefined,pool,undefined,{...fixtureWebsiteClient,generate:async () => ({...fixtureWebsiteOutput,html_body:`<main><restaurant-image data-asset-id="${aid}"/></main>`})});
+  const receipt = (await actions(web))[0]!.result as { website_outcome: { status:string;version_id:string } };
+  assert.equal(receipt.website_outcome.status,'succeeded');
+  const version = (await owner.query('SELECT html FROM website_versions WHERE restaurant_id=$1 AND id=$2',[f.rid,receipt.website_outcome.version_id])).rows[0];
+  assert.match(version.html,/site-illustration-label/);
+  assert.ok(version.html.includes('__SITE_ASSET_'+aid+'__'));
+  const edit = await enqueue(f,'Change only the spacing',{public_assets_confirmed:true});
+  await run([exchange([tool('generate_website',{brief:'Add space',asset_ids:[],base_version_id:receipt.website_outcome.version_id})]),finish()],
+    undefined,pool,undefined,{...fixtureWebsiteClient,generate:async (_config,_brief,snapshot) => {
+      assert.deepEqual(snapshot.assets.map(a=>a.id),[aid]);
+      return {...fixtureWebsiteOutput,html_body:`<main><restaurant-image data-asset-id="${aid}"/></main>`};
+    }});
+  const edited = (await actions(edit))[0]!.result as {job_id:string;website_outcome:{status:string;version_id:string}};
+  assert.equal(edited.website_outcome.status,'succeeded');
+  const job = (await owner.query('SELECT input FROM website_jobs WHERE id=$1',[edited.job_id])).rows[0];
+  assert.deepEqual(job.input.preserve_image_ids,[aid]);
+  assert.equal(job.input.image_vision_confirmed,undefined);
+  const remove = await enqueue(f,'Remove the illustration',{public_assets_confirmed:true});
+  await run([exchange([tool('generate_website',{brief:'Remove artwork',asset_ids:[],remove_image_ids:[aid],base_version_id:edited.website_outcome.version_id})]),finish()],
+    undefined,pool,undefined,fixtureWebsiteClient);
+  const removed = (await actions(remove))[0]!.result as {website_outcome:{status:string;version_id:string}};
+  assert.equal(removed.website_outcome.status,'succeeded');
+  assert.deepEqual((await owner.query('SELECT asset_ids FROM website_versions WHERE id=$1',[removed.website_outcome.version_id])).rows[0].asset_ids,[]);
+  const denied = await enqueue(f,'Enhance',{asset_ids:[aid],image_consent:true});
+  await run([exchange([tool('enhance_photo',{source_asset_id:aid,prompt:'Improve lighting'})]),finish()]);
+  await assertFailure(denied,'enhance_photo','ASSET_NOT_AUTHORIZED');
+});
+
+test('对话中指定满屏封面只允许已授权的实拍，可沿用基版照片且不另行传输像素', async () => {
+  const f = await fixture(), photo = await upload(f,'restaurant_photo'), logo = await upload(f,'logo','image/png');
+  const brief = 'Place the storefront in the full-screen opening';
+  for (const args of [
+    {asset_ids:[],cover_asset_id:photo.id},
+    {asset_ids:[logo.id],use_uploaded_images:true,cover_asset_id:logo.id},
+  ]) {
+    const tid = await enqueue(f,brief,{public_assets_confirmed:true});
+    await run([exchange([tool('generate_website',{brief,...args}),tool('finish',{reply:'Choose an approved photo.'},2)])]);
+    await assertFailure(tid,'generate_website','TOOL_ARGUMENTS_INVALID');
+  }
+  assert.equal((await business(f)).website_jobs,0);
+  const output = {...fixtureWebsiteOutput, html_body:`<section><restaurant-image data-layout="cover" data-asset-id="${photo.id}"></restaurant-image><div><h1><restaurant-name></restaurant-name></h1></div></section><main><restaurant-menu></restaurant-menu></main>`};
+  let base:string|undefined;
+  for (const step of ['create','edit']) {
+    const tid = await enqueue(f,brief,{public_assets_confirmed:true});
+    const selected = step==='create' ? {asset_ids:[photo.id],use_uploaded_images:true} : {asset_ids:[],base_version_id:base};
+    await run([exchange([tool('generate_website',{brief,...selected,cover_asset_id:photo.id})]),finish()],
+      undefined,pool,undefined,{...fixtureWebsiteClient,generate:async()=>output});
+    const receipt = (await actions(tid))[0]!.result as {job_id:string;website_outcome:{status:string;version_id:string}};
+    assert.equal(receipt.website_outcome.status,'succeeded');
+    const job = (await owner.query('SELECT input FROM website_jobs WHERE id=$1',[receipt.job_id])).rows[0];
+    assert.equal(job.input.photo_layout,'cover');
+    assert.equal(job.input.required_asset_id,photo.id);
+    assert.equal(job.input.image_vision_confirmed,undefined);
+    base = receipt.website_outcome.version_id;
+  }
 });

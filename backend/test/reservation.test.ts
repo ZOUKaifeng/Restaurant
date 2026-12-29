@@ -128,7 +128,7 @@ test('新店默认开启不自动发布，只按已保存的营业时段接收�
   assert.equal(restaurant.json().reservation_enabled, true);
   assert.equal(restaurant.json().status, 'draft');
   assert.equal(restaurant.json().revision, 1);
-  assert.equal(restaurant.json().readiness.ready_for_publication, false);
+  assert.equal(restaurant.json().readiness.profile_complete, false);
   const settings = await readSettings(pool, rid);
   assert.equal(settings.enabled, true);
   assert.equal(settings.privacy_notice_version, PLATFORM_RESERVATION_PRIVACY_VERSION);

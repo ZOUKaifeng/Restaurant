@@ -1,4 +1,5 @@
 import { registerWebsiteDomains } from './website-domains.js';
+import { registerWebsiteLanguages } from './website-languages.js';
 import { registerPhotos } from './photos.js';
 import Fastify, { type FastifyError } from 'fastify';
 import cookie from '@fastify/cookie';
@@ -8,6 +9,7 @@ import type { Pool } from 'pg';
 import type { Config } from './config.js';
 import { randomUUID } from 'node:crypto';
 import { ApiError, errorBody } from './errors.js';
+import { registerAdmin } from './admin.js';
 import { registerAuth } from './auth.js';
 import { registerRestaurants } from './restaurant.js';
 import { registerAssets } from './assets.js';
@@ -34,6 +36,10 @@ export function createApp({ pool, config }: { pool: Pool; config: Config }) {
   app.register(helmet, { global: true, contentSecurityPolicy: { directives: { imgSrc: ["'self'", 'data:', 'blob:'] } } });
   app.register(rateLimit, { max: 100, timeWindow: '1 minute' });
   app.addHook('onRoute', options => {
+    // Separate frequent read-only progress checks from writes and auth limits.
+    if (options.method === 'GET' && /^\/api\/v1\/restaurants\/:restaurantId\/(?:conversation|website|menu|photo-candidates\/:\w+)$/.test(options.url)) {
+      options.config = { ...options.config, rateLimit: { max: 180, timeWindow: '1 minute' } };
+    }
     if (options.url.startsWith('/api/v1/auth/') && options.method === 'POST') options.config = { ...options.config, rateLimit: { max: 20, timeWindow: '1 minute' } };
   });
   app.addHook('onRequest', async (request, reply) => {
@@ -73,7 +79,8 @@ export function createApp({ pool, config }: { pool: Pool; config: Config }) {
     status: 'ready', database: 'postgresql', email_mode: config.emailMode,
     scope: 'merchant-core-assets-websites-reservations-analytics', storage_mode: config.storageMode,
     analytics_enabled: true, analytics_namespace: config.nodeEnv === 'production' ? 'production' : 'local_test',
-    ai_metering_mode: 'observation', ai_quota_enforced: false, payment_enabled: false,
+    ai_metering_mode: 'observation', ai_quota_enforced: false, payment_enabled: config.payments?.enabled ?? false,
+    payment_status: config.payments?.status ?? 'disabled',
     billing_catalog_enabled: true, billing_model: 'subscription_with_credit_addons',
     website_content_refresh_enabled: true, website_workbench_enabled: true,
     website_model: config.website?.model ?? 'deepseek-flash', website_model_configured: Boolean(config.website?.apiKey), menu_recognition_enabled: true,
@@ -81,7 +88,9 @@ export function createApp({ pool, config }: { pool: Pool; config: Config }) {
   }));
   app.register(async routes => {
     registerAuth(routes, pool, config);
+    registerAdmin(routes, pool, config);
     registerRestaurants(routes, pool, config);
+    registerWebsiteLanguages(routes, pool, config);
     registerAssets(routes, pool, config);
     registerWebsites(routes, pool, config);
     registerWebsiteDomains(routes, pool, config);

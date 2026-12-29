@@ -268,6 +268,35 @@ test('真实 PG 与真实私有文件素材闭环', async t => {
     assert.equal(document.headers['content-type'], 'application/pdf'); assert.match(document.headers['content-security-policy'] as string, /sandbox/);
     assert.deepEqual(document.rawPayload, menuPdf);
   });
+  await t.test('私有缩略图和预览图限制尺寸且不改变原图、版本和下载权限', async () => {
+    const source = await sharp({ create: { width: 2400, height: 1200, channels: 4, background: '#aabbcc80' } }).png().toBuffer();
+    const imageRid = await restaurant(alice, '图片预览餐厅');
+    const uploaded = await upload(imageRid, alice, source);
+    assert.equal(uploaded.statusCode, 201);
+    const saved = uploaded.json(), path = saved.content_url.slice('/api/v1'.length);
+    for (const [variant, width] of [['thumbnail', 512], ['preview', 1200]] as const) {
+      const url = path + '?variant=' + variant;
+      const response = await request('GET', url, alice);
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.headers['content-type'], 'image/png');
+      assert.equal(response.headers.etag, undefined);
+      assert.equal(response.headers['x-content-type-options'], 'nosniff');
+      const info = await sharp(response.rawPayload).metadata();
+      assert.deepEqual([info.width, info.height, info.hasAlpha], [width, width / 2, true]);
+      assert.ok(response.rawPayload.length < saved.size_bytes);
+      assert.equal((await request('GET', url, bob)).statusCode, 404);
+      assert.equal((await request('GET', url)).statusCode, 401);
+    }
+    const small = await request('GET', image.content_url.slice('/api/v1'.length) + '?variant=thumbnail', alice);
+    assert.equal(checksum(small.rawPayload), image.checksum);
+    for (const query of ['variant=', 'variant=raw', 'variant=preview&variant=thumbnail', 'variant=thumbnail&width=512'])
+      assert.equal((await request('GET', path + '?' + query, alice)).statusCode, 400);
+    assert.equal((await request('GET', menu.content_url.slice('/api/v1'.length) + '?variant=preview', alice)).statusCode, 400);
+    const original = await request('GET', path, alice);
+    assert.equal(checksum(original.rawPayload), saved.checksum);
+    assert.equal(original.headers.etag, uploaded.headers.etag);
+    assert.deepEqual((await request('GET', `/restaurants/${imageRid}/assets/${saved.id}`, alice)).json(), saved);
+  });
   await t.test('存储服务故障不影响廉价已完成重放，且不创建多余 intent', async t => {
     await app.close();
     const s3Config: Config = { ...config, storageMode: 's3', s3: { region: 'us-east-1', bucket: 'synthetic-test-bucket', endpoint: 'http://127.0.0.1:9', forcePathStyle: true } };

@@ -9,6 +9,7 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { FormatsPlugin } from 'ajv-formats';
 import type { ValidateFunction } from 'ajv';
 import { createApp } from '../src/app.js';
+import { loadPaymentConfig } from '../src/payment-config.js';
 import { registerBilling } from '../src/billing.js';
 import type { BillingCatalog, BillingOverview } from '../src/billing-types.js';
 import { loadConfig, type Config } from '../src/config.js';
@@ -23,7 +24,6 @@ const paths = ['/billing/catalog', '/billing/overview'];
 const tables = 'website_domains,photo_candidates,conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_model_calls,website_jobs,website_versions,website_agents,asset_upload_intents,asset_references,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
 const password = '账单测试-Valid-Password-2026!';
 const noCredits = { status: 'not_configured', enforced: false, available: null, reserved: null, consumed: null };
-const seed = { plan_code: 'unlimited', amount_minor: 3990, interval: 'month', requires_approval: true, duration_status: 'unconfirmed', purchasable: false };
 const seededPlan = (n: number) => `bpv_${String(n).padStart(24, '0')}`;
 const seededPrice = (n: number) => `bpr_${String(n).padStart(24, '0')}`;
 interface Anonymous { email: string; cookie: string; csrf: string }
@@ -168,22 +168,44 @@ async function seedPrice(db: PoolClient): Promise<string> {
   return priceId;
 }
 
-// 主线程统一运行真实 PG 测试；本批不运行本文件，不缺变量 skip，也不使用假数据库。
-test('公开目录无需 me/会话，三套餐六标准价加一私有种子价，金额按 minor unit 原样返回', async () => {
-  const summary = await catalog();
-  assert.deepEqual(summary.plans.map(plan => plan.code), ['maintain', 'build', 'unlimited']);
-  assert.deepEqual(summary.plans.map(plan => plan.prices.map(price => [price.interval, price.amount_minor])),
-    [[['month', 5900], ['year', 41300]], [['month', 9900], ['year', 69300]], [['month', 19900], ['year', 139300]]]);
-  assert.deepEqual(summary.plans.map(plan => plan.ai.monthly_credits), [1000, 10000, null]);
-  assert.deepEqual(summary.plans.map(plan => plan.ai.mode), ['limited', 'limited', 'unlimited']);
-  for (const plan of summary.plans) {
-    assert.equal(plan.status, 'draft'); assert.equal(plan.version, 1); assert.equal(plan.hosted_site_limit, null);
-    assert.equal(plan.ai.tokens_per_credit, 100); assert.equal(plan.ai.allocation_status, 'proposed'); assert.equal(plan.ai.grant_schedule, 'unconfirmed');
-    assert.equal(plan.prices.length, 2); assert.ok(plan.prices.every(price => price.currency === 'USD' && price.status === 'draft'));
+test('PayPal 默认关闭，残缺或模拟配置都不允许收费，不把密钥写进状态', async () => {
+  const complete = { PAYPAL_CLIENT_ID: 'example-id', PAYPAL_CLIENT_SECRET: 'example-secret', PAYPAL_WEBHOOK_ID: 'example-hook', PAYPAL_ENVIRONMENT: 'sandbox' };
+  for (const env of [{}, complete, { ...complete, PAYPAL_ENABLED: 'false' }, { PAYPAL_ENABLED: '1' }]) {
+    assert.deepEqual(loadPaymentConfig(env), { enabled: false, status: 'disabled' });
   }
-  assert.equal((await pool.query('SELECT id FROM billing_price_versions')).rowCount, 7);
-  assert.deepEqual(summary.seed_offer, seed); assert.equal(summary.payment_enabled, false);
-  assert.deepEqual(summary.credit_packs, []); assert.equal(summary.addons_status, 'not_configured');
+  for (const key of Object.keys(complete))
+    assert.deepEqual(loadPaymentConfig({ ...complete, PAYPAL_ENABLED: 'true', [key]: ' ' }), { enabled: false, status: 'missing_configuration' });
+  const payments = loadPaymentConfig({ ...complete, PAYPAL_ENABLED: 'true' });
+  assert.deepEqual(payments, { enabled: false, status: 'pending_integration' });
+  const instance = billingApp(pool, { ...config, payments });
+  try {
+    await instance.ready();
+    const health = await request('GET', '/health/ready', undefined, undefined, {}, instance);
+    assert.equal(health.json().payment_status, 'pending_integration');
+    assert.equal(health.json().payment_enabled, false);
+    assert.doesNotMatch(health.body, /example-secret|example-id|example-hook/);
+    assert.equal((await catalog(instance)).payment_enabled, false);
+  } finally { await instance.close(); }
+});
+
+test('公开目录只展示两档月付和四个独立加购包，价格按美分返回', async () => {
+  const summary = await catalog();
+  assert.equal(summary.schema_version, 'billing-catalog-v2');
+  assert.deepEqual(summary.plans.map(plan => plan.code), ['maintain', 'build']);
+  assert.deepEqual(summary.plans.map(plan => plan.prices.map(price => [price.interval, price.amount_minor])),
+    [[['month', 990]], [['month', 2900]]]);
+  assert.deepEqual(summary.plans.map(plan => plan.ai.monthly_credits), [0, 2000]);
+  for (const plan of summary.plans) {
+    assert.equal(plan.status, 'draft'); assert.equal(plan.version, 2); assert.equal(plan.hosted_site_limit, 1);
+    assert.equal(plan.ai.mode, 'limited'); assert.equal(plan.ai.tokens_per_credit, 100);
+    assert.equal(plan.ai.allocation_status, 'confirmed'); assert.equal(plan.ai.grant_schedule, 'service_month');
+    assert.ok(plan.prices.every(price => price.currency === 'USD' && price.status === 'draft'));
+  }
+  assert.equal((await pool.query('SELECT id FROM billing_price_versions')).rowCount, 9);
+  assert.equal(summary.payment_enabled, false); assert.equal(summary.addons_status, 'draft');
+  assert.deepEqual(summary.credit_packs.map(pack => [pack.credits, pack.amount_minor]), [[500,700],[1000,1400],[2000,2800],[5000,7000]]);
+  assert.ok(summary.credit_packs.every(pack => pack.status === 'draft' && pack.validity_policy === 'never_expires' && pack.validity_days === null));
+  assert.doesNotMatch(JSON.stringify(summary), /seed_offer|unlimited|year|3990|9900|19900/i);
   const response = await request('GET', '/billing/catalog', undefined, undefined, { cookie: `${SESSION_COOKIE}=invalid` });
   assert.equal(response.statusCode, 200); assert.equal(response.headers['cache-control'], 'no-store');
   assert.equal(response.headers['referrer-policy'], 'no-referrer'); assert.equal(response.headers['x-content-type-options'], 'nosniff');
@@ -209,7 +231,7 @@ test('已验证新用户返回 account/subscription null，完整 null 额度且
   assert.equal(summary.schema_version, 'billing-overview-v1'); assert.equal(summary.mode, 'observation');
   assert.equal(summary.payment_enabled, false); assert.equal(summary.account, null); assert.equal(summary.subscription, null);
   assert.equal(summary.seed_eligibility, 'not_granted'); assert.deepEqual(summary.credits, noCredits);
-  assert.equal(summary.addons_status, 'not_configured');
+  assert.equal(summary.addons_status, 'draft');
   assert.match(summary.generated_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
   assert.deepEqual(await Promise.all(names.map(snapshot)), beforeRows);
   const legacy = await request('GET', '/billing/account', operator);
@@ -304,18 +326,18 @@ test('目录选择每个 code 最新未退役版本、保持排序，draft 或�
   const replacement = id('bpv'), retired = id('bpv');
   await withFixture(async db => {
     await db.query(`INSERT INTO billing_plan_versions(id,code,version,name,ai_mode,monthly_credits) VALUES
-      ($1,'build',2,'新版 Build','limited',10000),($2,'build',3,'已退役 Build','limited',10000)`, [replacement, retired]);
+      ($1,'build',3,'新版 Build','limited',10000),($2,'build',4,'已退役 Build','limited',10000)`, [replacement, retired]);
     await db.query("UPDATE billing_plan_versions SET status='retired' WHERE id=$1", [retired]);
-    for (const [interval, amount] of [['month', 9900], ['year', 69300]])
+    for (const [interval, amount] of [['month', 3100], ['year', 21700]])
       await db.query('INSERT INTO billing_price_versions(id,plan_version_id,interval,amount_minor) VALUES($1,$2,$3,$4)', [id('bpr'), replacement, interval, amount]);
     await seedPrice(db);
   }, async instance => {
-    const view = await catalog(instance); assert.deepEqual(view.plans.map(plan => plan.code), ['maintain', 'build', 'unlimited']);
-    assert.equal(view.plans[1]!.id, replacement); assert.equal(view.plans[1]!.version, 2);
-    assert.ok(!JSON.stringify(view).includes(retired)); assert.equal(view.payment_enabled, false); assert.deepEqual(view.seed_offer, seed);
-    assert.ok(view.plans.every(plan => plan.prices.length === 2));
-    assert.equal(view.plans[2]!.status, 'active'); assert.ok(view.plans[2]!.prices.every(price => price.status === 'active'));
-    assert.equal(view.plans[2]!.ai.allocation_status, 'confirmed'); assert.equal(view.plans[2]!.ai.grant_schedule, 'service_month');
+    const view = await catalog(instance); assert.deepEqual(view.plans.map(plan => plan.code), ['maintain', 'build']);
+    assert.equal(view.plans[1]!.prices[0]!.amount_minor, 3100);
+    assert.equal(view.plans[1]!.id, replacement); assert.equal(view.plans[1]!.version, 3);
+    assert.ok(!JSON.stringify(view).includes(retired)); assert.equal(view.payment_enabled, false);
+    assert.ok(view.plans.every(plan => plan.prices.length === 1 && plan.prices[0]!.interval === 'month'));
+    assert.doesNotMatch(JSON.stringify(view), /seed_offer|unlimited|year/i);
   });
 });
 
@@ -329,7 +351,7 @@ test('配置积分包只标记 draft，active 夹具也不产生支付、额度�
       const summary = endpoint === 'catalog' ? await catalog(instance) : await overview(operator, instance);
       assert.equal(summary.addons_status, 'draft'); assert.equal(summary.payment_enabled, false);
       if ('credit_packs' in summary) {
-        assert.deepEqual(summary.credit_packs, [{ id: packId, name: '仅测试积分包', credits: 500, amount_minor: 1000,
+        assert.deepEqual(summary.credit_packs.filter(pack => pack.id === packId), [{ id: packId, name: '仅测试积分包', credits: 500, amount_minor: 1000,
           tokens_per_credit: 100, currency: 'USD', validity_days: null, validity_policy: 'never_expires', status: 'active' }]);
       } else assert.deepEqual(summary.credits, noCredits);
     });
@@ -434,8 +456,8 @@ test('安全整数上界精确序列化，超界由真实 PG 约束拦截，不�
     await db.query('INSERT INTO billing_credit_pack_versions(id,name,credits,amount_minor) VALUES($1,$2,$3,$3)',
       [packId, '安全上界夹具', '9007199254740991']);
   }, async instance => {
-    const view = await catalog(instance); assert.equal(view.credit_packs[0]!.credits, Number.MAX_SAFE_INTEGER);
-    assert.equal(view.credit_packs[0]!.amount_minor, Number.MAX_SAFE_INTEGER); assert.equal(view.payment_enabled, false);
+    const view = await catalog(instance); assert.equal(view.credit_packs.find(pack => pack.id === packId)!.credits, Number.MAX_SAFE_INTEGER);
+    assert.equal(view.credit_packs.find(pack => pack.id === packId)!.amount_minor, Number.MAX_SAFE_INTEGER); assert.equal(view.payment_enabled, false);
   });
 });
 
@@ -453,7 +475,7 @@ test('OpenAPI 完整对应共享类型，禁止额外字段、假余额和 payme
   const operator = await actor(), summary = await catalog(), view = await overview(operator);
   assert.equal(validateCatalog({ ...summary, seed_eligibility: 'approved' }), false);
   assert.equal(validateCatalog({ ...summary, payment_enabled: true }), false);
-  assert.equal(validateCatalog({ ...summary, seed_offer: { ...seed, price_id: seededPrice(7) } }), false);
+  assert.equal(validateCatalog({ ...summary, seed_offer: { price_id: seededPrice(7) } }), false);
   assert.equal(validateOverview({ ...view, credits: { ...noCredits, available: 0 } }), false);
   assert.equal(validateOverview({ ...view, account: { id: 'fixture', status: 'active', owner_user_id: operator.id } }), false);
   assert.equal(validateOverview({ ...view, subscription: { status: 'active' } }), false);

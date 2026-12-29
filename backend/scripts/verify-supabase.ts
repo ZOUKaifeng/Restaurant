@@ -13,7 +13,7 @@ export const API_ROLES = ['anon', 'authenticated', 'service_role'] as const;
 export const MIGRATION_VERSIONS = [
   '001_merchant_core', '002_assets', '003_asset_upload_intents', '004_websites',
   '005_menu_vision', '006_website_react', '007_website_usage', '008_reservations',
-  '009_analytics', '010_ai_metering', '011_billing_catalog', '012_website_content', '013_calendar_test_credits', '014_calendar_credit_guards', '015_hosted_sites', '016_conversation_agent', '017_conversation_menu_sources', '018_conversation_menu_source_guard', '019_conversation_reply_preview', '020_reservation_owner_notifications', '021_reservation_internal_notes', '022_reservation_note_revision', '023_photo_candidates', '024_photo_guards', '025_photo_integrity', '029_website_domains',
+  '009_analytics', '010_ai_metering', '011_billing_catalog', '012_website_content', '013_calendar_test_credits', '014_calendar_credit_guards', '015_hosted_sites', '016_conversation_agent', '017_conversation_menu_sources', '018_conversation_menu_source_guard', '019_conversation_reply_preview', '020_reservation_owner_notifications', '021_reservation_internal_notes', '022_reservation_note_revision', '023_photo_candidates', '024_photo_guards', '025_photo_integrity', '026_website_languages', '027_illustrations', '028_website_display', '029_website_domains', '030_monthly_plans', '031_platform_admin',
 ] as const;
 export const BACKEND_DIRECTORY = fileURLToPath(new URL(
   existsSync(new URL('../migrations/', import.meta.url)) ? '../' : '../../', import.meta.url,
@@ -266,7 +266,7 @@ export async function verifyDatabaseState(client: pg.Client, migrations: Migrati
   const applied = await client.query('SELECT version,checksum FROM public.schema_migrations ORDER BY version');
   requireCheck(applied.rowCount === migrations.length && applied.rows.every((row, index) =>
     row.version === migrations[index].version && row.checksum === migrations[index].checksum), 'MIGRATION_CHECKSUM_MISMATCH');
-  const seedRows: Record<string, number> = { schema_migrations: migrations.length, billing_plan_versions: 3, billing_price_versions: 7 };
+  const seedRows: Record<string, number> = { schema_migrations: migrations.length, billing_plan_versions: 5, billing_price_versions: 9, billing_credit_pack_versions: 4 };
   for (const name of expectedTables) {
     const result = await client.query(`SELECT pg_catalog.count(*)::text AS count FROM public.${quoteIdentifier(name)}`);
     requireCheck(result.rows[0].count === String(seedRows[name] ?? 0), 'OCCUPIED_PROJECT_BUSINESS_OR_CATALOG_ROWS');
@@ -327,7 +327,7 @@ export async function verifySupabase(appUrl: string, ownerUrl: string, caFile: s
     await verifySessionLocks(appUrl, caFile);
     return {
       status: 'verified', projectRef: PROJECT_REF, host: SESSION_HOST, database: 'postgres', postgres: '17.12',
-      migrations: migrations.length, checksums: 'exact', ...state, catalogRows: { plans: 3, prices: 7 },
+      migrations: migrations.length, checksums: 'exact', ...state, catalogRows: { plans: 5, prices: 9, creditPacks: 4 },
       roles: 'least-privilege', apiObjectPrivileges: false, quotaExecute: false, sessionLocks: true,
       tls: { client: 'verify-full', explicitCa: true, appDatabaseHop: appTls, ownerDatabaseHop: ownerTls }, manual: MANUAL_PENDING,
     };

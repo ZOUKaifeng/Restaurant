@@ -18,24 +18,29 @@ const messages: Record<string,string> = {
 export default function WebsiteDomainPanel({ restaurantId, active }: {restaurantId:string;active:boolean}) {
   const [state,setState] = useState<State|null>(null), [hostname,setHostname] = useState('');
   const [error,setError] = useState(''), [notice,setNotice] = useState(''), [busy,setBusy] = useState(false);
-  const [confirm,setConfirm] = useState(false), [reload,setReload] = useState(0);
+  const [confirm,setConfirm] = useState(false), [reload,setReload] = useState(0), [open,setOpen] = useState(false);
   const flight = useRef<AbortController|null>(null);
   const mutation = useRef(0);
   const path = `/restaurants/${restaurantId}/website-domain`;
   useEffect(() => {
-    if (!active) return;
+    if (!active || !open) return;
     const controller = new AbortController();
+    let reading = false;
     async function read() {
+      if (reading || flight.current) return;
+      reading = true;
       const epoch = mutation.current;
       try {
         const {data} = await merchantRequest<State>(path, {signal:controller.signal,session:true});
         if (!controller.signal.aborted && epoch === mutation.current && !flight.current) { setState(data); setError(''); }
       } catch { if (!controller.signal.aborted) setError('Could not load domain settings. Reload to try again.'); }
+      finally { reading = false; }
     }
     void read();
     const timer = window.setInterval(() => { if (!flight.current) void read(); }, 30000);
-    return () => { controller.abort(); window.clearInterval(timer); flight.current?.abort(); flight.current=null; };
-  }, [path,active,reload]);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [path,active,open,reload]);
+  useEffect(() => () => { flight.current?.abort(); flight.current=null; }, [restaurantId,active]);
   useEffect(() => { setState(null);setHostname('');setConfirm(false);setBusy(false);setNotice(''); }, [restaurantId,active]);
   async function action(kind:'bind'|'check'|'disconnect') {
     if (!active || flight.current || !state?.available) return;
@@ -51,7 +56,7 @@ export default function WebsiteDomainPanel({ restaurantId, active }: {restaurant
   }
   const d=state?.domain;
   async function copy(value:string) {try{await navigator.clipboard.writeText(value);setNotice('Copied.');}catch{setNotice('Select and copy the value manually.');}}
-  return <details className="website-domain"><summary>Custom domain</summary>
+  return <details className="website-domain" onToggle={event => setOpen(event.currentTarget.open)}><summary>Custom domain</summary>
     {error&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}
     <button type="button" disabled={busy||!active} onClick={()=>setReload(n=>n+1)}>Reload status</button>
     {!state&&!error&&<p>Loading domain settings…</p>}

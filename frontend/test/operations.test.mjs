@@ -1355,7 +1355,7 @@ function restaurant(overrides = {}) {
     primary_locale: 'en', reservation_enabled: false, revision: 7, created_at: NOW, updated_at: NOW,
     description: null, cuisine_label: null, country_code: null, region: null, city: null,
     address_line1: null, address_line2: null, postal_code: null, contact_email: null, phone: null,
-    timezone: null, currency_code: null, readiness: { ready_for_publication: false, missing_fields: ['timezone'] },
+    timezone: null, currency_code: null, readiness: { profile_complete: false, missing_fields: ['timezone'] },
     ...overrides,
   };
 }

@@ -26,6 +26,15 @@ test('Google 图片请求使用固定模型、一次请求、来源与真实 usa
     await assert.rejects(googlePhotoProvider(settings,'Again',input),{code:'PHOTO_RESULT_UNKNOWN'});assert.equal(calls,3);
     mocked.mock.mockImplementation(async()=>Response.json({candidates:[{content:{parts:[{text:'No image'}]}}]}));
     await assert.rejects(googlePhotoProvider(settings,'Again',input),{code:'PHOTO_OUTPUT_INVALID'});
+    await assert.rejects(googlePhotoProvider(settings,'Edit',[]),{code:'PHOTO_INPUT_INVALID'});
+    await assert.rejects(googlePhotoProvider(settings,'Draw',input,'illustration'),{code:'PHOTO_INPUT_INVALID'});
+    mocked.mock.mockImplementation(async(_url,init)=>{
+      const parts=JSON.parse(String(init!.body)).contents[0].parts;
+      assert.equal(parts.length,1);
+      assert.match(parts[0].text,/non-photorealistic.*Draw/);
+      return Response.json({candidates:[{content:{parts:[{inlineData:{mimeType:'image/png',data:Buffer.from('illustration').toString('base64')}}]}}]});
+    });
+    assert.equal((await googlePhotoProvider(settings,'Draw',[],'illustration')).bytes.toString(),'illustration');
     process.env.GOOGLE_SERVICE_ACCOUNT_JSON=JSON.stringify({type:'service_account',client_email:'fixture',private_key:'fixture',token_uri:'https://untrusted.test/token'});
     await assert.rejects(googlePhotoProvider(settings,'Again',input),{code:'PHOTO_AUTH_UNAVAILABLE'});
   } finally { if(previous===undefined) delete process.env.GOOGLE_SERVICE_ACCOUNT_JSON;else process.env.GOOGLE_SERVICE_ACCOUNT_JSON=previous; }

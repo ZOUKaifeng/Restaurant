@@ -8,6 +8,7 @@ COPY src/ ./src/
 COPY scripts/ ./scripts/
 COPY contracts/ ./contracts/
 COPY migrations/ ./migrations/
+COPY skills/ ./skills/
 RUN npm run build && npm prune --omit=dev
 
 FROM node:22.22.2-bookworm-slim AS runtime
@@ -19,6 +20,7 @@ COPY --from=build --chown=node:node /app/node_modules/ ./node_modules/
 COPY --from=build --chown=node:node /app/dist/ ./dist/
 COPY --from=build --chown=node:node /app/contracts/ ./contracts/
 COPY --from=build --chown=node:node /app/migrations/ ./migrations/
+COPY --from=build --chown=node:node /app/skills/ ./skills/
 
 USER node
 EXPOSE 4000

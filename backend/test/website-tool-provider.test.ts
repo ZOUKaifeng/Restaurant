@@ -47,7 +47,7 @@ test('原生函数工具接口：响应只返回调用和真实用量，不包�
     const sent = JSON.parse(request.body as string);
     assert.equal(sent.model, 'deepseek-flash'); assert.equal(sent.thinking.type, 'disabled');
     assert.equal(sent.stream, false); assert.equal(Object.hasOwn(sent, 'stream_options'), false);
-    assert.equal(sent.response_format, undefined); assert.equal(sent.tools.length, 5); assert.equal(sent.max_tokens, 1000);
+    assert.equal(sent.response_format, undefined); assert.equal(sent.tools.length, 6); assert.equal(sent.max_tokens, 1000);
     assert.ok(!JSON.stringify(sent).includes('fixture-not-a-real-key'));
     assert.equal(request.redirect, 'error');
     return new Response(JSON.stringify({ choices: [{ finish_reason: 'tool_calls', message: { reasoning_content: 'hidden internal trace', content: 'Not returned', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_context', arguments: '{}' } }] } }], usage }), { status: 200 });

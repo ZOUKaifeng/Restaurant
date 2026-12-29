@@ -107,7 +107,7 @@ export function registerWebsiteDomains(app: FastifyInstance, pool: Pool, config:
       if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 || typeof body[key] !== 'string') throw new ApiError(422);
       const hostname = action === 'bind' ? normalizeDomain(body.hostname) : '';
       if (hostname && (hostname === config.domains.platformDomain || hostname.endsWith(`.${config.domains.platformDomain}`)
-        || [new URL(config.appOrigin).hostname, new URL(config.website!.publicOrigin).hostname].includes(hostname))) throw new ApiError(422, 'DOMAIN_RESERVED');
+        || [new URL(config.appOrigin).hostname, new URL(config.website!.publicOrigin).hostname, config.adminOrigin && new URL(config.adminOrigin).hostname].includes(hostname))) throw new ApiError(422, 'DOMAIN_RESERVED');
       return withDomainLock(pool, rid, async db => {
         await db.query('BEGIN');
         try {

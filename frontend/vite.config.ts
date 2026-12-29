@@ -17,6 +17,7 @@ const localHostOnly: Plugin = {
         response.end('本地开发仅允许 localhost 或 127.0.0.1。');
         return;
       }
+      if (request.url === '/admin' || request.url === '/admin/') request.url = '/admin.html';
       next();
     });
   },
@@ -54,6 +55,6 @@ export default defineConfig(({ command, mode }) => {
         },
       },
     },
-    build: { outDir: 'dist' },
+    build: { outDir: 'dist', rollupOptions: { input: { index: resolve(root, 'index.html'), admin: resolve(root, 'admin.html') } } },
   };
 });

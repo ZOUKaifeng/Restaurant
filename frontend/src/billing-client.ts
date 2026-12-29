@@ -38,21 +38,19 @@ function nullableTime(value: unknown): string | null { return value === null ? n
 function price(value: unknown): BillingPrice {
   const row = object(value, ['id', 'interval', 'amount_minor', 'currency', 'status']);
   if (row.currency !== 'USD') invalid();
-  return { id: identifier(row.id, 'bpr'), interval: choice(row.interval, ['month', 'year']), amount_minor: integer(row.amount_minor), currency: 'USD', status: choice(row.status, statuses) };
+  return { id: identifier(row.id, 'bpr'), interval: choice(row.interval, ['month']), amount_minor: integer(row.amount_minor), currency: 'USD', status: choice(row.status, statuses) };
 }
 function plan(value: unknown): BillingPlan {
   const row = object(value, ['id', 'code', 'name', 'version', 'status', 'ai', 'hosted_site_limit', 'prices']);
-  const code = choice(row.code, codes);
+  const code = choice(row.code, ['maintain', 'build']);
   const ai = object(row.ai, ['mode', 'monthly_credits', 'tokens_per_credit', 'allocation_status', 'grant_schedule']);
-  const mode = choice(ai.mode, ['limited', 'unlimited']);
-  const monthlyCredits = ai.monthly_credits === null ? null : integer(ai.monthly_credits);
+  const mode = choice(ai.mode, ['limited']);
+  const monthlyCredits = integer(ai.monthly_credits, code === 'maintain' ? 0 : 1);
   const allocationStatus = choice(ai.allocation_status, ['proposed', 'confirmed']);
   const grantSchedule = choice(ai.grant_schedule, ['unconfirmed', 'service_month']);
-  if ((code === 'unlimited') !== (mode === 'unlimited') || (mode === 'unlimited') !== (monthlyCredits === null)
-    || (allocationStatus === 'proposed' && grantSchedule !== 'unconfirmed')) invalid();
-  if (!Array.isArray(row.prices) || row.prices.length > 2) invalid();
+  if (allocationStatus === 'proposed' && grantSchedule !== 'unconfirmed') invalid();
+  if (!Array.isArray(row.prices) || row.prices.length > 1) invalid();
   const prices = row.prices.map(price);
-  if (new Set(prices.map(item => item.interval)).size !== prices.length || new Set(prices.map(item => item.id)).size !== prices.length) invalid();
   return { id: identifier(row.id, 'bpv'), code, name: label(row.name), version: integer(row.version, 1), status: choice(row.status, statuses),
     ai: { mode, monthly_credits: monthlyCredits, tokens_per_credit: integer(ai.tokens_per_credit, 1), allocation_status: allocationStatus, grant_schedule: grantSchedule },
     hosted_site_limit: row.hosted_site_limit === null ? null : integer(row.hosted_site_limit), prices };
@@ -67,10 +65,10 @@ function creditPack(value: unknown): BillingCreditPack {
     tokens_per_credit: integer(row.tokens_per_credit, 1), validity_policy: validityPolicy, validity_days: validityDays, status: choice(row.status, statuses) };
 }
 export function validateCatalog(value: unknown): BillingCatalog {
-  const row = object(value, ['schema_version', 'billing_model', 'currency', 'payment_enabled', 'plans', 'credit_packs', 'addons_status', 'seed_offer']);
-  if (row.schema_version !== 'billing-catalog-v1' || row.billing_model !== 'subscription_with_credit_addons'
+  const row = object(value, ['schema_version', 'billing_model', 'currency', 'payment_enabled', 'plans', 'credit_packs', 'addons_status']);
+  if (row.schema_version !== 'billing-catalog-v2' || row.billing_model !== 'subscription_with_credit_addons'
     || row.currency !== 'USD' || row.payment_enabled !== false
-    || !Array.isArray(row.credit_packs) || !Array.isArray(row.plans) || row.plans.length > 3) invalid();
+    || !Array.isArray(row.credit_packs) || !Array.isArray(row.plans) || row.plans.length > 2) invalid();
   const packs = row.credit_packs.map(creditPack);
   const addonsStatus = choice(row.addons_status, ['not_configured', 'draft']);
   if (new Set(packs.map(item => item.id)).size !== packs.length || addonsStatus !== (packs.length ? 'draft' : 'not_configured')) invalid();
@@ -78,12 +76,8 @@ export function validateCatalog(value: unknown): BillingCatalog {
   const priceIds = plans.flatMap(item => item.prices.map(item => item.id));
   if (new Set(plans.map(item => item.code)).size !== plans.length || new Set(plans.map(item => item.id)).size !== plans.length
     || new Set(priceIds).size !== priceIds.length) invalid();
-  const seed = object(row.seed_offer, ['plan_code', 'amount_minor', 'interval', 'requires_approval', 'duration_status', 'purchasable']);
-  if (seed.plan_code !== 'unlimited' || seed.amount_minor !== 3990 || seed.interval !== 'month'
-    || seed.requires_approval !== true || seed.duration_status !== 'unconfirmed' || seed.purchasable !== false) invalid();
-  return { schema_version: 'billing-catalog-v1', billing_model: 'subscription_with_credit_addons', currency: 'USD', payment_enabled: false,
-    plans, credit_packs: packs, addons_status: addonsStatus,
-    seed_offer: { plan_code: 'unlimited', amount_minor: seed.amount_minor, interval: 'month', requires_approval: true, duration_status: 'unconfirmed', purchasable: false } };
+  return { schema_version: 'billing-catalog-v2', billing_model: 'subscription_with_credit_addons', currency: 'USD', payment_enabled: false,
+    plans, credit_packs: packs, addons_status: addonsStatus };
 }
 function subscription(value: unknown, catalog?: BillingCatalog): BillingSubscriptionView {
   const row = object(value, ['id', 'plan_id', 'plan_code', 'plan_name', 'price_id', 'interval', 'amount_minor', 'currency', 'status', 'period_start', 'period_end', 'paid_through', 'cancel_requested_at', 'revision']);
@@ -169,14 +163,22 @@ export function billingErrorMessage(error: unknown): string {
   }
   return 'Unable to load billing. Please try again later.';
 }
-export function formatBillingAmount(amountMinor: number, currency: 'USD' = 'USD', kind: 'charge' | 'equivalent' = 'charge'): string {
-  if (kind === 'equivalent') {
-    // 仅年价的月均比较允许小数 minor units；真实报价仍必须是安全整数。
-    if (!Number.isFinite(amountMinor) || amountMinor < 0 || amountMinor > Number.MAX_SAFE_INTEGER) invalid();
-  } else integer(amountMinor);
-  return new Intl.NumberFormat('en-US', { style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amountMinor / 100);
+export function formatBillingAmount(amountMinor: number, currency: 'USD' = 'USD'): string {
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(integer(amountMinor) / 100);
 }
-export function savesFiveMonths(plan: BillingPlan): boolean {
-  const month = plan.prices.find(item => item.interval === 'month'), year = plan.prices.find(item => item.interval === 'year');
-  return !!month && !!year && month.amount_minor > 0 && BigInt(year.amount_minor) === BigInt(month.amount_minor) * 7n;
+
+// Compare only matching allocations in cents. Never infer savings from a missing or expired price.
+export function monthlySaving(catalog: BillingCatalog): number | null {
+  const maintain = catalog.plans.find(plan => plan.code === 'maintain');
+  const build = catalog.plans.find(plan => plan.code === 'build');
+  if (!maintain || !build || maintain.ai.monthly_credits !== 0 || build.hosted_site_limit === null ||
+      build.hosted_site_limit !== maintain.hosted_site_limit ||
+      [maintain, build].some(plan => plan.status === 'retired' || plan.ai.allocation_status !== 'confirmed' ||
+        plan.ai.grant_schedule !== 'service_month' || !plan.prices[0] || plan.prices[0].status === 'retired')) return null;
+  const packs = catalog.credit_packs.filter(pack => pack.status !== 'retired' && pack.credits === build.ai.monthly_credits
+    && pack.tokens_per_credit === build.ai.tokens_per_credit);
+  if (packs.length !== 1) return null;
+  const total = maintain.prices[0].amount_minor + packs[0].amount_minor;
+  const saving = total - build.prices[0].amount_minor;
+  return Number.isSafeInteger(total) && saving > 0 ? saving : null;
 }

@@ -21,7 +21,7 @@ const original010Checksum = '73461c93420bf4cc1af48013b647c27a6ad226fdf396be9a283
 const seedPlans = ['bpv_000000000000000000000001', 'bpv_000000000000000000000002', 'bpv_000000000000000000000003'];
 const seedPrices = Array.from({ length: 7 }, (_, index) => `bpr_${String(index + 1).padStart(24, '0')}`);
 let pool: Pool, owner: Pool, ready = false, version = 100;
-let initialPlans: unknown[], initialPrices: unknown[];
+let initialPlans: unknown[], initialPrices: unknown[], initialPacks: unknown[];
 
 import { createTestDatabasePools, readTestDatabaseScope } from './database-scope.js';
 
@@ -36,6 +36,7 @@ before(async () => {
   await owner.query(`TRUNCATE ${businessTables}`);
   initialPlans = (await pool.query('SELECT * FROM billing_plan_versions ORDER BY id')).rows;
   initialPrices = (await pool.query('SELECT * FROM billing_price_versions ORDER BY id')).rows;
+  initialPacks = (await pool.query('SELECT * FROM billing_credit_pack_versions ORDER BY id')).rows;
   ready = true;
 });
 beforeEach(async () => { if (ready) await owner.query(`TRUNCATE ${businessTables}`); });
@@ -44,7 +45,7 @@ after(async () => {
     if (ready) {
       assert.deepEqual((await pool.query('SELECT * FROM billing_plan_versions ORDER BY id')).rows, initialPlans);
       assert.deepEqual((await pool.query('SELECT * FROM billing_price_versions ORDER BY id')).rows, initialPrices);
-      assert.equal((await pool.query('SELECT count(*)::int AS n FROM billing_credit_pack_versions')).rows[0].n, 0);
+      assert.deepEqual((await pool.query('SELECT * FROM billing_credit_pack_versions ORDER BY id')).rows, initialPacks);
       await owner.query(`TRUNCATE ${businessTables}`);
     }
   } finally {
@@ -105,7 +106,7 @@ async function activeSeed(db: PoolClient, duration: 'cycles' | 'lifetime' = 'cyc
   return { planId, standardId, priceId };
 }
 
-test('011 精确五表列名、固定三套餐七草稿价及空业务表，无自动赠送', async () => {
+test('030 退役原草案、保留历史版本，新建两个月价和四个积分包，无自动赠送', async () => {
   for (const table of catalogTables) {
     const actual = (await owner.query(`SELECT column_name FROM information_schema.columns
       WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position`, [table])).rows.map(row => row.column_name);
@@ -113,39 +114,49 @@ test('011 精确五表列名、固定三套餐七草稿价及空业务表，无�
   }
   const plans = (await pool.query(`SELECT id,code,name,version,status,ai_mode,monthly_credits,tokens_per_credit,
     allocation_status,grant_schedule,hosted_site_limit FROM billing_plan_versions ORDER BY id`)).rows;
-  assert.equal(plans.length, 3);
-  assert.deepEqual(plans.map(row => [row.id, row.code, row.name, row.ai_mode, row.monthly_credits]), [
+  assert.equal(plans.length, 5);
+  assert.deepEqual(plans.slice(3).map(row => [row.code, row.version, row.monthly_credits, row.hosted_site_limit, row.status]), [
+    ['maintain', 2, '0', 1, 'draft'], ['build', 2, '2000', 1, 'draft'],
+  ]);
+  assert.deepEqual((await pool.query('SELECT credits,amount_minor,validity_policy,status FROM billing_credit_pack_versions ORDER BY id')).rows,
+    [[500,700],[1000,1400],[2000,2800],[5000,7000]].map(([credits, price]) => ({
+      credits: String(credits), amount_minor: String(price), validity_policy: 'never_expires', status: 'draft',
+    })));
+  assert.deepEqual(plans.slice(0, 3).map(row => [row.id, row.code, row.name, row.ai_mode, row.monthly_credits]), [
     [seedPlans[0], 'maintain', 'Maintain', 'limited', '1000'],
     [seedPlans[1], 'build', 'Build', 'limited', '10000'],
     [seedPlans[2], 'unlimited', 'Unlimited', 'unlimited', null],
   ]);
-  for (const row of plans) {
-    assert.match(row.id, /^bpv_[A-Za-z0-9_-]{24}$/); assert.equal(row.version, 1); assert.equal(row.status, 'draft');
+  for (const row of plans.slice(0, 3)) {
+    assert.match(row.id, /^bpv_[A-Za-z0-9_-]{24}$/); assert.equal(row.version, 1); assert.equal(row.status, 'retired');
     assert.equal(row.tokens_per_credit, 100); assert.equal(row.allocation_status, 'proposed');
     assert.equal(row.grant_schedule, 'unconfirmed'); assert.equal(row.hosted_site_limit, null);
   }
   const prices = (await pool.query(`SELECT p.id,v.code,p.interval,p.amount_minor,p.currency,p.offer_type,p.status,
     p.tax_policy,p.seed_duration_policy,p.seed_cycles,p.seed_terms FROM billing_price_versions p
     JOIN billing_plan_versions v ON v.id=p.plan_version_id ORDER BY p.id`)).rows;
-  assert.equal(prices.length, 7); assert.deepEqual(prices.map(row => row.id), seedPrices);
-  assert.deepEqual(prices.map(row => [row.code, row.interval, row.offer_type, row.amount_minor]), [
+  assert.equal(prices.length, 9);
+  assert.deepEqual(prices.slice(7).map(row => [row.code, row.interval, row.amount_minor, row.status]),
+    [['maintain', 'month', '990', 'draft'], ['build', 'month', '2900', 'draft']]);
+  assert.deepEqual(prices.slice(0, 7).map(row => row.id), seedPrices);
+  assert.deepEqual(prices.slice(0, 7).map(row => [row.code, row.interval, row.offer_type, row.amount_minor]), [
     ['maintain', 'month', 'standard', '5900'], ['maintain', 'year', 'standard', '41300'],
     ['build', 'month', 'standard', '9900'], ['build', 'year', 'standard', '69300'],
     ['unlimited', 'month', 'standard', '19900'], ['unlimited', 'year', 'standard', '139300'],
     ['unlimited', 'month', 'seed', '3990'],
   ]);
-  for (const row of prices) {
-    assert.match(row.id, /^bpr_[A-Za-z0-9_-]{24}$/); assert.equal(row.currency, 'USD'); assert.equal(row.status, 'draft');
+  for (const row of prices.slice(0, 7)) {
+    assert.match(row.id, /^bpr_[A-Za-z0-9_-]{24}$/); assert.equal(row.currency, 'USD'); assert.equal(row.status, 'retired');
     assert.equal(row.tax_policy, 'unconfirmed'); assert.equal(row.seed_duration_policy, 'unconfirmed');
     assert.equal(row.seed_cycles, null); assert.equal(row.seed_terms, null);
   }
-  for (const table of ['billing_credit_pack_versions', 'billing_offer_grants', 'billing_subscriptions', 'billing_accounts', 'ai_quota_periods', 'ai_quota_ledger']) {
+  for (const table of ['billing_offer_grants', 'billing_subscriptions', 'billing_accounts', 'ai_quota_periods', 'ai_quota_ledger']) {
     assert.equal((await pool.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n, 0);
   }
 });
 
 test('010 原始 checksum 未改；011 完整清单迁移幂等，不重种目录', async () => {
-  for (const [name, expected] of [['010_ai_metering', original010Checksum], ['011_billing_catalog', undefined]] as const) {
+  for (const [name, expected] of [['010_ai_metering', original010Checksum], ['011_billing_catalog', undefined], ['030_monthly_plans', undefined]] as const) {
     const sql = await readFile(new URL(`../migrations/${name}.sql`, import.meta.url), 'utf8');
     const checksum = createHash('sha256').update(sql).digest('hex');
     if (expected) assert.equal(checksum, expected, '010 历史迁移必须保持原始字节');
@@ -162,7 +173,7 @@ test('套餐 NULL 模式、积分比例、安全整数与唯一版本均由真�
   await rollback(async db => {
     for (const overrides of [
       { ai_mode: 'limited', monthly_credits: null }, { ai_mode: 'unlimited', monthly_credits: 1000 },
-      { ai_mode: 'limited', monthly_credits: 0 }, { ai_mode: 'limited', monthly_credits: -1 },
+      { code: 'build', ai_mode: 'limited', monthly_credits: 0 }, { ai_mode: 'limited', monthly_credits: 0 }, { ai_mode: 'limited', monthly_credits: -1 },
       { ai_mode: 'limited', monthly_credits: '9007199254740992' }, { tokens_per_credit: 99 },
       { hosted_site_limit: -1 }, { allocation_status: 'unknown' }, { grant_schedule: 'yearly' },
       { code: 'other' }, { version: 0 }, { id: 'bpv_short' }, { name: ' ' },
@@ -177,8 +188,8 @@ test('套餐 NULL 模式、积分比例、安全整数与唯一版本均由真�
 
 test('全部激活门槛：未知限额/积分/年发/税/种子期限都不能激活，完整新版本可以', async () => {
   await rollback(async db => {
-    for (const planId of seedPlans) await rejected(db, () => db.query("UPDATE billing_plan_versions SET status='active' WHERE id=$1", [planId]));
-    for (const priceId of seedPrices) await rejected(db, () => db.query("UPDATE billing_price_versions SET status='active' WHERE id=$1", [priceId]));
+    for (const planId of [...seedPlans,'bpv_000000000000000000000004','bpv_000000000000000000000005']) await rejected(db, () => db.query("UPDATE billing_plan_versions SET status='active' WHERE id=$1", [planId]));
+    for (const priceId of [...seedPrices,'bpr_000000000000000000000008','bpr_000000000000000000000009']) await rejected(db, () => db.query("UPDATE billing_price_versions SET status='active' WHERE id=$1", [priceId]));
     for (const overrides of [{ hosted_site_limit: null }, { allocation_status: 'proposed' }, { grant_schedule: 'unconfirmed' }]) {
       const planId = await plan(db, overrides);
       await price(db, planId);

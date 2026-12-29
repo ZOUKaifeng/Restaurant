@@ -2,7 +2,7 @@ FROM node:22.22.2-bookworm-slim AS build
 WORKDIR /workspace/frontend
 
 COPY frontend/package.json frontend/package-lock.json ./
-COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts ./
+COPY frontend/index.html frontend/admin.html frontend/tsconfig.json frontend/vite.config.ts ./
 COPY frontend/src/ ./src/
 COPY frontend/public/ ./public/
 COPY backend/src/billing-types.ts backend/src/ai-usage-types.ts /workspace/backend/src/

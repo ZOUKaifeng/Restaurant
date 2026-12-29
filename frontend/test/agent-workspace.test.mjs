@@ -100,7 +100,7 @@ function json(value, status = 200, headers = {}) { return new Response(status ==
 function restaurant(overrides = {}) {
   return { id: RID, name: 'Cedar', description: null, cuisine_label: null, country_code: null, region: null, city: null, address_line1: null, address_line2: null,
     postal_code: null, contact_email: null, phone: null, timezone: 'UTC', currency_code: null, primary_locale: 'en', slug: 'cedar', revision: 7, role: 'owner', status: 'draft',
-    reservation_enabled: false, created_at: DATE, updated_at: DATE, readiness: { ready_for_publication: false, missing_fields: [] }, ...overrides };
+    reservation_enabled: false, created_at: DATE, updated_at: DATE, readiness: { profile_complete: false, missing_fields: [] }, ...overrides };
 }
 function asset(overrides = {}) {
   return { id: ASSET, restaurant_id: RID, kind: 'restaurant_photo', origin: 'upload', original_filename: 'room.jpg', mime_type: 'image/jpeg', size_bytes: 3,
@@ -436,11 +436,11 @@ test('未找到关联菜单任务不从入队回执推断进度；其它后台�
   responses(() => current, () => state); const h = workspace(); await h.settle();
   assert.deepEqual(turnProgress(h), []); assert.deepEqual(replies(h), []);
   assert.match(h.text(), /Background tools are working/);
-  assert.match(h.text(), new RegExp(`Menu recognition · running · ${unrelatedId}`));
+  assert.match(h.text(), /Menu recognition · running/); assert.ok(!h.text().includes(unrelatedId));
   current = snapshot({ assets, jobs: [unrelated, menuJob('running')] });
   assert.equal(runTimers(2000), 1); await h.settle(); assert.deepEqual(turnProgress(h), ['Reading menu…']);
   const [background] = h.elements(n => n.type === 'details' && content(n).startsWith('Background tools are working'));
-  assert.match(content(background), new RegExp(unrelatedId)); assert.doesNotMatch(content(background), new RegExp(JID));
+  assert.match(content(background), /Menu recognition · running/); assert.deepEqual(h.elements(n=>n.key===unrelatedId).map(n=>n.type), ["p"]); assert.doesNotMatch(content(background), new RegExp(JID));
   state = conversation([turn({ asset_ids: [ASSET], status: 'running', actions: [action({ tool_name: 'read_workspace', result: null })] })]);
   assert.equal(runTimers(2000), 1); await h.settle(); assert.deepEqual(turnProgress(h), []);
   assert.match(h.text(), /Working · 1/); assert.equal(writes().length, 0);
@@ -482,7 +482,7 @@ test('截图建站同轮等待：入队只显示进度，真实候选出现后�
   assert.doesNotMatch(h.text(), /Starting website generation · succeeded|Working ·/);
   assert.match(h.text(), /Starting website generation · running/);
   const [background] = h.elements(n => n.type === 'details' && content(n).startsWith('Background tools are working'));
-  assert.match(content(background), new RegExp(unrelated.id)); assert.doesNotMatch(content(background), new RegExp(WJID));
+  assert.match(content(background), /Website generation · running/); assert.ok(!content(background).includes(unrelated.id)); assert.doesNotMatch(content(background), new RegExp(WJID));
   assert.deepEqual(h.child('WebsitePanel').props.managedState.jobs.map(job => job.id), [unrelated.id]);
   current.website.jobs = [websiteJob('succeeded')]; current.website.versions = [candidate, old];
   await poll(); assert.deepEqual(turnProgress(h), ['Preparing reply…']); assert.deepEqual(replies(h), []);
@@ -1095,8 +1095,332 @@ test('旧官网修复入口填入实际基版并保留已有消息，不自动�
   textarea().props.onChange({ target: { value: 'Keep my colors.' } }); h.commit();
   h.child('WebsitePanel').props.onRepairBindings(WVID); h.commit();
   assert.match(textarea().props.value, /^Keep my colors\./);
-  assert.ok(textarea().props.value.includes(WVID));
-  assert.match(textarea().props.value, /base_version_id/);
+  assert.ok(!textarea().props.value.includes(WVID));
+  assert.match(h.text(), /Enable content editing/);
   assert.match(textarea().props.value, /do not publish/);
   assert.equal(writes().length, 0);
+});
+
+test('原创插画只显示一张预览，直到点击保存才写入素材库', async () => {
+  const restaurantId = 'rst_' + 'r'.repeat(24), candidateId = 'phc_' + 'p'.repeat(24);
+  const path = `/api/v1/restaurants/${restaurantId}/photo-candidates/${candidateId}`;
+  const photo = { id: candidateId, restaurant_id: restaurantId, status: 'ready', prompt: 'Screen print',
+    source_asset_id: null, original_url: null, parent_candidate_id: null, saved_asset_id: null,
+    error_code: null, expires_at: DATE, preview_url: path + '/content' };
+  let saves = 0;
+  responder = url => {
+    if (url === path) return json(photo);
+    assert.equal(url, path + '/save');
+    return json({...photo, status: 'saved', saved_asset_id: 'ast_' + 'i'.repeat(24)});
+  };
+  const h = hooks('PhotoCandidateCard.tsx', { restaurantId, candidateId, active: true, busy: false,
+    onSaved: () => saves++, onAdjust: () => assert.fail() });
+  await h.settle();
+  assert.equal(saves, 0);
+  assert.match(h.text(), /AI illustration/);
+  assert.doesNotMatch(h.text(), /Original|Continue adjusting/);
+  assert.deepEqual(h.elements(n => n.type === 'img').map(n => n.props.src), [photo.preview_url]);
+  h.click('Save to assets');
+  await h.settle();
+  assert.equal(saves, 1);
+  assert.match(h.text(), /Saved to assets/);
+});
+
+test('候选图：仅在点击应用后保存，重复点击已保存图片不再发保存请求', async () => {
+  const restaurantId = 'rst_' + 'r'.repeat(24), candidateId = 'phc_' + 'p'.repeat(24);
+  const path = `/api/v1/restaurants/${restaurantId}/photo-candidates/${candidateId}`;
+  const original = 'ast_' + 'o'.repeat(24);
+  const photo = { id:candidateId, restaurant_id:restaurantId, status:'ready', prompt:'Natural light',
+    source_asset_id:original, original_url:`/api/v1/restaurants/${restaurantId}/assets/${original}/content`,
+    parent_candidate_id:null, saved_asset_id:null, error_code:null, expires_at:DATE, preview_url:path+'/content' };
+  const steps = [];
+  responder = url => {
+    if (url === path) return json(photo);
+    assert.equal(url,path+'/save'); steps.push('save');
+    return json({...photo,status:'saved',saved_asset_id:ASSET});
+  };
+  const h = hooks('PhotoCandidateCard.tsx', { restaurantId, candidateId, active:true, busy:false,
+    onSaved:()=>assert.fail(), onAdjust:()=>assert.fail(), onUse:async (...args)=>{steps.push(args);} });
+  await h.settle(); assert.equal(writes().length,0);
+  h.click('Use on website'); assert.equal(h.button('Use on website').props.disabled,true); await h.settle();
+  assert.deepEqual(steps, ['save',[ASSET,original]]);
+  h.click('Use on website'); await h.settle();
+  assert.deepEqual(steps, ['save',[ASSET,original],[ASSET,original]]); assert.equal(writes().length,1);
+});
+
+test('从素材创建草稿只引用最新版本，替换原图，保留其余图片，成功后切到预览', async () => {
+  const old = 'ast_'+'o'.repeat(24), keep = 'ast_'+'k'.repeat(24);
+  const current = snapshotWithPreview({assets:[asset()]});
+  current.website.versions.push(websiteVersion({id:'wsv_'+'b'.repeat(24),version_number:2,asset_ids:[old,keep]}));
+  const base = current.website.versions[1].id;
+  responses(()=>current,()=>conversation(),(url,options)=>{
+    assert.equal(url,BASE+'/website/generations');
+    const body=JSON.parse(options.body);
+    assert.deepEqual(body.asset_ids,[keep,ASSET]); assert.equal(body.required_asset_id,ASSET);
+    assert.equal(body.base_version_id,base); assert.equal(body.image_vision_confirmed,undefined);
+    current.website.jobs=[websiteJob('queued')];
+    return json({job_id:WJID,status:'queued'},202);
+  });
+  const h=workspace(); await h.settle(); h.click('Assets');
+  await h.child('AssetsPanel').props.onUse(ASSET,old); h.commit(); await h.settle();
+  assert.match(h.text(),/Creating your website draft/);
+  const next = websiteVersion({id:'wsv_'+'n'.repeat(24),version_number:3,asset_ids:[keep,ASSET]});
+  current.website.versions=[next,...current.website.versions];
+  current.website.jobs=[websiteJob('succeeded',{result_version_id:next.id})];
+  assert.equal(runTimers(2000),1); await h.settle();
+  assert.equal(h.child('WebsitePanel').key,next.id); assert.equal(h.button('Preview').props['aria-pressed'],true);
+  assert.match(h.text(),/New preview ready/); assert.equal(writes().length,1);
+});
+
+test('未确认的应用操作不自动重试，不用另一张图片重放，手动重试沿用原请求', async () => {
+  const current=snapshotWithPreview({assets:[asset()]});
+  responses(()=>current,()=>conversation(),()=>{
+    if (writes().length===1) return json({code:'REQUEST_FAILED'},503);
+    current.website.jobs=[websiteJob('failed')];
+    return json({job_id:WJID,status:'queued'},202);
+  });
+  const h=workspace(); await h.settle(); h.click('Assets');
+  await h.child('AssetsPanel').props.onUse(ASSET); h.commit(); await h.settle();
+  assert.match(h.text(),/unconfirmed/); assert.equal(h.child('AssetsPanel').props.useDisabled,true);
+  await h.child('AssetsPanel').props.onUse('ast_'+'x'.repeat(24)); await h.settle();
+  assert.equal(writes().length,1);
+  h.click('Retry draft request'); await h.settle();
+  assert.equal(writes().length,2);
+  const [first,second]=writes().map(w=>w.options);
+  assert.equal(first.body,second.body); assert.equal(first.headers.get('Idempotency-Key'),second.headers.get('Idempotency-Key'));
+  assert.match(h.text(),/Draft failed/); assert.equal(h.child('AssetsPanel').props.useDisabled,false);
+});
+
+test('已入队的草稿不在最近列表时可单独查询，读不到时允许用户再次检查', async () => {
+  const current=snapshotWithPreview({assets:[asset()]});
+  responses(()=>current,()=>conversation(),()=>json({job_id:WJID,status:'queued'},202));
+  const fallback=responder; let missing=true;
+  responder=(url,options)=>url===BASE+'/website/jobs/'+WJID ? missing ? json({},404) : json(websiteJob('failed')) : fallback(url,options);
+  const h=workspace(); await h.settle(); h.click('Assets');
+  await h.child('AssetsPanel').props.onUse(ASSET); h.commit(); await h.settle();
+  assert.match(h.text(),/Draft status unavailable/);
+  missing=false; h.click('Check draft'); await h.settle();
+  assert.match(h.text(),/Draft failed/); assert.equal(writes().length,1);
+});
+
+test('点选网页元素只添加编辑上下文，发送后隐藏标记和内部版本号', async () => {
+  let state=conversation(); const current=snapshotWithPreview();
+  responses(()=>current,()=>state,(url,options)=>{
+    assert.equal(url,BASE+'/conversation/turns');
+    const body=JSON.parse(options.body);
+    const [text,meta]=body.message.split('\n\n[Editor selection] ');
+    assert.equal(text,'Make this smaller');
+    assert.deepEqual(JSON.parse(meta),{base_version_id:WVID,element_path:'h1:nth-child(1)',selected_text:'Cedar'});
+    state=conversation([turn({...body,status:'succeeded',actions:[]})]);
+    return json({turn_id:TID,status:'queued'},202);
+  });
+  const h=workspace(); await h.settle();
+  h.child('WebsitePanel').props.onPick({label:'Cedar',version:WVID,path:'h1:nth-child(1)'}); h.commit();
+  assert.equal(writes().length,0); assert.match(h.text(),/Cedar/);
+  enterMessage(h,'Make this smaller'); send(h); await h.settle();
+  assert.equal(writes().length,1); assert.match(h.text(),/Make this smaller/); assert.doesNotMatch(h.text(),/Editor selection|wsv_/);
+});
+
+test('素材下载按序读取，只有限流的 GET 按 Retry-After 补读一次', async () => {
+  const {readAssetBytes}=require(resolve(root,'src/asset-reads.ts'));
+  const gate=deferred(); const seen=[];
+  const first=readAssetBytes(undefined,()=>{seen.push('first');return gate.promise;});
+  const second=readAssetBytes(undefined,async()=>{seen.push('second');return new Blob(['2']);});
+  await tick(); assert.deepEqual(seen,['first']); gate.resolve(new Blob(['1'])); await Promise.all([first,second]);
+  assert.deepEqual(seen,['first','second']); let n=0;
+  const retry=readAssetBytes(undefined,async()=>{if(++n===1) throw new transport.ApiError(429,'ASSET_TRANSFER_BUSY',[],5);return new Blob(['3']);});
+  await tick(); assert.equal(n,1); assert.equal(runTimers(5000),1); await retry; assert.equal(n,2);
+});
+
+test('实拍门店默认满屏，菜品默认原比例，插画与标志不提供满屏选项', () => {
+  const {defaultLayout, placementInput} = require('./src/photo-placement.ts');
+  assert.equal(defaultLayout(asset()),'cover');
+  assert.equal(defaultLayout(asset({origin:'ai_enhanced'})),'cover');
+  assert.equal(defaultLayout(asset({kind:'dish_photo'})),'inline');
+  assert.equal(defaultLayout(asset({kind:'logo'})),undefined);
+  assert.equal(defaultLayout(asset({origin:'ai_illustration'})),undefined);
+  const current = snapshotWithPreview({assets:[asset()]});
+  for(const layout of ['cover','inline']){
+    const input = placementInput(current,ASSET,null,layout);
+    assert.equal(input.photo_layout,layout);
+    assert.equal(input.required_asset_id,ASSET);
+    assert.equal(input.brief.includes('data-layout="cover"'),layout==='cover');
+    assert.equal(input.image_vision_confirmed,undefined);
+  }
+});
+
+
+test('慢素材与资料接口不挡历史对话，素材分页逐步显示且加载期间不伪装空对话', async () => {
+  const current = snapshot({ profile: { description: 'Saved facts' }, assets: [asset()] });
+  responses(() => current, () => conversation([turn({ status: 'succeeded', actions: [], reply: 'Previous reply' })]));
+  const read = responder, details = deferred(), firstPage = deferred(), secondPage = deferred();
+  responder = (url, options) => url === BASE ? details.promise : url === `${BASE}/assets?limit=20` ? firstPage.promise
+    : url === `${BASE}/assets?limit=20&cursor=page2.${'a'.repeat(43)}` ? secondPage.promise : read(url, options);
+  const h = workspace();
+  assert.match(h.text(), /Loading your conversation/); assert.doesNotMatch(h.text(), /Start with your menu/);
+  await h.settle(); assert.match(h.text(), /Previous reply/); assert.equal(h.button('Send').props.disabled, true);
+  details.resolve(read(BASE, { method: 'GET' })); await h.settle();
+  firstPage.resolve(json({ items: [asset()], has_more: true, next_cursor: 'page2.' + 'a'.repeat(43), storage_mode: 'local' }));
+  await h.settle();
+  assert.deepEqual(h.child('AgentInfoPanel').props.snapshot.assets.map(item => item.id), [ASSET]);
+  enterMessage(h, 'Continue'); assert.equal(h.button('Send').props.disabled, false, '素材余页不阻止聊天');
+  const older = asset({ id: 'ast_' + 'b'.repeat(24) });
+  secondPage.resolve(json({ items: [older], has_more: false, next_cursor: null, storage_mode: 'local' })); await h.settle();
+  assert.equal(h.child('AgentInfoPanel').props.snapshot.assets.length, 2);
+  assert.doesNotMatch(h.text(), /Loading saved photos/); assert.equal(writes().length, 0);
+});
+
+test('素材分页完成不会重置已核对的菜单', () => {
+  const current = snapshot({ draft: menuDraft() });
+  const h = info(current);
+  const reviewed = h.elements(n => n.type === 'input' && n.props.type === 'checkbox')[0];
+  reviewed.props.onChange({ target: { checked: true } }); h.commit();
+  h.setProps({ snapshot: { ...current, assets: [asset()] } });
+  assert.equal(h.button('Confirm saved menu').props.disabled, false);
+});
+
+test('素材面板复用已加载列表，历史事件不会二次读取，刷新文件不重读菜单或网站', async () => {
+  const current = snapshotWithPreview({ assets: [asset()] });
+  const saved = { sequence: '1', type: 'tool_succeeded', turn_id: TID, payload: { changed_blocks: ['assets'] } };
+  responses(() => current, () => conversation([turn({ status: 'succeeded', actions: [] })], [saved]));
+  const h = workspace(); await h.settle(); h.click('Assets');
+  const panel = hooks('AssetsPanel.tsx', h.child('AssetsPanel').props); await panel.settle();
+  assert.match(panel.text(), /room.jpg/);
+  assert.equal(calls.filter(call => call.url === BASE + '/assets?limit=20').length, 1);
+  const before = calls.length;
+  current.assets = [asset({ original_filename: 'changed.jpg' })];
+  panel.click('Refresh files'); await h.settle();
+  panel.setProps(h.child('AssetsPanel').props);
+  assert.match(panel.text(), /changed.jpg/);
+  assert.deepEqual(calls.slice(before).map(call => call.url), [BASE + '/assets?limit=20']);
+  await refreshFromPreview(h);
+  assert.equal(calls.filter(call => call.url === BASE + '/assets?limit=20').length, 2);
+});
+
+test('素材失败后可单独重试，保留历史对话并允许发送', async () => {
+  const current = snapshot({ assets: [asset()] });
+  responses(() => current, () => conversation([turn({ status: 'succeeded', actions: [], reply: 'Still here' })]));
+  const read = responder;
+  responder = (url, options) => url === BASE + '/assets?limit=20' ? json({ code: 'UPSTREAM_UNAVAILABLE' }, 503) : read(url, options);
+  const h = workspace(); await h.settle();
+  assert.match(h.text(), /Still here/); enterMessage(h, 'Next'); assert.equal(h.button('Send').props.disabled, false);
+  const before = calls.length;
+  responder = read; h.click('Retry saved files'); await h.settle();
+  assert.deepEqual(calls.slice(before).map(call => call.url), [BASE + '/assets?limit=20']);
+  assert.equal(h.child('AgentInfoPanel').props.snapshot.assets[0].id, ASSET);
+  assert.doesNotMatch(h.text(), /Retry saved files/);
+});
+
+test('慢历史附件名称只在后台补读，聊天与已验证资料先显示', async () => {
+  const current = snapshot({ profile: { description: 'Saved facts' } });
+  responses(() => current, () => conversation([turn({ status: 'succeeded', actions: [], asset_ids: [ASSET], reply: 'Attached history' })]));
+  const read = responder, attachment = deferred();
+  responder = (url, options) => url === `${BASE}/assets/${ASSET}` ? attachment.promise : read(url, options);
+  const h = workspace(); await h.settle(); assert.match(h.text(), /Attached history/);
+  assert.ok(h.child('AgentInfoPanel')); enterMessage(h, 'Next message'); assert.equal(h.button('Send').props.disabled, false);
+  attachment.resolve(json(asset({ status: 'deleted' }), 200, { 'X-Resource-ETag': `"asset-${ASSET}-v1"` })); await h.settle();
+  assert.match(h.text(), /room.jpg/); assert.equal(writes().length, 0);
+});
+
+test('保存后的完整快照只读一次，后续会话核查不再次读取所有资料', async () => {
+  let current = snapshot({ profile: { description: 'Saved facts' } });
+  responses(() => current, () => conversation()); const h = workspace(); await h.settle();
+  current = snapshot({ profile: { description: 'Updated facts', revision: 8 } });
+  const before = calls.length; await h.child('AgentInfoPanel').props.onSaved(); h.commit(); await h.settle();
+  const after = calls.slice(before);
+  for (const path of [BASE, `${BASE}/opening-hours`, `${BASE}/menu`, `${BASE}/website`])
+    assert.equal(after.filter(call => call.url === path).length, 1, path);
+  assert.equal(after.filter(call => call.url.startsWith(`${BASE}/assets?`)).length, 0);
+  assert.equal(h.child('AgentInfoPanel').props.snapshot.restaurant.data.revision, 8);
+});
+
+test('无新回复的后台刷新保留阅读位置，不亮起 New reply', async () => {
+  let state = conversation([turn({ status: 'succeeded', actions: [], reply: 'Old reply' })]);
+  responses(() => snapshotWithPreview(), () => state); const h = workspace(); await h.settle();
+  h.elements(node => node.props.role === 'log')[0].props.onScroll({ currentTarget: { scrollHeight: 900, scrollTop: 100, clientHeight: 300 } });
+  await refreshFromPreview(h); assert.doesNotMatch(h.text(), /New reply/);
+  state = conversation([turn({ status: 'succeeded', actions: [], reply: 'New reply text' })]);
+  await refreshFromPreview(h); assert.ok(h.button('New reply ↓'));
+});
+
+test('读取短暂失败有限退避，恢复后清提示，所有自动重试保持 GET', async () => {
+  responses(() => snapshot(), () => conversation([turn({ status: 'succeeded', actions: [], reply: 'Recovered reply' })]));
+  const read = responder; let remaining = 2;
+  responder = (url, options) => url.startsWith(`${BASE}/conversation?`) && remaining-- > 0 ? json({ code: 'SERVICE_UNAVAILABLE' }, 503) : read(url, options);
+  const h = workspace(); await h.settle(); assert.ok(h.button('Check result'));
+  assert.equal(runTimers(1000), 1); await h.settle(); assert.equal(runTimers(2000), 1); await h.settle();
+  assert.match(h.text(), /Recovered reply/); assert.doesNotMatch(h.text(), /Check result/); assert.equal(writes().length, 0);
+});
+
+test('后续刷新遇到资料读取失败时保留原会话和版本，恢复后同时更新', async () => {
+  let current = snapshot({ profile: { description: 'Before' } }), state = conversation([turn({ status: 'succeeded', actions: [], reply: 'History' })]);
+  responses(() => current, () => state); const read = responder; let fail = false;
+  responder = (url, options) => fail && url === BASE ? json({ code: 'SERVICE_UNAVAILABLE' }, 503) : read(url, options);
+  const h = workspace(); await h.settle(); current = snapshot({ profile: { description: 'After', revision: 8 } }); fail = true;
+  state = conversation([turn({ status: 'succeeded', reply: 'Changed', actions: [] })], [{ sequence: '1', type: 'tool_succeeded', turn_id: TID, payload: { changed_blocks: ['restaurant'] } }]);
+  h.setProps({ active: false }); h.setProps({ active: true }); await h.settle(); assert.match(h.text(), /History/);
+  assert.equal(h.child('AgentInfoPanel').props.snapshot.restaurant.data.revision, 7);
+  fail = false; assert.equal(runTimers(1000), 1); await h.settle();
+  assert.match(h.text(), /Changed/);
+  assert.equal(h.child('AgentInfoPanel').props.snapshot.restaurant.data.revision, 8);
+});
+
+test('历史已保存图片初读、重试图片、切回标签页均不触发保存刷新', async () => {
+  const restaurantId = 'rst_' + 'r'.repeat(24), candidateId = 'phc_' + 'p'.repeat(24);
+  const path = `/api/v1/restaurants/${restaurantId}/photo-candidates/${candidateId}`;
+  responder = () => json({ id: candidateId, restaurant_id: restaurantId, status: 'saved', prompt: 'Art', source_asset_id: null,
+    original_url: null, parent_candidate_id: null, saved_asset_id: ASSET, error_code: null, expires_at: DATE, preview_url: path + '/content' });
+  let saves = 0;
+  const h = hooks('PhotoCandidateCard.tsx', { restaurantId, candidateId, active: true, busy: false, onSaved: () => saves++, onAdjust() {} });
+  await h.settle(); assert.equal(saves, 0);
+  h.elements(node => node.type === 'img')[0].props.onError(); h.commit(); h.click('Reload images'); await h.settle();
+  h.setProps({ active: false }); h.setProps({ active: true }); await h.settle(); assert.equal(saves, 0);
+  assert.equal(writes().length, 0);
+});
+
+test('历史已保存的优化图片匹配素材缩略图，分页未到时不会先下载原文件', async () => {
+  const restaurantId = 'rst_' + 'r'.repeat(24), candidateId = 'phc_' + 'p'.repeat(24);
+  const path = `/api/v1/restaurants/${restaurantId}/photo-candidates/${candidateId}`;
+  const original = asset({ restaurant_id: restaurantId }), saved = asset({ restaurant_id: restaurantId, id: 'ast_' + 'f'.repeat(24), origin: 'ai_enhanced' });
+  responder = () => json({ id: candidateId, restaurant_id: restaurantId, status: 'saved', prompt: 'Edit', source_asset_id: original.id,
+    original_url: `/api/v1/restaurants/${restaurantId}/assets/${original.id}/content`, parent_candidate_id: null,
+    saved_asset_id: saved.id, error_code: null, expires_at: DATE, preview_url: path + '/content' });
+  const h = hooks('PhotoCandidateCard.tsx', { restaurantId, candidateId, active: true, busy: false, filesLoading: true,
+    onSaved: () => assert.fail(), onAdjust() {}, onUse() {} });
+  await h.settle(); assert.equal(h.elements(n => n.type === 'img').length, 0);
+  assert.equal(h.button('Use on website').props.disabled, true);
+  h.setProps({ assets: [original, saved], filesLoading: false });
+  assert.deepEqual(h.elements(n => n.type?.name === 'SavedAssetImage').map(n => n.props.asset.id), [original.id, saved.id]);
+  assert.equal(h.button('Use on website').props.disabled, false);
+  assert.equal(calls.length, 1);
+});
+
+test('图片保存响应丢失后手动核查只通知一次，不自动重放保存', async () => {
+  const restaurantId = 'rst_' + 'r'.repeat(24), candidateId = 'phc_' + 'p'.repeat(24);
+  const path = `/api/v1/restaurants/${restaurantId}/photo-candidates/${candidateId}`;
+  let status = 'ready', saves = 0;
+  responder = (url, options) => {
+    if (options.method === 'POST') { status = 'saved'; return json({ code: 'UPSTREAM_UNAVAILABLE' }, 503); }
+    assert.equal(url, path);
+    return json({ id: candidateId, restaurant_id: restaurantId, status, prompt: 'Art', source_asset_id: null,
+      original_url: null, parent_candidate_id: null, saved_asset_id: status === 'saved' ? ASSET : null, error_code: null, expires_at: DATE, preview_url: path + '/content' });
+  };
+  const h = hooks('PhotoCandidateCard.tsx', { restaurantId, candidateId, active: true, busy: false, onSaved: () => saves++, onAdjust() {} });
+  await h.settle(); h.click('Save to assets'); await h.settle(); assert.equal(saves, 0);
+  h.click('Check result'); await h.settle(); assert.equal(saves, 1);
+  h.setProps({ active: false }); h.setProps({ active: true }); await h.settle(); assert.equal(saves, 1); assert.equal(writes().length, 1);
+});
+
+
+test('域名设置折叠时不请求，展开后读取，关闭只停止查询不丢已输入域名', async () => {
+  responder = url => { assert.equal(url, `${BASE}/website-domain`); return json({ available: true, domain: null }); };
+  window.setInterval = (fn, ms) => { const id = ++counter; timers.set(id, { fn, ms }); return id; };
+  window.clearInterval = id => timers.delete(id);
+  const h = hooks('WebsiteDomainPanel.tsx', { restaurantId: RID, active: true }); await h.settle(); assert.equal(calls.length, 0);
+  const toggle = open => { h.elements(node => node.type === 'details')[0].props.onToggle({ currentTarget: { open } }); h.commit(); };
+  toggle(true); await h.settle(); assert.equal(calls.length, 1);
+  h.elements(node => node.type === 'input')[0].props.onChange({ target: { value: 'www.cedar.test' } }); h.commit();
+  toggle(false); await h.settle(); assert.equal(timers.size, 0);
+  assert.equal(h.elements(node => node.type === 'input')[0].props.value, 'www.cedar.test');
+  toggle(true); await h.settle(); assert.equal(calls.length, 2); assert.equal(writes().length, 0);
 });

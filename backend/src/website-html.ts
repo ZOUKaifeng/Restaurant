@@ -1,3 +1,5 @@
+import { coverCss, displayCss, guestDisplay, openingCover } from './website-display.js';
+import { languageNames, languageView, type LanguageSettings, type SiteLocale, translationSource } from './website-languages.js';
 import { createHash } from 'node:crypto';
 import { parseFragment, defaultTreeAdapter, html as parse5Html, Tokenizer, TokenizerMode, type Token, type DefaultTreeAdapterMap } from 'parse5';
 import type { WebsiteDiagnostic } from './website-agent-types.js';
@@ -8,9 +10,9 @@ import { normalizeMenuData, type ConfirmedMenuSnapshot } from './menu-data.js';
 export interface WebsiteSnapshot {
   menu?: ConfirmedMenuSnapshot | null;
   restaurant: { id: string; name: string; description: string | null; cuisine_type: string | null; address_line1: string | null; address_line2: string | null; city: string | null; region: string | null; postal_code: string | null; country_code: string | null; contact_email: string | null; contact_phone: string | null; timezone: string | null; currency: string | null; primary_locale: string;
-    reservation_enabled?: boolean; reservation_notice?: string | null };
+    website_languages?: LanguageSettings; reservation_enabled?: boolean; reservation_notice?: string | null };
   opening_hours: Array<{ weekday: number; opens_at_local: string; closes_at_local: string; closes_day_offset: number }>;
-  assets: Array<{ id: string; kind: string; mime_type: string; checksum: string; width_px: number | null; height_px: number | null }>;
+  assets: Array<{ id: string; origin?: string; kind: string; mime_type: string; checksum: string; width_px: number | null; height_px: number | null }>;
 }
 export const WEBSITE_CSP = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'self' blob: data:; font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 export const WEBSITE_SANDBOX = 'sandbox allow-popups allow-popups-to-escape-sandbox allow-downloads';
@@ -21,11 +23,27 @@ export function assetPlaceholder(id: string): string {
   if (!/^ast_[A-Za-z0-9_-]{24}$/.test(id)) throw new ApiError(503, 'WEBSITE_MANIFEST_INVALID');
   return `__SITE_ASSET_${id}__`;
 }
+// Require an actual compiled component, never a placeholder embedded in text or CSS.
+export function includesWebsitePhoto(html: string, id: string, layout?: 'cover' | 'inline'): boolean {
+  const target = assetPlaceholder(id);
+  function contains(node: DefaultTreeAdapterMap['node']): boolean {
+    if ('attrs' in node && node.attrs.some(a => a.name === 'hidden' || a.name === 'inert')) return false;
+    if ('attrs' in node && node.attrs.some(a => a.name === 'data-photo')) {
+      const parent = node.parentNode;
+      const cover = parent && 'attrs' in parent && parent.attrs.some(a => a.name === 'data-site-cover');
+      if (layout && (layout === 'cover') !== !!cover) return false;
+      return node.childNodes.some(child => 'tagName' in child && child.tagName === 'img' && child.attrs.some(a => a.name === 'src' && a.value === target));
+    }
+    return 'childNodes' in node && node.childNodes.some(contains);
+  }
+  return contains(parseFragment(html));
+}
 const forbiddenTags = new Set('script iframe frame frameset object embed applet portal fencedframe form input textarea select option optgroup keygen link base meta style svg math audio video source track template noscript xmp plaintext noembed noframes title'.split(' '));
 const voidTags = new Set('area base br col embed hr img input link meta param source track wbr'.split(' '));
-const tokenTags = new Set(['restaurant-name', 'restaurant-description', 'restaurant-cuisine', 'restaurant-address', 'restaurant-contact', 'restaurant-hours', 'restaurant-menu', 'restaurant-image', 'restaurant-reservation']);
+const tokenTags = new Set(['restaurant-name', 'restaurant-description', 'restaurant-cuisine', 'restaurant-address', 'restaurant-contact', 'restaurant-hours', 'restaurant-menu', 'restaurant-image', 'restaurant-reservation', 'restaurant-copy']);
 const customTag = /^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/;
 const messages = {
+  LANGUAGE_COPY_REQUIRED: '多语言页面的通用可见文案须使用 restaurant-copy 的 en/zh/es 属性；事实须使用对应组件。',
   HTML_SYNTAX_ERROR: 'HTML 语法错误，请检查属性引号、实体和标签格式。',
   HTML_MISSING_END_TAG: '缺少必须的结束标签，请显式关闭该元素。',
   HTML_UNEXPECTED_END_TAG: '结束标签没有匹配的开始标签，或标签嵌套顺序错误。',
@@ -203,6 +221,7 @@ function attributesFor(tag: string, attrs: Token.Attribute[], snapshot: WebsiteS
       continue;
     }
     if (resourceAttrs.has(key)) { report('HTML_ATTRIBUTE_FORBIDDEN', offset); continue; }
+    if (tag === 'restaurant-copy' && ['en','zh','es'].includes(key)) { if(value.length>1000)report('HTML_ATTRIBUTE_INVALID',offset); continue; }
     if (key === 'data-asset-id' && tag === 'restaurant-image') continue;
     if (!passiveAttrs.has(key) && !/^aria-[a-z-]+$/.test(key)) continue;
     let valid = value.length <= 500 && !/[\u0000-\u001f]/.test(value);
@@ -362,7 +381,7 @@ function inspectHtml(source: string, snapshot: WebsiteSnapshot, report: Report, 
   verifyParsedParents(fragment, parents, originalOffsets, report, 'HTML_INVALID_NESTING', origins);
   return fragment;
 }
-export function inspectWebsite(output: WebsiteOutput, snapshot: WebsiteSnapshot): { valid: boolean; diagnostics: WebsiteDiagnostic[]; rendered?: RenderedWebsite } {
+export function inspectWebsite(output: WebsiteOutput, snapshot: WebsiteSnapshot, legacy = false): { valid: boolean; diagnostics: WebsiteDiagnostic[]; rendered?: RenderedWebsite } {
   const errors: WebsiteDiagnostic[] = [], warnings: WebsiteDiagnostic[] = [];
   let hasError = false;
   const reportFor = (file: WebsiteDiagnostic['file'], source: string): Report => (code, offset) => {
@@ -385,6 +404,13 @@ export function inspectWebsite(output: WebsiteOutput, snapshot: WebsiteSnapshot)
   let fragment: DefaultTreeAdapterMap['documentFragment'], css: string;
   try {
     fragment = inspectHtml(output.html_body, snapshot, htmlReport, styles, origins);
+    if ((snapshot.restaurant.website_languages?.locales.length ?? 0)>1) {
+      const checkCopy=(node:DefaultTreeAdapterMap['node'])=>{
+        if(node.nodeName==='#text' && /[\p{L}]/u.test((node as DefaultTreeAdapterMap['textNode']).value))htmlReport('LANGUAGE_COPY_REQUIRED',node.sourceCodeLocation?.startOffset??0);
+        if('tagName' in node){if(tokenTags.has(node.tagName))return;for(const child of node.childNodes)checkCopy(child);}
+      };
+      for(const node of fragment.childNodes)checkCopy(node);
+    }
     if (Buffer.byteLength(output.css) + [...styles.keys()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 40 * 1024) cssReport('SOURCE_TOO_LARGE');
     css = safeCss(output.css, cssReport);
   } catch (error) {
@@ -395,7 +421,7 @@ export function inspectWebsite(output: WebsiteOutput, snapshot: WebsiteSnapshot)
   }
   if (hasError) return fail();
   try {
-    const rendered = compileWebsite(fragment, css, snapshot, styles, reportFor('agent', ''), htmlReport, origins);
+    const rendered = compileWebsite(fragment, css, snapshot, styles, reportFor('agent', ''), htmlReport, origins, legacy);
     return hasError ? fail() : { valid: true, diagnostics: warnings.slice(0, 20), rendered };
   } catch (error) {
     if (error instanceof WebsiteValidationError) { hasError = true; errors.push(...error.diagnostics.slice(0, 20 - errors.length)); }
@@ -404,23 +430,59 @@ export function inspectWebsite(output: WebsiteOutput, snapshot: WebsiteSnapshot)
     return fail();
   }
 }
-export function renderWebsite(output: WebsiteOutput, snapshot: WebsiteSnapshot): RenderedWebsite {
-  const inspection = inspectWebsite(output, snapshot);
+export function renderWebsite(output: WebsiteOutput, snapshot: WebsiteSnapshot, legacy = false): RenderedWebsite {
+  const inspection = inspectWebsite(output, snapshot, legacy);
   if (!inspection.valid || !inspection.rendered) throw new WebsiteValidationError(inspection.diagnostics);
   return inspection.rendered;
 }
 const blockComponents = new Set(['restaurant-menu', 'restaurant-hours', 'restaurant-image', 'restaurant-reservation']);
 const inlineParents = new Set('p h1 h2 h3 h4 h5 h6 span a abbr b bdi bdo cite code data dfn em i kbd mark q rp rt ruby s samp small strong sub sup time u var button pre summary legend picture label output progress meter'.split(' '));
-function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css: string, snapshot: WebsiteSnapshot, styles: Map<string, string>, report: Report, htmlReport: Report, origins: ElementOrigins): RenderedWebsite {
+function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css: string, snapshot: WebsiteSnapshot, styles: Map<string, string>, report: Report, htmlReport: Report, origins: ElementOrigins, legacy: boolean): RenderedWebsite {
+  if (snapshot.restaurant.website_languages?.locales.length) {
+    const settings=snapshot.restaurant.website_languages;
+    const view=languageView(snapshot.restaurant,translationSource(snapshot.restaurant,snapshot.menu?.data));
+    if(view.locales.some(locale=>!['source','confirmed'].includes(view.status[locale]!)))
+      throw new ApiError(409,'WEBSITE_TRANSLATION_REQUIRED');
+    const ordered=[snapshot.restaurant.primary_locale as SiteLocale,...view.locales.filter(locale=>locale!==snapshot.restaurant.primary_locale)];
+    const versions=ordered.map(locale=>{
+      const local=structuredClone(snapshot);delete local.restaurant.website_languages;local.restaurant.primary_locale=locale;
+      if(locale!==view.source_locale){
+        const content=settings.translations[locale]!.content;
+        local.restaurant.name=content.name;local.restaurant.description=content.description;local.restaurant.cuisine_type=content.cuisine_type;
+        if(local.menu)local.menu.data.categories=local.menu.data.categories.map((c,ci)=>({...c,name:content.categories[ci]!.name,items:c.items.map((item,ii)=>({...item,...content.categories[ci]!.items[ii]}))}));
+      }
+      const tree=cssTree.parse(css);
+      if(ordered.length>1)cssTree.walk(tree,node=>{if(node.type==='IdSelector')node.name=`${locale}-${node.name}`;});
+      return {locale,rendered:compileWebsite(fragment,ordered.length>1?cssTree.generate(tree):css,local,styles,report,htmlReport,origins,legacy)};
+    });
+    if(versions.length===1)return versions[0]!.rendered;
+    const nav=`<nav class="site-language-nav" aria-label="Language / 语言 / Idioma">${versions.map(({locale})=>`<a href="#site-lang-${locale}" lang="${locale}" hreflang="${locale}">${languageNames[locale]}</a>`).join('')}</nav>`;
+    const panels=versions.map(({locale,rendered})=>`<section id="site-lang-${locale}" lang="${locale}" class="site-language-page">${rendered.html.split('<body>')[1]!.split('</body>')[0]!.replace(/\bid="([^"]+)"/g,`id="${locale}-$1"`).replace(/href="#([^"]*)"/g,`href="#${locale}-$1"`)}</section>`).join('');
+    const switches=`.site-language-nav{display:flex;flex-wrap:wrap;gap:16px;padding:12px 20px;font:14px system-ui;background:#fff;color:#242820}.site-language-nav a{color:inherit;padding:6px}.site-language-page{display:none}.site-language-page:first-of-type{display:block}`+
+      versions.map(({locale})=>`body:has(#site-lang-${locale}:target,#site-lang-${locale} :target)>.site-language-page{display:none}body:has(#site-lang-${locale}:target,#site-lang-${locale} :target)>#site-lang-${locale}{display:block}`).join('');
+    const extraStyles=versions.slice(1).map(v=>v.rendered.html.match(/<style>([\s\S]*?)<\/style>/)?.[1]??'').join('');
+    const html=versions[0]!.rendered.html.replace('</head>',()=>`<style>${extraStyles}${switches}</style></head>`).replace(/<body>[\s\S]*<\/body>/,()=>`<body>${nav}${panels}</body>`);
+    if(Buffer.byteLength(html)>200*1024)throw new ApiError(503,'COMPILED_TOO_LARGE');
+    return {html,checksum:createHash('sha256').update(html).digest('hex')};
+  }
   const invalid = (code: DiagnosticCode = 'SNAPSHOT_INVALID'): never => { throw new WebsiteValidationError([{ file: code === 'SNAPSHOT_INVALID' ? 'assets' : 'index.html', line: 1, column: 1, code, message: messages[code] }]); };
   const imageIds = new Set(snapshot.assets.filter(a => /^image\/(?:jpeg|png|gif|webp|avif)$/.test(a.mime_type)).map(a => a.id));
   const seen = new Set<string>();
   const renderedImages = new Set<string>();
   const r = snapshot.restaurant;
   const chinese = r.primary_locale.startsWith('zh');
-  const generic = (en: string, zh: string) => chinese ? zh : en;
+  const generic = (en: string, zh: string, es: string) => chinese ? zh : r.primary_locale==='es' ? es : en;
+  const guest = legacy ? null : guestDisplay(snapshot, fragment, generic);
+  const cover = guest && openingCover(fragment, snapshot);
+  let menuTarget = false;
   const component = (tag: string, attrs: Map<string, string>): string => {
     seen.add(tag);
+    if (guest?.available.get(tag) === false) return '';
+    if (tag === 'restaurant-copy') {
+      const key=r.primary_locale.startsWith('zh')?'zh':r.primary_locale==='es'?'es':'en';
+      const value=attrs.get(key); if(!value?.trim())invalid('SNAPSHOT_INVALID');
+      return escapeHtml(value);
+    }
     if (tag === 'restaurant-name') return escapeHtml(r.name);
     if (tag === 'restaurant-description') return escapeHtml(r.description ?? '');
     if (tag === 'restaurant-cuisine') return escapeHtml(r.cuisine_type ?? '');
@@ -429,12 +491,13 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
       const links: string[] = [];
       if (r.contact_email && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(r.contact_email)) links.push(`<a href="mailto:${escapeHtml(encodeURIComponent(r.contact_email).replaceAll('%40', '@'))}">${escapeHtml(r.contact_email)}</a>`);
       if (r.contact_phone && /^[+0-9() .-]{3,40}$/.test(r.contact_phone)) links.push(`<a href="tel:${escapeHtml(r.contact_phone.replace(/[^+0-9]/g, ''))}">${escapeHtml(r.contact_phone)}</a>`);
-      return links.join(' · ') || escapeHtml(generic('Contact details have not been provided.', '餐厅尚未提供联系方式。'));
+      return links.join(' · ') || escapeHtml(generic('Contact details have not been provided.', '餐厅尚未提供联系方式。', 'No se han proporcionado datos de contacto.'));
     }
     if (tag === 'restaurant-hours') {
-      if (!snapshot.opening_hours.length) return escapeHtml(generic('Please contact the restaurant for opening hours.', '请联系餐厅确认营业时间。'));
-      const days = chinese ? ['周一','周二','周三','周四','周五','周六','周日'] : ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
-      return `<ul class="site-hours">${snapshot.opening_hours.map(h => `<li>${escapeHtml(days[h.weekday - 1])} ${escapeHtml(h.opens_at_local)}–${escapeHtml(h.closes_at_local)}${h.closes_day_offset ? escapeHtml(generic(' (next day)', '（次日）')) : ''}</li>`).join('')}</ul>${r.timezone ? `<small>${escapeHtml(r.timezone)}</small>` : ''}`;
+      if (guest && !snapshot.opening_hours.length) return `<a href="tel:${guest.phone}">${generic('Call for hours','致电确认营业时间','Llamar para consultar el horario')}</a>`;
+      if (!snapshot.opening_hours.length) return escapeHtml(generic('Please contact the restaurant for opening hours.', '请联系餐厅确认营业时间。', 'Contacta con el restaurante para consultar el horario.'));
+      const days = chinese ? ['周一','周二','周三','周四','周五','周六','周日'] : r.primary_locale==='es' ? ['lun','mar','mié','jue','vie','sáb','dom'] : ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+      return `<ul class="site-hours">${snapshot.opening_hours.map(h => `<li>${escapeHtml(days[h.weekday - 1])} ${escapeHtml(h.opens_at_local)}–${escapeHtml(h.closes_at_local)}${h.closes_day_offset ? escapeHtml(generic(' (next day)', '（次日）', ' (día siguiente)')) : ''}</li>`).join('')}</ul>${r.timezone ? `<small>${escapeHtml(r.timezone)}</small>` : ''}`;
     }
     if (tag === 'restaurant-menu') {
       const menu = snapshot.assets.find(a => a.kind === 'menu_source');
@@ -444,8 +507,12 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
         if (!Number.isSafeInteger(snapshot.menu.revision) || snapshot.menu.revision < 1) invalid();
         structured = `<div class="site-menu" data-menu-revision="${snapshot.menu.revision}">${data.categories.map(category => `<section class="site-menu-category"><h3>${escapeHtml(category.name)}</h3><ul>${category.items.map(item => `<li class="site-menu-item"><div class="site-menu-item-heading"><strong>${escapeHtml(item.name)}</strong>${item.price_text !== null ? `<span class="site-menu-price">${escapeHtml(item.price_text)}</span>` : ''}</div>${item.description ? `<p class="site-menu-description">${escapeHtml(item.description)}</p>` : ''}</li>`).join('')}</ul></section>`).join('')}</div>`;
       }
-      const file = menu ? `<a class="site-menu-link" href="${assetPlaceholder(menu.id)}" download="${menu.mime_type === 'application/pdf' ? 'menu.pdf' : 'menu-image'}" target="_blank" rel="noopener noreferrer">${escapeHtml(generic('View menu file', '查看菜单原文件'))}</a>` : '';
-      return structured + file || escapeHtml(generic('Please contact the restaurant for the menu.', '请联系餐厅获取菜单。'));
+      const file = menu ? `<a class="site-menu-link" href="${assetPlaceholder(menu.id)}" download="${menu.mime_type === 'application/pdf' ? 'menu.pdf' : 'menu-image'}" target="_blank" rel="noopener noreferrer">${escapeHtml(generic('View menu file', '查看菜单原文件', 'Ver archivo del menú'))}</a>` : '';
+      if (guest && !menuTarget) {
+        menuTarget = true;
+        return `<div id="${guest.menuId}">${structured}${file}</div>`;
+      }
+      return structured + file || escapeHtml(generic('Please contact the restaurant for the menu.', '请联系餐厅获取菜单。', 'Contacta con el restaurante para consultar el menú.'));
     }
     if (tag === 'restaurant-image') {
       const aid = attrs.get('data-asset-id');
@@ -453,7 +520,8 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
       if (renderedImages.has(aid)) return '';
       renderedImages.add(aid);
       const asset = snapshot.assets.find(a => a.id === aid)!;
-      return `<img src="${assetPlaceholder(aid)}" alt="${escapeHtml(r.name)}" width="${asset.width_px ?? 1}" height="${asset.height_px ?? 1}" loading="lazy" decoding="async">`;
+      const label = asset.origin === 'ai_illustration' ? generic('AI illustration', 'AI 插画', 'Ilustración con IA') : '';
+      return `<img src="${assetPlaceholder(aid)}" alt="${escapeHtml(r.name)}" width="${asset.width_px ?? 1}" height="${asset.height_px ?? 1}" ${cover?.asset.id === aid ? 'loading="eager" fetchpriority="high"' : 'loading="lazy"'} decoding="async">${label ? `<small class="site-illustration-label">${label}</small>` : ''}`;
     }
     if (tag === 'restaurant-reservation') {
       // 未开启订位时不显示任何订位块：既不承诺可订，也不留下“暂未开放”的多余提示。
@@ -461,8 +529,8 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
       const notice = r.reservation_notice
         ? escapeHtml(r.reservation_notice)
         : escapeHtml(generic('Requests need restaurant confirmation. Submitting does not guarantee a table.',
-          '提交的是订位申请，需餐厅确认；提交不代表已订位。'));
-      return `<section class="site-reservation"><h2>${escapeHtml(generic('Reserve a table', '在线订位'))}</h2><p class="site-reservation-notice">${notice}</p><a class="site-reservation-link" href="__SITE_RESERVE__">${escapeHtml(generic('Request a table', '提交订位申请'))}</a></section>`;
+          '提交的是订位申请，需餐厅确认；提交不代表已订位。', 'Las solicitudes requieren confirmación del restaurante. Enviarlas no garantiza una mesa.'));
+      return `<section class="site-reservation"><h2>${escapeHtml(generic('Reserve a table', '在线订位', 'Reserva una mesa'))}</h2><p class="site-reservation-notice">${notice}</p><a class="site-reservation-link" href="__SITE_RESERVE__">${escapeHtml(generic('Request a table', '提交订位申请', 'Solicitar una mesa'))}</a></section>`;
     }
     return '';
   };
@@ -482,6 +550,7 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
     if (node.namespaceURI !== 'http://www.w3.org/1999/xhtml') invalid('HTML_TAG_FORBIDDEN');
     const tag = node.tagName.toLowerCase(), source = origins.get(node) ?? parentSource;
     if (forbiddenTags.has(tag) || tag.includes(':')) invalid('HTML_TAG_FORBIDDEN');
+    if (guest?.skip(node)) return;
     const attrs = new Map(node.attrs.map(a => [a.name, a.value]));
     const attributes = attributesFor(tag, node.attrs, snapshot, report, null, styles, '');
     if (tokenTags.has(tag)) {
@@ -491,10 +560,14 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
       }
       if (node.childNodes.some(child => child.nodeName !== '#text' || (child as DefaultTreeAdapterMap['textNode']).value.trim())) report('WARNING_FACT_CHILDREN');
       const value = component(tag, attrs), container = blockComponents.has(tag) ? 'div' : 'span';
-      append(`<${container}${attributes}>${value}</${container}>`, source);
+      if (guest && !value) return;
+      const photo = guest && tag === 'restaurant-image' && snapshot.assets.find(a => a.id === attrs.get('data-asset-id'));
+      const shape = photo && (photo.kind === 'logo' ? 'logo' : (photo.height_px ?? 0) > (photo.width_px ?? 0) ? 'portrait' : photo.kind === 'dish_photo' ? 'dish' : 'landscape');
+      const storefront = node === cover?.image && cover.asset.kind === 'restaurant_photo';
+      append(`<${container}${attributes}${storefront ? ' data-storefront' : ''}${shape ? ` data-photo="${shape}"` : ''}>${value}</${container}>`, source);
       return;
     }
-    append(`<${tag}${attributes}>`, source);
+    append(`<${tag}${attributes}${node === cover?.section ? ' data-site-cover' : ''}>`, source);
     if (!voidTags.has(tag)) {
       for (const child of node.childNodes) render(child, [...ancestors, tag], source);
       append(`</${tag}>`, source);
@@ -503,7 +576,10 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
   for (const node of fragment.childNodes) render(node);
   const missing: string[] = [];
   for (const tag of ['restaurant-name','restaurant-description','restaurant-address','restaurant-contact','restaurant-hours','restaurant-menu']) {
-    if (!seen.has(tag)) missing.push(`<div class="site-required-fact">${component(tag, new Map())}</div>`);
+    if (!seen.has(tag)) {
+      const value = component(tag, new Map());
+      if (legacy || value) missing.push(`<div class="site-required-fact">${value}</div>`);
+    }
   }
   // 已开启订位的餐厅即使模型没写组件，也在页面补一个真实入口，避免网站没有订位方式。
   if (r.reservation_enabled && !seen.has('restaurant-reservation')) missing.push(`<div class="site-required-fact">${component('restaurant-reservation', new Map())}</div>`);
@@ -514,11 +590,12 @@ function compileWebsite(fragment: DefaultTreeAdapterMap['documentFragment'], css
   const base = '*,*::before,*::after{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;min-height:100vh;color:#242820;background:#fff;font-family:system-ui,sans-serif}img{max-width:100%;height:auto}a:focus-visible{outline:2px solid currentColor;outline-offset:4px}.site-required{padding:32px;max-width:1100px;margin:auto}.site-menu-category ul{list-style:none;padding:0}.site-menu-item{padding:14px 0;border-bottom:1px solid #e4e6e1}.site-menu-item-heading{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.site-menu-price{white-space:pre-wrap}.site-menu-description{font-size:14px;line-height:1.7}.site-hours{list-style:none;padding:0}.site-service-note{padding:20px;text-align:center;font:12px system-ui;color:#585d54;border-top:1px solid #e4e6e1}.site-reservation{padding:44px 20px;margin:24px auto;max-width:720px;border-top:1px solid #e4e6e1;text-align:center}.site-reservation h2{font-size:22px;font-weight:500;margin:0 0 12px}.site-reservation-notice{color:#585d54;font-size:14px;line-height:1.7;margin:0 0 20px}.site-reservation-link{display:inline-block;padding:12px 22px;border:1px solid currentColor;color:inherit;text-decoration:none}.site-reservation-link:focus-visible{outline:2px solid currentColor;outline-offset:4px}';
   const motion = '@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}';
   const note = r.reservation_enabled
-    ? generic('Reservation requests are confirmed by the restaurant.', '订位申请由餐厅确认。')
-    : generic('Online reservations are not available on this website. Please contact the restaurant directly.', '本网站尚未提供在线订位，请直接联系餐厅。');
-  append(`<footer class="site-service-note">${escapeHtml(note)}</footer>`);
+    ? generic('Reservation requests are confirmed by the restaurant.', '订位申请由餐厅确认。', 'El restaurante confirma las solicitudes de reserva.')
+    : generic('Online reservations are not available on this website. Please contact the restaurant directly.', '本网站尚未提供在线订位，请直接联系餐厅。', 'Las reservas en línea no están disponibles. Contacta directamente con el restaurante.');
+  if (guest) append(guest.bar);
+  else append(`<footer class="site-service-note">${escapeHtml(note)}</footer>`);
   const body = chunks.join('');
-  const html = `<!DOCTYPE html><html lang="${escapeHtml(r.primary_locale)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escapeHtml(WEBSITE_CSP)}"><meta name="referrer" content="no-referrer"><title>${escapeHtml(r.name)}</title><meta name="description" content="${escapeHtml((r.description ?? '').slice(0, 240))}"><style>${base}${css}${motion}</style></head><body>${body}</body></html>`;
+  const html = `<!DOCTYPE html><html lang="${escapeHtml(r.primary_locale)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escapeHtml(WEBSITE_CSP)}"><meta name="referrer" content="no-referrer"><title>${escapeHtml(r.name)}</title><meta name="description" content="${escapeHtml((r.description ?? '').slice(0, 240))}"><style>${base}${css}${guest ? displayCss : ''}${cover ? coverCss : ''}${motion}</style></head><body>${body}</body></html>`;
   if (Buffer.byteLength(html) > 200 * 1024) invalid('COMPILED_TOO_LARGE');
   inspectCompiledBody(body, (code, offset = 0) => {
     // 已在原始组件标签报告的布局错误，不再用 parser 的连锁重排误定位外层 p/a。

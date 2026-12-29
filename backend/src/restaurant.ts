@@ -23,7 +23,7 @@ function view(row: Row) {
   const missing = ['country_code', 'city', 'address_line1', 'contact_email', 'timezone', 'currency_code'].filter(field => !row[field]);
   if (!row.intervals.length) missing.push('opening_hours');
   // 这里只派生资料完整性，不实施发布、批准或预订门禁。
-  result.readiness = { ready_for_publication: missing.length === 0, missing_fields: missing };
+  result.readiness = { profile_complete: missing.length === 0, missing_fields: missing };
   return result;
 }
 function hours(row: Row) { return { restaurant_id: row.id, restaurant_revision: row.revision, timezone: row.timezone, intervals: row.intervals }; }

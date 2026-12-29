@@ -86,7 +86,7 @@ export function previewDocumentUrl(html: string): string {
   return url;
 }
 
-function blobDataUrl(blob: Blob): Promise<string> {
+export function blobDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));

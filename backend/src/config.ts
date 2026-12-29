@@ -1,3 +1,4 @@
+import { loadPaymentConfig, type PaymentConfig } from './payment-config.js';
 import { loadDomainConfig, type DomainConfig } from './domain-config.js';
 import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
@@ -5,10 +6,12 @@ import { fileURLToPath } from 'node:url';
 
 export interface Config {
   domains?: DomainConfig;
+  payments?: PaymentConfig;
   nodeEnv: 'development' | 'test' | 'production';
   databaseUrl: string;
   migrationDatabaseUrl?: string;
   appOrigin: string;
+  adminOrigin?: string;
   host: string;
   port: number;
   tokenPepper: string;
@@ -162,9 +165,19 @@ function parseServiceConfig(env: NodeJS.ProcessEnv, sitesOnly = false): Config {
     photo = { project, location, model: photoModel };
   }
   const website = { apiKey: env.DEEPSEEK_API_KEY, baseUrl, model, publicOrigin, port: sitePort, host: siteHost, hosted, baseDomain: env.SITE_BASE_DOMAIN };
+  // A local-only /admin preview uses a separate cookie. Production requires an
+  // explicitly configured HTTPS host, distinct from both merchant and public sites.
+  const localAdmin = nodeEnv === 'development' && ['localhost','127.0.0.1'].includes(parsed.hostname);
+  const adminOrigin = sitesOnly ? undefined : env.ADMIN_ORIGIN || (localAdmin ? origin : undefined);
+  if (adminOrigin && !(localAdmin && adminOrigin === origin)) {
+    const admin = hostedWebsiteOrigin(adminOrigin, origin);
+    if (!admin || admin !== adminOrigin || new URL(admin).hostname === parsed.hostname ||
+        new URL(admin).hostname === publicAddress.hostname) throw new Error('ADMIN_ORIGIN 必须为独立的 HTTPS 管理域名');
+  }
   const domains = loadDomainConfig(env, sitesOnly);
   if (domains && !hosted) throw new Error('自定义域名需要开启 SITE_HOSTED_ENABLED');
-  return { domains, nodeEnv: nodeEnv as Config['nodeEnv'], databaseUrl, migrationDatabaseUrl: env.MIGRATION_DATABASE_URL, appOrigin: origin, host: env.HOST ?? '127.0.0.1', port: number('PORT', 4000), tokenPepper, cursorSecret, outboxEncryptionKey, storageMode: storageMode as Config['storageMode'], storageLocalRoot, s3, website, photo, emailMode: emailMode as Config['emailMode'], smtp, postmark };
+  const payments = sitesOnly ? undefined : loadPaymentConfig(env);
+  return { domains, payments, adminOrigin, nodeEnv: nodeEnv as Config['nodeEnv'], databaseUrl, migrationDatabaseUrl: env.MIGRATION_DATABASE_URL, appOrigin: origin, host: env.HOST ?? '127.0.0.1', port: number('PORT', 4000), tokenPepper, cursorSecret, outboxEncryptionKey, storageMode: storageMode as Config['storageMode'], storageLocalRoot, s3, website, photo, emailMode: emailMode as Config['emailMode'], smtp, postmark };
 }
 
 export function validateDatabaseUrl(value: string, key: 'DATABASE_URL' | 'MIGRATION_DATABASE_URL' = 'DATABASE_URL'): void {

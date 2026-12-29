@@ -619,7 +619,7 @@ test('真实 PostgreSQL ReAct 逐步进度跨连接持久，私有草稿不返�
       // 使用另一真实连接确认回调提交，不仅检查内存事件。
       const stored = (await owner.query(`SELECT progress,trace,agent_draft,usage,status,
         extract(epoch FROM lease_expires_at-clock_timestamp())::float8 AS remaining FROM website_jobs WHERE id=$1`, [jobId])).rows[0];
-      assert.equal(stored.status, 'running'); assert.deepEqual(stored.progress, observation.progress);
+      assert.equal(stored.status, 'running'); assert.deepEqual(stored.progress, observation.progress.phase === 'ready' ? { ...observation.progress, phase: 'checking' } : observation.progress);
       assert.deepEqual(stored.trace.at(-1), observation.event); assert.ok(stored.trace.length <= 40);
       assert.deepEqual(stored.usage, { model_calls: observation.progress.model_calls, total_tokens: observation.progress.total_tokens,
         prompt_tokens: observation.progress.prompt_tokens, completion_tokens: observation.progress.completion_tokens,
@@ -755,32 +755,32 @@ function cancel(rid: string, jobId: string, who: Actor) {
   return request('POST', path(rid, `/jobs/${jobId}/cancel`), who, { confirmed: true });
 }
 
-test('真实 PostgreSQL 完整调用历史超过 trace 40 与累计 60k，安全返回数值及不可重写账单', async t => {
+test('真实 PostgreSQL 达到建站调用上限仍完整保留历史，超过 trace 40 与累计 60k，安全返回数值及不可重写账单', async t => {
   t.mock.method(globalThis, 'fetch', async () => assert.fail('用量测试禁止真实模型网络请求'));
   const alice = await actor('website.metrics.history@restaurant.example'), rid = await restaurant(alice, '完整计量餐厅');
   const accepted = await generation(rid, alice); assert.equal(accepted.statusCode, 202);
   const jobId = accepted.json().job_id;
   let calls = 0;
   const client: WebsiteJobClient = { ...fixtureClient, react: async (value, brief, snapshot, observe) => runWebsiteAgent(value, brief, snapshot, observe, async () => {
-    const tool_calls = ++calls <= 45 ? [nativeCall('read_context')] : [nativeCall('update_plan', reactPlan('completed')),
-      nativeCall('write_draft', reactDraft), nativeCall('validate_draft'), nativeCall('finish')];
-    assert.ok(calls <= 46);
-    return { message: { role: 'assistant', content: null, tool_calls }, usage: { prompt_tokens: 2000, completion_tokens: 1000, total_tokens: 3000 } };
+    calls++;
+    const tool_calls = [nativeCall('read_context')];
+    assert.ok(calls <= 16);
+    return { message: { role: 'assistant', content: null, tool_calls }, usage: { prompt_tokens: 4000, completion_tokens: 1000, total_tokens: 5000 } };
   }) };
-  assert.equal(await runWebsiteJobs(pool, config, client), 1); assert.equal(calls, 46);
+  assert.equal(await runWebsiteJobs(pool, config, client), 1); assert.equal(calls, 16);
   const result = await usage(rid, jobId, alice);
-  assert.equal(result.calls.length, 46); assert.equal(result.unknown_usage_calls, 0);
-  assert.deepEqual(result.totals, { prompt_tokens: 92000, completion_tokens: 46000, total_tokens: 138000 });
-  assert.deepEqual(result.calls.map((call: { index: number }) => call.index), Array.from({ length: 46 }, (_, index) => index + 1));
+  assert.equal(result.calls.length, 16); assert.equal(result.unknown_usage_calls, 0);
+  assert.deepEqual(result.totals, { prompt_tokens: 64000, completion_tokens: 16000, total_tokens: 80000 });
+  assert.deepEqual(result.calls.map((call: { index: number }) => call.index), Array.from({ length: 16 }, (_, index) => index + 1));
   for (const call of result.calls) {
-    assert.equal(call.status, 'completed'); assert.equal(call.prompt_tokens, 2000); assert.equal(call.completion_tokens, 1000);
-    assert.equal(call.total_tokens, 3000); assert.ok(Number.isSafeInteger(call.elapsed_ms) && call.elapsed_ms >= 0);
+    assert.equal(call.status, 'completed'); assert.equal(call.prompt_tokens, 4000); assert.equal(call.completion_tokens, 1000);
+    assert.equal(call.total_tokens, 5000); assert.ok(Number.isSafeInteger(call.elapsed_ms) && call.elapsed_ms >= 0);
     assert.equal(call.error_code, null);
     assert.deepEqual(Object.keys(call).sort(), ['index', 'status', 'prompt_tokens', 'completion_tokens', 'total_tokens', 'elapsed_ms', 'error_code'].sort());
   }
-  const stored = (await owner.query('SELECT status,trace,usage FROM website_jobs WHERE id=$1', [jobId])).rows[0];
-  assert.equal(stored.status, 'succeeded'); assert.equal(stored.trace.length, 40);
-  assert.equal(stored.usage.model_calls, 46); assert.equal(stored.usage.total_tokens, 138000);
+  const stored = (await owner.query('SELECT status,error_code,trace,usage FROM website_jobs WHERE id=$1', [jobId])).rows[0];
+  assert.equal(stored.status, 'failed'); assert.equal(stored.error_code, 'AGENT_CALL_BUDGET_EXHAUSTED'); assert.equal(stored.trace.length, 40);
+  assert.equal(stored.usage.model_calls, 16); assert.equal(stored.usage.total_tokens, 80000);
   await assert.rejects(owner.query("UPDATE website_model_calls SET status='failed',error_code='AI_TIMEOUT' WHERE job_id=$1 AND call_index=1", [jobId]), { code: '23514' });
   await assert.rejects(pool.query('UPDATE website_model_calls SET runner_token=$2 WHERE job_id=$1', [jobId, randomUUID()]), { code: '42501' });
   await assert.rejects(pool.query('DELETE FROM website_model_calls WHERE job_id=$1', [jobId]), { code: '42501' });

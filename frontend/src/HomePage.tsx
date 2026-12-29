@@ -29,7 +29,7 @@ const questions = [
   },
   {
     question: 'What about publishing, my domain, and emails?',
-    answer: 'Publishing and reservation emails depend on the services enabled for your workspace. Review your preview, then publish when the workspace shows a public link is available. Custom domains are not offered in this test release.',
+    answer: 'Publishing and reservation emails depend on the services enabled for your workspace. Review your preview, then publish when the workspace shows a public link is available. When custom domains are enabled, you can connect one in your website preview.',
   },
   {
     question: 'Are these real restaurant websites?',

@@ -1,11 +1,12 @@
 {
   "contract_version": "website-agent-v1",
   "scope": "Generate a restaurant display website from an authorized immutable snapshot. This is a server-controlled tool interface, not a browser API credential grant.",
-  "available_model_tools": ["read_context", "update_plan", "write_draft", "validate_draft", "finish"],
+  "available_model_tools": ["read_context", "read_design_skill", "update_plan", "write_draft", "validate_draft", "finish"],
   "model_visible_api": {
+    "read_design_skill": {"input": {"id": "Catalog skill ID"}, "output": "Local packaged design guidance; no model call or side effects. Loaded skills remain available after context compaction."},
     "read_context": {"input": {}, "output": "冻结的餐厅公开事实、人工确认菜单、选中素材元数据和本契约；可选 vision 清单仅说明第二条 user 消息当前可看的授权缩图 ID/kind/尺寸，不含图片数据。无密码、cookie、存储密钥、内部菜单备注或顾客隐私数据。"},
     "update_plan": {"input": {"items": [{"id": "layout", "title": "Design responsive layout", "status": "pending"}]}, "limits": "1-12 unique items; status pending/in_progress/completed. Update this task only."},
-    "write_draft": {"input": {"html_body": "HTML body fragment", "css": "CSS stylesheet", "summary": "Short Chinese design description"}, "output": "Draft revision; must validate this exact revision after every write."},
+    "write_draft": {"input": {"html_body": "HTML body fragment", "css": "CSS stylesheet", "summary": "Short design description in the merchant conversation language"}, "output": "Draft revision; must validate this exact revision after every write."},
     "validate_draft": {"input": {}, "output": "Actual server result: ok, draft_revision and diagnostics with file/line/column/code/message. Warning diagnostics do not mean invalid; use ok."},
     "finish": {"input": {}, "requires": "Current draft validated successfully, and plan complete. Finishing saves a preview version, never publishes it."}
   },
@@ -18,15 +19,16 @@
     "privacy": "只接受合法 JPEG base64 dataURI，不允许外部或内部图片 URL，不重复或超额发送。图片 dataURL/base64 仅在模型请求的 user 图片 parts 中；不得写入 HTML、CSS、summary、计划、draft、trace 或 snapshot。read_context 只含非敏感视觉清单。图像预算独立于文本预算，无累计 token 或轮次上限。"
   },
   "components": {
+    "restaurant-copy": "Generic non-factual text in en, zh, es attributes; renderer selects the configured language. No restaurant/menu facts or prices in attributes. Multilingual site language switch is server-generated.",
     "restaurant-name": "Inserts saved restaurant name; always include once in the main heading.",
     "restaurant-description": "Inserts saved description, never fabricate facts.",
     "restaurant-cuisine": "Inserts saved cuisine label.",
     "restaurant-address": "Inserts saved address, never guess locations.",
-    "restaurant-contact": "Creates links from saved phone/email.",
+    "restaurant-contact": "Creates links from saved phone/email. Omit sections and anchors for missing information. Never add placeholder notices or a fixed bottom bar, as the server supplies available mobile actions.",
     "restaurant-hours": "Renders saved opening periods and timezone.",
     "restaurant-menu": "Renders human-confirmed categories, dish names, descriptions and exact price_text; optionally links selected menu source. Style .site-menu, .site-menu-category, .site-menu-item, .site-menu-item-heading, .site-menu-price, .site-menu-description. Never write or alter menu prices yourself.",
-    "restaurant-image": "Only when the user explicitly asked to show or use uploaded images: use data-asset-id from selected facts.assets, e.g. <restaurant-image data-asset-id=\"SELECTED_ID\" class=\"hero\"></restaurant-image>. Native img src may use __SITE_ASSET_SELECTED_ID__ only for actual selected image assets. Never use image components or img without that explicit display request. Do not invent URLs.",
-    "restaurant-reservation": "Default booking entry when facts.restaurant.reservation_enabled is true: include exactly once near the end of the main content (for example after contact or visit information) as <restaurant-reservation></restaurant-reservation>. The platform renders the real request entry and notice. New requests require the switch to be on, a valid saved timezone and at least one saved opening period. The requested time must fall within a saved period, regardless of any legacy per-period flag; requests remain pending until the restaurant responds. When reservations are disabled you may omit it; the server then renders nothing and you must not add your own unavailable message. Style .site-reservation, .site-reservation-notice, .site-reservation-link. Never write your own booking form, fields, submit button, endpoint, confirmation promise or success message."
+    "restaurant-image": "Display only explicitly requested selected images. <restaurant-image data-asset-id=\"SELECTED_ID\"></restaurant-image> becomes div > img. Inline: natural ratio, height:auto. Full-screen: first body element exactly <section><restaurant-image data-layout=\"cover\" data-asset-id=\"SELECTED_ID\"></restaurant-image><div><h1><restaurant-name></restaurant-name></h1></div></section>. Only real restaurant_photo or dish_photo. Put menu link in div. Platform handles gradient, crop and motion. Omit --cover-focus unless given an explicit X Y pair. No invented URLs.",
+    "restaurant-reservation": "If facts.restaurant.reservation_enabled, include <restaurant-reservation></restaurant-reservation> once near the end. Platform renders the real request link and notice. Disabled: omit the block and all booking prompts. Never build forms, fields, submit buttons, endpoints or success messages. Style .site-reservation, .site-reservation-notice, .site-reservation-link."
   },
   "html_css_contract": {
     "html_body": "Body fragment only, not a document/head. Normal static semantic HTML, tables, figures and details are accepted. Visible narrative can be designed; saved factual fields and menus use components above. Give custom components explicit closing tags. Normal void tags may be self-closing. Native img and anchors must reference authorized assets or local anchors. Inline style can contain valid CSS declarations.",
@@ -53,9 +55,9 @@
       {"path": "/api/v1/public/reservations/:token", "purpose": "Guest status and cancel by one high-entropy manage token. Never enumerable by email, reference or reservation id."}
     ],
     "unavailable_features": ["Customer reservation APIs are platform-only and not model-invokable", "Customer registration and accounts", "Email subscription APIs", "Production public-domain/CDN deployment", "Merchant custom-domain binding"],
-    "future_integration": "Keep one restaurant-reservation component whenever the merchant has enabled requests, so the fixed platform booking entry is present; it still requires merchant confirmation. Omit it when requests are disabled and never promise booking success or invent form endpoints. Customer accounts and subscriptions remain unavailable. The platform records anonymous server-side page and reservation-entry requests; do not generate scripts, embed collection tokens, call analytics APIs, or invent visitor counts."
+    "future_integration": "Reservations require merchant confirmation. Do not promise success or invent endpoints. Analytics are automatic. Never add scripts, tokens, API calls or invented visitor counts."
   },
-  "execution_limits": {"mode": "usage_observation", "max_model_calls": null, "max_tool_actions": null, "max_drafts": null, "max_repairs": null, "max_elapsed_seconds": null, "max_total_tokens": null, "per_request_timeout_seconds": 75, "per_request_max_output_tokens": 16000, "max_html_body_bytes": 102400, "max_css_bytes": 40960, "max_rendered_bytes": 204800},
-  "usage_observation": "No cumulative token/call/action/repair limit during this debugging phase. Continue until the draft is actually validated and plan finished, or the merchant cancels or an external/authentication error occurs. Actual prompt/completion/total tokens are recorded for every provider request. Minimize duplicate reads and plan updates; do not repeat finished work. Never claim success without validation.",
+  "execution_limits": {"mode": "usage_observation", "max_model_calls": 16, "max_consecutive_identical_failures": 3, "max_tool_actions": null, "max_drafts": null, "max_repairs": null, "max_elapsed_seconds": null, "max_total_tokens": null, "per_request_timeout_seconds": 75, "per_request_max_output_tokens": 16000, "max_html_body_bytes": 102400, "max_css_bytes": 40960, "max_rendered_bytes": 204800},
+  "usage_observation": "Stop at 16 calls or three consecutive identical validation failures or no-tool replies. Record actual token usage. Avoid repeated reads and plan updates. Validate before finishing.",
   "publish_authority": "Only merchant explicit publish action. The model cannot change restaurant facts, database schema, user permissions or deployment configuration."
 }

@@ -6,7 +6,7 @@ export interface Asset {
   id: string;
   restaurant_id: string;
   kind: AssetKind;
-  origin: 'upload' | 'ai_enhanced';
+  origin: 'upload' | 'ai_enhanced' | 'ai_illustration';
   original_filename: string;
   mime_type: AssetMime;
   size_bytes: number;

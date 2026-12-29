@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { inspectWebsite, renderWebsite, WebsiteValidationError, WEBSITE_CSP, WEBSITE_SANDBOX, type WebsiteSnapshot } from '../src/website-html.js';
+import { includesWebsitePhoto, inspectWebsite, renderWebsite, WebsiteValidationError, WEBSITE_CSP, WEBSITE_SANDBOX, type WebsiteSnapshot } from '../src/website-html.js';
 import { ApiError } from '../src/errors.js';
 import { parse, parseFragment, serialize, Tokenizer, type DefaultTreeAdapterMap, type Token } from 'parse5';
 const snapshot: WebsiteSnapshot = { restaurant: { id: 'rst_sample', name: '真实名称 <餐厅>', description: '商家确认的介绍', cuisine_type: 'Italian', address_line1: '10 Sample Street', address_line2: null, city: 'Sample City', region: null, postal_code: null, country_code: 'US', contact_email: 'hello@example.com', contact_phone: '+1 234 567 8901', timezone: 'America/New_York', currency: 'USD', primary_locale: 'en' }, opening_hours: [{ weekday: 1, opens_at_local: '18:00', closes_at_local: '01:00', closes_day_offset: 1 }], assets: [] };
@@ -11,7 +11,7 @@ test('生成HTML保留模型普通文案，事实组件独立使用确认快照�
   assert.ok(result.html.includes('商家确认的介绍') && result.html.includes('10 Sample Street'));
   assert.ok(result.html.includes('18:00–01:00 (next day)'));
   assert.ok(result.html.includes('Invented award 2026 and $99 price'));
-  assert.ok(result.html.includes('mailto:hello@example.com') && result.html.includes('Online reservations are not available'));
+  assert.ok(result.html.includes('mailto:hello@example.com') && !result.html.includes('Online reservations are not available'));
   assert.ok(!result.html.includes('<script') && !result.html.includes('<form'));
   assert.ok(result.html.includes('prefers-reduced-motion'));
 });
@@ -411,7 +411,7 @@ test('空资料和事实 fallback 也保留合法块包装，模型和快照文�
   const empty = { ...snapshot, opening_hours: [], restaurant: { ...snapshot.restaurant, contact_email: null, contact_phone: null } };
   const valid = inspectWebsite({ html_body: '<section><restaurant-menu/><restaurant-hours/></section><p><restaurant-contact/></p>', css: '', summary: '' }, empty);
   assert.equal(valid.valid, true, JSON.stringify(valid.diagnostics));
-  assert.ok(valid.rendered!.html.includes('<section><div>Please contact the restaurant for the menu.</div><div>Please contact the restaurant for opening hours.</div></section>'));
+  assert.doesNotMatch(valid.rendered!.html, /Please contact the restaurant|Contact details have not been provided/);
   assertCompiledParents(valid.rendered!.html);
   const raw = { ...componentSnapshot, restaurant: { ...componentSnapshot.restaurant, description: '<p>确认文本 & 不执行</p><a href="javascript:alert(1)">文案</a>' } };
   const result = inspectWebsite({ html_body: '<p><restaurant-description/></p><section><restaurant-menu/><restaurant-hours/></section><p>模型原文 &lt;p&gt;并非标签&lt;/p&gt;</p>', css: '', summary: '内部摘要不可公开' }, raw);
@@ -432,4 +432,51 @@ test('编译运行时事实的语法错误也被最终 gate 检测，定位组�
   assert.equal(result.rendered, undefined);
   assert.ok(result.diagnostics.some(d => d.code === 'COMPILED_INVALID_NESTING' && d.file === 'index.html' && d.line === 2 && d.column === 3));
   assert.ok(!JSON.stringify(result.diagnostics).includes('private@example.com') && !JSON.stringify(result.diagnostics).includes('私有文本'));
+});
+
+test('仅系统生成的插画带本地化标注，原图编译不变', () => {
+  const id='ast_'+'a'.repeat(24);
+  const asset={id,kind:'restaurant_photo',mime_type:'image/png',width_px:500,height_px:500,checksum:'f'.repeat(64)};
+  const source={...output,html_body:`<main><restaurant-image data-asset-id="${id}"></restaurant-image></main>`};
+  assert.doesNotMatch(renderWebsite(source,{...snapshot,assets:[asset]}).html,/site-illustration-label/);
+  for(const [primary_locale,label] of [['en','AI illustration'],['es','Ilustración con IA'],['zh-CN','AI 插画']] as const){
+    const result=renderWebsite(source,{...snapshot,restaurant:{...snapshot.restaurant,primary_locale},assets:[{...asset,origin:'ai_illustration'}]});
+    assert.ok(result.html.includes(label),primary_locale);
+  }
+});
+
+test('新草稿只显示真实顾客入口，旧版校验仍可重放', () => {
+  const empty = { ...snapshot, restaurant: { ...snapshot.restaurant, address_line1:null, city:null, contact_email:null, contact_phone:null }, opening_hours:[] };
+  const raw = { ...output, html_body:'<a href="#hours">Hours</a><section id="hours"><h2>Our hours</h2><restaurant-hours/></section><restaurant-contact/>' };
+  assert.doesNotMatch(renderWebsite(raw, empty).html.split('<body>')[1]!, /#hours|Our hours|site-quick-actions|not available|contact the restaurant|not been provided/);
+  assert.match(renderWebsite(raw, empty, true).html,/Online reservations are not available/);
+  const html = renderWebsite(raw, {...componentSnapshot, restaurant:{...snapshot.restaurant,primary_locale:'es',reservation_enabled:true}}).html;
+  assert.match(html,/href="#site-dining-menu">Menú/);
+  assert.match(html,/href="tel:\+12345678901">Llamar/);
+  assert.match(html,/destination=10%20Sample%20Street/);
+  assert.match(html,/__SITE_RESERVE__">Reservar/);
+});
+
+test('封面只裁切显式指定的第一张实拍，普通图和旧稿仍按原比例渲染', () => {
+  const [first, second] = ['x', 'y'].map(c => 'ast_' + c.repeat(24)) as [string, string];
+  const assets = [first, second].map(id => ({ id, kind:'restaurant_photo', mime_type:'image/jpeg', checksum:'1'.repeat(64), width_px:864, height_px:1152 }));
+  const input = { ...output, html_body: `<section><restaurant-image data-layout="cover" data-asset-id="${first}"></restaurant-image><div><h1><restaurant-name></restaurant-name></h1></div></section><restaurant-image data-asset-id="${second}"></restaurant-image>` };
+  const facts = { ...snapshot, assets };
+  const { html } = renderWebsite(input, facts);
+  assert.ok(includesWebsitePhoto(html, first, 'cover'));
+  assert.ok(!includesWebsitePhoto(html, first, 'inline'));
+  assert.ok(includesWebsitePhoto(html, second, 'inline'));
+  assert.ok(!includesWebsitePhoto(html, second, 'cover'));
+  assert.equal(html.match(/fetchpriority="high"/g)?.length, 1);
+  assert.equal(html.match(/loading="lazy"/g)?.length, 1);
+  for (const token of ['100svh','object-fit:cover','50% 10%','prefers-reduced-motion:no-preference','animation:none!important','safe-area-inset-bottom']) assert.ok(html.includes(token));
+  const plain = { ...input, html_body:input.html_body.replace(' data-layout="cover"', '') };
+  assert.doesNotMatch(renderWebsite(plain, facts).html, /data-site-cover|tf-cover-|fetchpriority/);
+  assert.deepEqual(renderWebsite(input, facts, true), renderWebsite(plain, facts, true));
+  for (const excluded of [{kind:'logo'}, {origin:'ai_illustration'}, {kind:'menu_source'}]) {
+    const unsupported = { ...snapshot, assets:assets.map(a => ({...a,...excluded})) };
+    assert.deepEqual(renderWebsite(input, unsupported), renderWebsite(plain, unsupported));
+  }
+  assert.doesNotMatch(renderWebsite(input, snapshot).html, /data-site-cover|fetchpriority/);
+  assert.doesNotMatch(renderWebsite({...input,html_body:'<header>Intro</header>'+input.html_body},facts).html,/data-site-cover/);
 });

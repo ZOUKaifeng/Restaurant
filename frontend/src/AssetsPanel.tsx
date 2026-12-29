@@ -1,3 +1,6 @@
+import PhotoLayoutSelect from './PhotoLayoutSelect';
+import { defaultLayout, type PhotoLayout } from './photo-placement';
+import SavedAssetImage from './SavedAssetImage';
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError } from './api';
@@ -44,20 +47,34 @@ function formatTime(time: string) { return new Date(time).toLocaleString('zh-CN'
 
 type Pending = 'refresh' | 'more' | 'upload' | 'view' | 'download' | 'prepare-delete' | 'delete';
 type Preview = { asset: Asset; url: string };
+type Library = Omit<AssetList, 'storage_mode'> & Partial<Pick<AssetList, 'storage_mode'>>;
+function workspaceLibrary(items: Asset[]): Library {
+  return { items: items.filter(item => item.status === 'ready'), has_more: false, next_cursor: null };
+}
 
-export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecognize, compact = false, onDirtyChange, active = true }: {
+export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecognize, onChanged, onUse, useDisabled, savedAssets, filesLoading, filesFailed, onEnhance, compact = false, onDirtyChange, active = true }: {
   restaurantId: string;
   busy: boolean;
   onBusyChange: (busy: boolean) => void;
   onRecognize?: () => void;
+  onChanged?: () => void;
+  savedAssets?: Asset[];
+  filesLoading?: boolean;
+  filesFailed?: boolean;
+  useDisabled?: boolean;
+  onUse?: (id: string, original?: string | null, layout?: PhotoLayout) => Promise<void>;
+  onEnhance?: (asset: Asset, preset: string) => void;
   compact?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
   active?: boolean;
 }) {
-  const [list, setList] = useState<AssetList | null>(null);
-  const [loading, setLoading] = useState(true);
+  const shared = compact && savedAssets !== undefined;
+  const [list, setList] = useState<Library | null>(() => shared ? workspaceLibrary(savedAssets) : null);
+  const [loading, setLoading] = useState(!shared);
   const [loadError, setLoadError] = useState<unknown>(null);
-  const [kind, setKind] = useState<AssetKind>('menu_source');
+  const [layouts, setLayouts] = useState<Record<string, PhotoLayout>>({});
+  const [preset,setPreset] = useState('Professional');
+  const [kind, setKind] = useState<AssetKind>(compact ? 'restaurant_photo' : 'menu_source');
   const [file, setFile] = useState<File | null>(null);
   const [rights, setRights] = useState(false);
   const [hasAttempt, setHasAttempt] = useState(false);
@@ -81,7 +98,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
     mountedRef.current = true;
     const controller = new AbortController();
     listFlightRef.current = controller;
-    void assetApi.list(restaurantId, undefined, controller.signal).then((data) => {
+    if (!shared) void assetApi.list(restaurantId, undefined, controller.signal).then((data) => {
       if (controller.signal.aborted) return;
       setList(data);
       setLoadError(null);
@@ -108,7 +125,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
       });
       downloadUrlsRef.current.clear();
     };
-  }, [restaurantId, onBusyChange]);
+  }, [restaurantId, onBusyChange, shared]);
 
   useEffect(() => {
     if (active) return;
@@ -124,6 +141,11 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [hasAttempt, pending]);
+
+  // Workspace owns pagination. Preserve local operation results until a new page arrives.
+  useEffect(() => {
+    if (shared) setList(workspaceLibrary(savedAssets));
+  }, [shared, savedAssets]);
 
   function closePreview() {
     if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
@@ -161,6 +183,10 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
   }
 
   function readList(more = false) {
+    if (shared) {
+      closePreview(); setError(null); setNote(''); onChanged?.();
+      return;
+    }
     if (more && (!list?.has_more || !list.next_cursor)) return;
     void run(more ? 'more' : 'refresh', async (signal) => {
       const data = await assetApi.list(restaurantId, more ? list?.next_cursor ?? undefined : undefined, signal);
@@ -205,14 +231,16 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
         if (caught instanceof ApiError && caught.code === 'ASSET_ALREADY_DELETED') {
           resetUpload();
           setNote('先前上传已完成，该素材后来已删除。已释放旧请求，可重新选择文件；不会自动复活素材。');
-          try { setList(await assetApi.list(restaurantId, undefined, signal)); } catch { /* 保留现有列表，用户可刷新。 */ }
+          if (shared) onChanged?.();
+          else try { setList(await assetApi.list(restaurantId, undefined, signal)); } catch { /* 保留现有列表，用户可刷新。 */ }
         }
         throw caught;
       }
       if (signal.aborted) return;
-      resetUpload();
+      resetUpload(); onChanged?.();
       setList((current) => current ? { ...current, items: [uploaded.data, ...current.items.filter((item) => item.id !== uploaded.data.id)] } : current);
       setNote('素材已保存。图片已重编码清除EXIF等元数据，PDF按原文件保存；不执行AI识别、生成或发布。');
+      if (shared) return;
       try {
         const data = await assetApi.list(restaurantId, undefined, signal);
         if (!signal.aborted) { setList(data); setLoadError(null); }
@@ -306,7 +334,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
         throw caught;
       }
       if (signal.aborted) return;
-      removeAsset(selected.data.id);
+      removeAsset(selected.data.id); onChanged?.();
       setConfirmation(null);
       setNote('仅所选素材已删除。餐厅资料、营业时间和其他素材未修改。');
     }, selected.data.id);
@@ -320,8 +348,9 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
       : pending === 'view' ? '正在授权读取图片…' : pending === 'download' ? '正在授权读取文件，准备下载…'
         : pending === 'more' ? '正在读取更多素材…' : '正在刷新素材列表…';
 
-  if (compact) return <section className="assets-panel agent-assets" aria-label="Photos and files" aria-busy={loading || pending !== null}>
-    <button type="button" disabled={controlsLocked} onClick={() => readList()}>Refresh files</button>
+  if (compact) return <section className="assets-panel agent-assets" aria-label="Photos and files" aria-busy={loading || filesLoading || pending !== null}>
+    <header><h3>Photos and files</h3><button type="button" disabled={controlsLocked || filesLoading} onClick={() => readList()}>Refresh files</button></header>
+    <details><summary>Upload a file</summary>
     <form onSubmit={upload}><fieldset disabled={controlsLocked}>
       <label>File type<select value={kind} disabled={hasAttempt} onChange={event => { setKind(event.target.value as AssetKind); setError(null); }}><option value="menu_source">Menu image or PDF</option><option value="logo">Logo</option><option value="restaurant_photo">Restaurant photo</option><option value="dish_photo">Dish photo</option></select></label>
       <label>Choose file<input ref={inputRef} type="file" accept={kind === 'menu_source' ? '.pdf,.jpg,.jpeg,.png' : '.jpg,.jpeg,.png'} required={!hasAttempt} disabled={hasAttempt} onChange={event => { setFile(event.target.files?.[0] ?? null); setRights(false); setError(null); }} /></label>
@@ -329,15 +358,37 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
       <label className="agent-check"><input type="checkbox" checked={rights} required={!hasAttempt} disabled={hasAttempt} onChange={event => setRights(event.target.checked)} />I own or have permission to use this file.</label>
       <button type="submit" disabled={!hasAttempt && (!file || !rights)}>{pending === 'upload' ? 'Uploading…' : hasAttempt ? 'Retry original upload' : 'Upload file'}</button>
       <p>Upload only. Images are not sent to AI or published automatically.</p>
-    </fieldset></form>
+    </fieldset></form></details>
+    {onEnhance && <label className="asset-preset">Photo style<select value={preset} onChange={e=>setPreset(e.target.value)}>
+      <option>Natural</option><option>Professional</option><option>Editorial</option>
+    </select></label>}
+    <p>Enhance opens a message for you to send. Use on website creates an unpublished draft.</p>
     {pending && <p role="status">Reading or updating the selected file…</p>}
     {Boolean(error || loadError) && <p role="alert">File operation could not be confirmed. Check the saved files before retrying. <code>{(error || loadError) instanceof ApiError && /^[A-Z0-9_]{1,150}$/.test(((error || loadError) as ApiError).code) ? ((error || loadError) as ApiError).code : 'REQUEST_UNCONFIRMED'}</code></p>}
     {note && <p role="status">File operation finished or needs checking. The current list is shown below.</p>}
     {hasAttempt && !pending && <div className="agent-notice"><p>Original file, permission and request key are retained. Refresh the list before manually retrying.</p><button type="button" disabled={controlsLocked} onClick={() => setConfirmAbandon(true)}>Discard upload retry…</button>{confirmAbandon && <div><p>This does not undo a file that may already be saved.</p><button type="button" disabled={controlsLocked} onClick={() => { resetUpload(); setError(null); }}>Confirm discard</button><button type="button" disabled={controlsLocked} onClick={() => setConfirmAbandon(false)}>Keep original request</button></div>}</div>}
     {confirmation && <div className="agent-notice"><p>Delete only {confirmation.data.original_filename}? Referenced files cannot be deleted.</p><button ref={confirmButtonRef} type="button" disabled={locked} onClick={deleteSelected}>Confirm deletion</button><button type="button" disabled={locked} onClick={() => setConfirmation(null)}>Keep file</button></div>}
     {preview && <div><img src={preview.url} alt={preview.asset.alt_text ?? preview.asset.original_filename} /><button type="button" disabled={locked} onClick={closePreview}>Close image</button></div>}
-    {loading && <p role="status">Reading files…</p>}
-    <ul className="agent-file-list">{list?.items.map(asset => <li key={asset.id}><span>{asset.original_filename}{asset.origin === 'ai_enhanced' ? ' · AI optimized' : ''} · {formatSize(asset.size_bytes)} · {asset.status}</span><div><button type="button" disabled={controlsLocked || asset.status !== 'ready'} onClick={() => openAsset(asset)}>{asset.mime_type === 'application/pdf' ? 'Download PDF' : 'View image'}</button><button type="button" disabled={controlsLocked || !asset.can_delete || asset.status !== 'ready'} onClick={() => prepareDelete(asset)}>Delete…</button></div></li>)}</ul>
+    {(loading || filesLoading) && <p role="status">Reading files…</p>}
+    {filesFailed && <p role="status">Some files could not be loaded. Refresh files to try again.</p>}
+    {!loading && !filesLoading && !filesFailed && !loadError && !list?.items.length && <p>Upload a real photo of your food or storefront to get started.</p>}
+    <ul className="agent-file-list">{list?.items.map(asset => {
+      const image = asset.status === 'ready' && asset.mime_type !== 'application/pdf';
+      const name = asset.origin === 'ai_illustration' ? 'AI illustration' : asset.origin === 'ai_enhanced' ? 'Enhanced photo' : asset.original_filename;
+      const layout = layouts[asset.id] ?? defaultLayout(asset);
+      return <li key={asset.id}>
+        {image && <button type="button" className="asset-thumbnail" aria-label={`View ${name}`} disabled={controlsLocked} onClick={() => openAsset(asset)}><SavedAssetImage asset={asset} alt={asset.alt_text ?? name} /></button>}
+        <strong>{name}</strong><small>{asset.width_px && asset.height_px ? `${asset.width_px} × ${asset.height_px} · ` : ''}{formatSize(asset.size_bytes)}</small>
+        {image && layout && onUse && <PhotoLayoutSelect layout={layout} disabled={controlsLocked || !!file || !!useDisabled}
+          onChange={next => setLayouts(old => ({ ...old, [asset.id]: next }))} />}
+        <div>
+          {image && asset.kind !== 'menu_source' && onUse && <button type="button" className="agent-send" disabled={controlsLocked || !!file || useDisabled} onClick={()=>void onUse(asset.id, null, layout)}>Use on website</button>}
+          {image && asset.kind !== 'menu_source' && asset.origin !== 'ai_illustration' && onEnhance && <button type="button" disabled={controlsLocked || !!file} onClick={()=>onEnhance(asset,preset)}>Enhance</button>}
+          {!image && <button type="button" disabled={controlsLocked || asset.status !== 'ready'} onClick={() => openAsset(asset)}>Download PDF</button>}
+          <button type="button" disabled={controlsLocked || !asset.can_delete || asset.status !== 'ready'} onClick={() => prepareDelete(asset)}>Delete…</button>
+        </div>
+      </li>;
+    })}</ul>
     {list?.has_more && <button type="button" disabled={controlsLocked} onClick={() => readList(true)}>More files</button>}
   </section>;
   return <section className="assets-panel" aria-labelledby={`${prefix}-title`} aria-busy={loading || pending !== null}>
@@ -386,7 +437,7 @@ export default function AssetsPanel({ restaurantId, busy, onBusyChange, onRecogn
       const rowPending = pendingId === asset.id;
       const deleteHint = asset.status === 'deleted' ? '素材已删除' : !asset.can_delete ? '被引用，不可删除' : '删除前需二次确认';
       return <li key={asset.id} className="asset-row">
-        <div className="asset-row-content"><h3 className="asset-filename">{asset.original_filename}{asset.origin === 'ai_enhanced' && <small> · AI optimized</small>}</h3><dl className="asset-meta">
+        <div className="asset-row-content"><h3 className="asset-filename">{asset.original_filename}{asset.origin === 'ai_illustration' && <small> · AI illustration</small>}{asset.origin === 'ai_enhanced' && <small> · AI optimized</small>}</h3><dl className="asset-meta">
           <div><dt>类型</dt><dd>{kindLabels[asset.kind]}</dd></div><div><dt>大小</dt><dd>{formatSize(asset.size_bytes)}</dd></div>
           <div><dt>上传时间</dt><dd><time dateTime={asset.created_at}>{formatTime(asset.created_at)}</time></dd></div><div><dt>状态</dt><dd>{asset.status === 'ready' ? '可用' : '已删除'}</dd></div>
         </dl></div>

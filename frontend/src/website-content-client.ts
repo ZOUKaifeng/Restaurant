@@ -42,7 +42,7 @@ function profile(value: unknown, patch = false): RestaurantProfile {
     const v = data[key];
     if (v === null && key !== 'name' && key !== 'primary_locale') continue;
     const text = string(v, profileLimits[key], ['name', 'primary_locale', 'timezone', 'contact_email', 'phone'].includes(key) ? 1 : 0);
-    if (key === 'primary_locale') enumeration(text, ['en', 'zh-CN']);
+    if (key === 'primary_locale') enumeration(text, ['en', 'zh-CN', 'es']);
     if (key === 'country_code') match(text, /^[A-Z]{2}$/);
     if (key === 'currency_code') match(text, /^[A-Z]{3}$/);
     if (key === 'phone' && (text.length < 8 || !/^\+[1-9][0-9]{6,14}$/.test(text))) return fail();

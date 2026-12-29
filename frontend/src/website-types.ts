@@ -95,6 +95,9 @@ export interface WebsiteState {
 export interface WebsiteAccepted { job_id: string; status: WebsiteJobStatus }
 export interface WebsiteMessageInput { message: string; expected_revision: number }
 export interface WebsiteGenerateInput {
+  base_version_id?: string;
+  required_asset_id?: string;
+  photo_layout?: 'cover' | 'inline';
   brief: string;
   asset_ids: string[];
   public_assets_confirmed: true;
@@ -151,7 +154,7 @@ export interface WebsiteContentVersionPage {
   items: WebsiteContentVersion[]; has_more: boolean; next_cursor: string | null;
 }
 export interface WebsitePreviewAsset { id: string; content_url: string; mime_type: AssetMime }
-export interface WebsitePreview { html: string; assets: WebsitePreviewAsset[]; checksum: string }
+export interface WebsitePreview { html: string; assets: WebsitePreviewAsset[]; checksum: string; image_variants?: boolean }
 export type WebsiteAttempt =
   | { kind: 'chat'; key: string; body: WebsiteMessageInput }
   | { kind: 'generate'; key: string; body: WebsiteGenerateInput }

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import WebsiteLanguagesPanel from './WebsiteLanguagesPanel';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError } from './api';
-import AssetsPanel from './AssetsPanel';
 import { menuApi, menuDataProblem, isMenuJobActive } from './menu-api';
 import { profileFields, profilePatch, toProfileDraft } from './profile';
 import type { ProfileDraft } from './profile';
@@ -117,16 +117,17 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
   const [rows, setRows] = useState<OpeningInterval[]>(() => structuredClone(snapshot.hours.data.intervals));
   const [menu, setMenu] = useState<MenuData>(() => structuredClone(snapshot.menu.draft?.data ?? { categories: [], warnings: [] }));
   const [cleared, setCleared] = useState<string[]>([]), [reviewed, setReviewed] = useState(false), [pending, setPending] = useState(false);
-  const [error, setError] = useState<unknown>(null), [assetsOpen, setAssetsOpen] = useState(false), [assetsDirty, setAssetsDirty] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [languagesOpen,setLanguagesOpen]=useState(false),[languagesDirty,setLanguagesDirty]=useState(false);
   const flight = useRef<AbortController | null>(null), mounted = useRef(true), dirtyRef = useRef(false);
   const callbacks = useRef({ onBusyChange, onDirtyChange, onSaved, onConflict }); callbacks.current = { onBusyChange, onDirtyChange, onSaved, onConflict };
   const restaurant = baseline.restaurant.data;
-  const draftRef = useRef(draft), rowsRef = useRef(rows), menuRef = useRef(menu), assetsDirtyRef = useRef(assetsDirty);
-  draftRef.current = draft; rowsRef.current = rows; menuRef.current = menu; assetsDirtyRef.current = assetsDirty;
+  const draftRef = useRef(draft), rowsRef = useRef(rows), menuRef = useRef(menu);
+  draftRef.current = draft; rowsRef.current = rows; menuRef.current = menu;
   const patch = profilePatch(draft, restaurant);
   const profileDirty = Object.keys(patch).length > 0, hoursDirty = JSON.stringify(rows) !== JSON.stringify(baseline.hours.data.intervals);
   const menuDirty = JSON.stringify(menu) !== JSON.stringify(baseline.menu.draft?.data ?? { categories: [], warnings: [] });
-  const dirty = profileDirty || hoursDirty || menuDirty || assetsDirty; dirtyRef.current = dirty;
+  const dirty = profileDirty || hoursDirty || menuDirty || languagesDirty; dirtyRef.current = dirty;
   const baselineStale = snapshot.restaurant.etag !== baseline.restaurant.etag || snapshot.hours.etag !== baseline.hours.etag
     || (snapshot.menu.draft?.revision ?? 0) !== (baseline.menu.draft?.revision ?? 0);
   useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
@@ -140,16 +141,15 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
     const nextMenu = structuredClone(snapshot.menu.draft?.data ?? { categories: [], warnings: [] });
     draftRef.current = nextDraft; rowsRef.current = nextRows; menuRef.current = nextMenu;
     setBaseline(snapshot); setDraft(nextDraft); setRows(nextRows); setMenu(nextMenu); setCleared([]); setReviewed(false);
-  }, [snapshot]);
-  function reportDirty(nextDraft = draftRef.current, nextRows = rowsRef.current, nextMenu = menuRef.current, nextAssetsDirty = assetsDirtyRef.current) {
+  }, [snapshot.restaurant, snapshot.hours, snapshot.menu]);
+  function reportDirty(nextDraft = draftRef.current, nextRows = rowsRef.current, nextMenu = menuRef.current) {
     const changed = Object.keys(profilePatch(nextDraft, baseline.restaurant.data)).length > 0
       || JSON.stringify(nextRows) !== JSON.stringify(baseline.hours.data.intervals)
-      || JSON.stringify(nextMenu) !== JSON.stringify(baseline.menu.draft?.data ?? { categories: [], warnings: [] }) || nextAssetsDirty;
+      || JSON.stringify(nextMenu) !== JSON.stringify(baseline.menu.draft?.data ?? { categories: [], warnings: [] }) || languagesDirty;
     dirtyRef.current = changed; callbacks.current.onDirtyChange(changed);
   }
   function changeProfile(next: ProfileDraft) { draftRef.current = next; reportDirty(next); setDraft(next); }
   function changeRows(next: OpeningInterval[]) { rowsRef.current = next; reportDirty(undefined, next); setRows(next); }
-  const changeAssetsDirty = useCallback((value: boolean) => { assetsDirtyRef.current = value; reportDirty(undefined, undefined, undefined, value); setAssetsDirty(value); }, [baseline]);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; flight.current?.abort(); callbacks.current.onBusyChange(false); };
@@ -165,7 +165,7 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
     const nextMenu = structuredClone(baseline.menu.draft?.data ?? { categories: [], warnings: [] });
     draftRef.current = nextDraft; rowsRef.current = nextRows; menuRef.current = nextMenu;
     setDraft(nextDraft); setRows(nextRows); setMenu(nextMenu); setCleared([]); setReviewed(false); setError(null);
-    dirtyRef.current = assetsDirty; callbacks.current.onDirtyChange(assetsDirty);
+    dirtyRef.current = languagesDirty; callbacks.current.onDirtyChange(languagesDirty);
   }
   async function run(write: (signal: AbortSignal) => Promise<unknown>) {
     if (locked || flight.current) return;
@@ -200,8 +200,8 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
   return <section className="agent-info" aria-label="Saved restaurant information">
     {(stale || baselineStale) && <div className="agent-notice"><p>Saved data changed or a write needs checking. Your edits are retained.</p><button type="button" disabled={busy || pending || !active} onClick={onRefresh}>Discard and reload…</button></div>}
     <AgentError error={error} />
-    <details open><summary>Restaurant details</summary><form onSubmit={saveProfile}><fieldset disabled={locked}>
-      {profileFields.map(field => <div className="agent-field" key={field.key}><label htmlFor={`agent-${field.key}`}>{agentFieldLabels[field.key]}</label>
+    <details open><summary>Restaurant details</summary><form onSubmit={saveProfile}><fieldset disabled={locked||languagesDirty}>
+      {profileFields.filter(field=>field.key!=='primary_locale').map(field => <div className="agent-field" key={field.key}><label htmlFor={`agent-${field.key}`}>{agentFieldLabels[field.key]}</label>
         {field.key === 'description' ? <textarea id={`agent-${field.key}`} rows={3} maxLength={field.maxLength} value={draft[field.key]} onChange={e => changeProfile({ ...draft, [field.key]: e.target.value })} />
           : <input id={`agent-${field.key}`} type={field.type ?? 'text'} maxLength={field.maxLength} pattern={field.pattern} required={field.key === 'name' || field.key === 'primary_locale'} value={draft[field.key]} onChange={e => changeProfile({ ...draft, [field.key]: e.target.value })} />}
         {field.key !== 'name' && field.key !== 'primary_locale' && restaurant[field.key] !== null && <button type="button" className="agent-text-button" onClick={() => { changeProfile({ ...draft, [field.key]: '' }); setCleared(current => [...new Set([...current, field.key])]); }}>Clear {agentFieldLabels[field.key]}</button>}
@@ -209,7 +209,8 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
       {implicitClear && <p>Use the field’s Clear button to explicitly remove a saved value.</p>}
       <button type="submit" disabled={!profileDirty || hoursDirty || menuDirty || implicitClear}>Save details</button>
     </fieldset></form></details>
-    <details><summary>Opening hours · {snapshot.hours.data.timezone ?? 'Time zone not set'}</summary><form onSubmit={saveHours}><fieldset disabled={locked}>
+    <details onToggle={e=>setLanguagesOpen(e.currentTarget.open)}><summary>Website languages</summary>{languagesOpen&&<WebsiteLanguagesPanel restaurantId={restaurant.id} active={active} busy={locked||profileDirty||hoursDirty||menuDirty} onSaved={onSaved} onDirtyChange={setLanguagesDirty}/>}</details>
+    <details><summary>Opening hours · {snapshot.hours.data.timezone ?? 'Time zone not set'}</summary><form onSubmit={saveHours}><fieldset disabled={locked||languagesDirty}>
       <p>Use the restaurant’s time zone. Guests can request a table during these opening hours; unlisted days are closed.</p>
       {rows.map((row, index) => <div className="agent-hour" key={index}>
         <label>Day<select value={row.weekday} onChange={e => changeRows(rows.map((r, i) => i === index ? { ...r, weekday: Number(e.target.value) } : r))}>{weekdays.map((day, i) => <option value={i + 1} key={day}>{day}</option>)}</select></label>
@@ -221,7 +222,7 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
       <button type="button" disabled={rows.length >= 21} onClick={() => changeRows([...rows, { weekday: 1, opens_at_local: '', closes_at_local: '', closes_day_offset: 0, accepts_requests: false, sort_order: rows.length }])}>Add interval</button>
       {problem && hoursDirty && <p role="alert">{problem}</p>}<button type="submit" disabled={!hoursDirty || profileDirty || menuDirty || !restaurant.timezone || !!problem}>Save hours</button>
     </fieldset></form></details>
-    <details open={snapshot.menu.draft?.status === 'draft' || undefined}><summary>Menu · {snapshot.menu.draft?.status ?? 'empty'} · revision {snapshot.menu.draft?.revision ?? 0}</summary><fieldset disabled={locked}>
+    <details open={snapshot.menu.draft?.status === 'draft' || undefined}><summary>Menu · {snapshot.menu.draft?.status ?? 'empty'} · revision {snapshot.menu.draft?.revision ?? 0}</summary><fieldset disabled={locked||languagesDirty}>
       {menu.categories.map((category, ci) => <details key={ci} open><summary>{category.name || 'New category'}</summary>
         <label>Category<input required maxLength={150} value={category.name} onChange={e => changeMenu({ ...menu, categories: menu.categories.map((c, i) => i === ci ? { ...c, name: e.target.value } : c) })} /></label>
         {category.items.map((item, ii) => <div className="agent-menu-item" key={ii}>{(['name', 'description', 'price_text', 'review_note'] as const).map(field => <label key={field}>{field === 'name' ? 'Dish name' : field === 'price_text' ? 'Price as written' : field === 'review_note' ? 'Review note' : 'Description'}<input required={field === 'name'} maxLength={field === 'name' ? 200 : field === 'description' ? 1000 : field === 'price_text' ? 80 : 500} value={item[field] ?? ''} onChange={e => changeMenu({ ...menu, categories: menu.categories.map((c, i) => i === ci ? { ...c, items: c.items.map((it, j) => j === ii ? { ...it, [field]: e.target.value || null } : it) } : c) })} /></label>)}<button type="button" onClick={() => changeMenu({ ...menu, categories: menu.categories.map((c, i) => i === ci ? { ...c, items: c.items.filter((_, j) => j !== ii) } : c) })}>Remove dish</button></div>)}
@@ -234,7 +235,6 @@ export default function AgentInfoPanel({ snapshot, active, busy, stale, onBusyCh
       <label className="agent-check"><input type="checkbox" checked={reviewed} disabled={menuDirty || profileDirty || hoursDirty || !snapshot.menu.draft || snapshot.menu.draft.status !== 'draft'} onChange={e => setReviewed(e.target.checked)} />I reviewed every dish, price, and warning in this saved menu.</label>
       <button type="button" disabled={!reviewed || menuDirty || profileDirty || hoursDirty || snapshot.menu.draft?.status !== 'draft'} onClick={() => void run(signal => menuApi.confirm(restaurant.id, { expected_revision: baseline.menu.draft!.revision, confirmed: true }, signal))}>Confirm saved menu</button>
     </fieldset></details>
-    <details onToggle={e => setAssetsOpen(e.currentTarget.open)}><summary>Photos and files</summary>{assetsOpen && <AssetsPanel compact active={active} restaurantId={restaurant.id} busy={locked} onBusyChange={onBusyChange} onDirtyChange={changeAssetsDirty} />}</details>
-    {(profileDirty || hoursDirty || menuDirty) && <div className="agent-notice agent-save-bar"><p>Unsaved changes. Save everything together; your website stays unchanged until you update its preview and publish.</p><button type="button" className="agent-send" disabled={locked || implicitClear || (hoursDirty && (!!problem || !draft.timezone)) || (menuDirty && !!menuDataProblem(menu))} onClick={saveAll}>{pending ? 'Saving…' : 'Save all changes'}</button><button type="button" disabled={busy || pending || !active} onClick={discard}>Discard manual edits</button></div>}
+    {(profileDirty || hoursDirty || menuDirty) && <div className="agent-notice agent-save-bar"><p>Unsaved changes. Save everything together; your website stays unchanged until you update its preview and publish.</p><button type="button" className="agent-send" disabled={locked || languagesDirty || implicitClear || (hoursDirty && (!!problem || !draft.timezone)) || (menuDirty && !!menuDataProblem(menu))} onClick={saveAll}>{pending ? 'Saving…' : 'Save all changes'}</button><button type="button" disabled={busy || pending || !active} onClick={discard}>Discard manual edits</button></div>}
   </section>;
 }

@@ -1,3 +1,4 @@
+import type { LanguageSettings } from './website-languages.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { websiteDeploymentMode, websitePublicOrigin, type Config, type WebsiteDeploymentMode } from './config.js';
@@ -25,7 +26,7 @@ export interface WebsiteJob extends WebsiteJobRecord {
   restaurant_id: string; requesting_user_id: string; input: {
     message?: string; messages?: WebsiteMessage[]; brief?: string; asset_ids?: string[];
     public_assets_confirmed?: true; image_vision_confirmed?: true; expected_revision?: number; expected_restaurant_revision?: number;
-    base_version_id?: string;
+    base_version_id?: string; required_asset_id?: string; photo_layout?: 'cover' | 'inline'; preserve_image_ids?: string[];
     base_source?: { version_id: string; checksum: string; source_checksum: string; html_body: string; css: string };
   };
   snapshot: WebsiteSnapshot; agent_revision: number | null; lease_token: string | null;
@@ -74,7 +75,7 @@ export interface WebsiteRestaurant {
   name: string; description: string | null; cuisine_label: string | null; address_line1: string | null;
   address_line2: string | null; city: string | null; region: string | null; postal_code: string | null;
   country_code: string | null; contact_email: string | null; phone: string | null; timezone: string | null;
-  currency_code: string | null; primary_locale: string; reservation_enabled: boolean;
+  website_languages?: LanguageSettings; currency_code: string | null; primary_locale: string; reservation_enabled: boolean;
   reservation_notice: string | null; privacy_notice_version: string | null;
 }
 export const websiteJobColumns = 'id,kind,status,error_code,result_version_id,created_at,progress,trace';
@@ -106,7 +107,7 @@ export function requireWebsiteRestaurant(row: WebsiteRestaurant): void {
   if (!['draft', 'active'].includes(row.status)) throw new ApiError(409, 'RESTAURANT_UNAVAILABLE');
 }
 export async function websiteSnapshot(db: Database, row: WebsiteRestaurant, assetIds: string[], lockAssets = false): Promise<WebsiteSnapshot> {
-  const assets = await db.query<WebsiteSnapshot['assets'][number] & { status: string }>(`SELECT id,kind,mime_type,checksum,width_px,height_px,status
+  const assets = await db.query<WebsiteSnapshot['assets'][number] & { status: string }>(`SELECT id,kind,mime_type,checksum,width_px,height_px,status,origin
     FROM assets WHERE restaurant_id=$1 AND id=ANY($2::text[]) ORDER BY id ${lockAssets ? 'FOR UPDATE' : ''}`, [row.id, [...assetIds].sort()]);
   if (assets.rows.length !== assetIds.length || assets.rows.some(asset => asset.status !== 'ready')) throw new ApiError(404);
   if (assets.rows.filter(asset => asset.kind === 'menu_source').length > 1) invalid('asset_ids', 'ONE_MENU_SOURCE_ONLY');
@@ -123,8 +124,10 @@ export async function websiteSnapshot(db: Database, row: WebsiteRestaurant, asse
     address_line1: row.address_line1, address_line2: row.address_line2, city: row.city, region: row.region,
     postal_code: row.postal_code, country_code: row.country_code, contact_email: row.contact_email,
     contact_phone: row.phone, timezone: row.timezone, currency: row.currency_code, primary_locale: row.primary_locale,
-    reservation_enabled: row.reservation_enabled, reservation_notice: row.reservation_notice },
-    opening_hours: hours.rows, assets: assets.rows.map(({ status: _status, ...asset }) => asset) };
+    reservation_enabled: row.reservation_enabled, reservation_notice: row.reservation_notice,
+    ...(row.website_languages?.locales.length ? {website_languages: row.website_languages} : {}) },
+    opening_hours: hours.rows, assets: assets.rows.map(({ status: _status, origin, ...asset }) =>
+      origin === 'ai_illustration' ? { ...asset, origin } : asset) };
 }
 export function websiteFingerprint(input: unknown): string {
   return createHash('sha256').update(JSON.stringify(input)).digest('hex');

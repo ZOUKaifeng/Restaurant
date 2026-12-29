@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { CatalogPreview, useCatalog } from './PricingPage';
 import { onSessionExpired } from './api';
 import { billingErrorMessage, formatBillingAmount, formatBillingCredits, readOverview, type BillingOverview } from './billing-client';
 import { creditPeriodRange } from './usage-credits';
@@ -47,10 +48,10 @@ export function BillingOverviewView({ overview }: { overview: BillingOverview })
   const subscription = overview.subscription, credits = overview.credits;
   return <div className="billing-overview">
     <section className="billing-section" aria-label="Recorded subscription">
-      <p className="billing-label">Recorded subscription</p>
+      <p className="billing-label">Subscription</p>
       <h2>{subscription ? subscription.plan_name : 'No subscription'}</h2>
       {subscription && <p className="billing-muted">Observation record only — not proof of payment or entitlement. Payments are not enabled.</p>}
-      {!subscription && <p className="billing-muted">No subscription{overview.account === null ? ' · no billing account yet' : ''}.</p>}
+      {!subscription && <p className="billing-muted">You can keep using your workspace during testing.</p>}
       {subscription && <dl className="billing-facts">
         <div><dt>Plan record</dt><dd>{subscription.plan_name}</dd></div>
         <div><dt>Recorded status</dt><dd>{subscription.status}{overview.account && overview.account.status !== 'active' ? ` · account ${overview.account.status}` : ''}</dd></div>
@@ -77,28 +78,30 @@ export function BillingOverviewView({ overview }: { overview: BillingOverview })
         <p className="billing-muted">Test credits applied to calls started after grant. Earlier history is not deducted.</p>
         <p className="billing-note">Granted <time dateTime={credits.period.granted_at}>{credits.period.granted_at.replace('T', ' ').replace(/Z$/, '')} UTC</time>. Expires at <time dateTime={credits.period.ends_at}>{credits.period.ends_at.replace('T', ' ').replace(/Z$/, '')} UTC</time> (exclusive). No automatic renewal or next-month grant.</p>
       </> : <>
-        <h2>Not configured —</h2>
-        <p className="billing-muted">No confirmed credit balance or grant schedule. Usage observations are not a balance.</p>
+        <h2>No credit allowance yet</h2>
+        <p className="billing-muted">See Credit usage for a breakdown of your AI activity.</p>
       </>}
     </section>
-    <section className="billing-section" aria-label="Credit add-ons"><p className="billing-label">Credit add-ons</p><h2>No offers available</h2>
-      <p className="billing-muted">{overview.addons_status === 'draft' ? 'Draft credit add-ons recorded · currently unavailable. Purchases are not enabled.' : 'Credit top-ups are planned. Prices are not configured; purchases are unavailable.'}</p>
-    </section>
-    {overview.seed_eligibility === 'approved' && <p className="billing-badge">Seed eligibility approved · not purchasable</p>}
-    <p className="billing-note">Observation mode · generated <time dateTime={overview.generated_at}>{overview.generated_at.replace('T', ' ').replace(/Z$/, '')} UTC</time>.</p>
   </div>;
 }
 
 function BillingReader({ userId, busy, navigate }: Omit<BillingPageProps, 'active'>) {
   const state = useBillingOverview(userId, true);
-  return <div className="billing-page">
-    <header className="billing-heading"><div><p className="billing-eyebrow">Account / billing</p><h1>Billing</h1><p>Your recorded subscription and credit configuration.</p></div>
-      <nav className="billing-links" aria-label="Billing navigation"><PageLink href="/pricing" navigate={navigate} disabled={busy}>Pricing</PageLink><PageLink href="/account/usage" navigate={navigate} disabled={busy}>Usage</PageLink></nav>
+  const pricing = useCatalog();
+  return <div className="billing-page account-billing">
+    <header className="billing-heading"><div><p className="billing-eyebrow">Account</p><h1>Billing</h1></div>
+      <nav className="billing-links" aria-label="Billing navigation"><PageLink href="/pricing" navigate={navigate} disabled={busy}>View public pricing</PageLink><PageLink href="/account/usage" navigate={navigate} disabled={busy}>Credit usage</PageLink></nav>
     </header>
-    <p className="billing-muted">Payments are not enabled. Subscriptions and credit purchases are unavailable.</p>
     {state.loading && <p className="billing-read-status" role="status">Loading billing…</p>}
     {state.error && <p className="billing-error" role="alert">{state.error}</p>}
-    {state.data && <BillingOverviewView overview={state.data} />}
+    {state.data && <>
+      <BillingOverviewView overview={state.data} />
+      <section className="billing-compare" aria-label="Plan preview">
+        <h2>Plans &amp; credits</h2>
+        <p className="billing-muted">Preview monthly prices in USD. Payments are not enabled.</p>
+        <CatalogPreview state={pricing} />
+      </section>
+    </>}
   </div>;
 }
 

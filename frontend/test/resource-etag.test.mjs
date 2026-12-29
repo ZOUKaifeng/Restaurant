@@ -55,7 +55,7 @@ function restaurant(overrides = {}) {
     reservation_enabled: false, created_at: NOW, updated_at: NOW,
     description: null, cuisine_label: null, country_code: null, region: null, city: null,
     address_line1: null, address_line2: null, postal_code: null, contact_email: null, phone: null,
-    currency_code: null, readiness: { ready_for_publication: false, missing_fields: ['phone'] }, ...overrides,
+    currency_code: null, readiness: { profile_complete: false, missing_fields: ['phone'] }, ...overrides,
   };
 }
 function hours(revision = 7, intervals = []) {

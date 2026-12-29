@@ -454,7 +454,7 @@ test('010 真实迁移导入 007 并幂等：逐调用原 counts、legacy 非收
     await db.query(`DROP TABLE billing_subscriptions,billing_offer_grants,billing_price_versions,
       billing_credit_pack_versions,billing_plan_versions`);
     await db.query('DROP FUNCTION guard_billing_catalog_version(),guard_billing_offer_grant(),guard_billing_subscription()');
-    await db.query("DELETE FROM schema_migrations WHERE version='011_billing_catalog'");
+    await db.query("DELETE FROM schema_migrations WHERE version IN ('011_billing_catalog','030_monthly_plans')");
     await db.query('DROP TABLE ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts');
     await db.query(`DROP FUNCTION guard_billing_account(),guard_ai_model_call(),guard_ai_quota_period(),guard_ai_quota_ledger(),project_ai_quota_entry(),
       apply_ai_quota_entry(text,text,text,text,text,bigint,bigint,bigint,text,text)`);

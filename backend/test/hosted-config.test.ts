@@ -22,6 +22,16 @@ function replaceWebsite(config: Config, values: Partial<NonNullable<Config['webs
   return { ...config, website: { ...config.website!, ...values } };
 }
 
+test('支付开关仅后端解析，生产环境缺少 PayPal 配置时仍能提供预览', () => {
+  assert.deepEqual(loadConfig(production).payments, { enabled: false, status: 'disabled' });
+  const requested = { ...production, PAYPAL_ENABLED: 'true' };
+  assert.deepEqual(loadConfig(requested).payments, { enabled: false, status: 'missing_configuration' });
+  const configured = { ...requested, PAYPAL_ENVIRONMENT: 'live', PAYPAL_CLIENT_ID: 'test-id',
+    PAYPAL_CLIENT_SECRET: 'test-secret', PAYPAL_WEBHOOK_ID: 'test-webhook' };
+  assert.deepEqual(loadConfig(configured).payments, { enabled: false, status: 'pending_integration' });
+  assert.equal(loadSitesConfig({ ...configured, ...hosted }).payments, undefined);
+});
+
 test('独立Sites入口不索取邮件或AI供应商密钥，生产Backend禁用邮件和S3规则不改变', () => {
   const withoutProviders = { ...env, NODE_ENV: 'production', ...hosted, STORAGE_MODE: 's3',
     S3_REGION: 'us-east-1', S3_BUCKET: 'synthetic-assets', DEEPSEEK_API_KEY: 'must-not-pass-to-sites' };
@@ -211,11 +221,13 @@ test('公共读取参数包含实际模式和owner，原校验和资格检查保
 
 test('015仅扩展发布模式CHECK，后续016和017不改015历史行或权限', () => {
   const migrations = loadMigrations();
-  assert.equal(migrations.length, 26);
+  assert.equal(migrations.length, 31);
   assert.equal(migrations[14]?.version, '015_hosted_sites');
   assert.equal(migrations[15]?.version, '016_conversation_agent');
   assert.equal(migrations[16]?.version, '017_conversation_menu_sources');
-  assert.equal(migrations.at(-1)?.version, '029_website_domains');
+  assert.equal(migrations[28]?.version, '029_website_domains');
+  assert.equal(migrations[29]?.version, '030_monthly_plans');
+  assert.equal(migrations.at(-1)?.version, '031_platform_admin');
   assert.equal(projectTables(migrations).length, 44);
   const sql = migrations[14]!.sql;
   assert.match(sql, /DROP CONSTRAINT website_publications_deployment_mode_check/);

@@ -1,3 +1,5 @@
+import { supportsCover } from './website-display.js';
+import { requireWebsiteTranslations, translationSource } from './website-languages.js';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
@@ -16,8 +18,8 @@ import {
   type WebsiteRestaurant, type WebsiteAgent as Agent, type WebsiteState, type WebsiteVersion,
 } from './website-access.js';
 
-import { readWebsiteSource, websiteContentHash, websiteSourceStatus } from './website-source.js';
-import type { WebsiteContentVersion, WebsiteContentVersionPage } from './website-content-types.js';
+import { contentVersion, websiteDesignInput, readWebsiteSource, websiteContentHash, websiteSourceStatus } from './website-source.js';
+import type { WebsiteContentVersionPage } from './website-content-types.js';
 
 const base = '/api/v1/restaurants/:restaurantId/website';
 function privateHeaders(reply: FastifyReply): void {
@@ -99,13 +101,6 @@ function readVersionCursor(config: Config, value: unknown, userId: string, rid: 
     return cursor;
   } catch { throw new ApiError(400, 'WEBSITE_CURSOR_INVALID'); }
 }
-async function contentVersion(db: PoolClient, version: WebsiteVersion): Promise<WebsiteContentVersion> {
-  const source = await readWebsiteSource(db, version.restaurant_id, version.id);
-  return { id: version.id, restaurant_id: version.restaurant_id, version_number: version.version_number,
-    summary: version.summary, created_at: version.created_at.toISOString(), checksum: version.checksum, asset_ids: version.asset_ids,
-    source_status: await websiteSourceStatus(db, version), origin: source?.origin ?? 'legacy',
-    base_version_id: source?.base_version_id ?? null, public_content_hash: source?.public_content_hash ?? null };
-}
 export function registerWebsites(app: FastifyInstance, pool: Pool, config: Config): void {
   const store = createAssetStore(config);
   app.addHook('onClose', async () => store.close());
@@ -182,11 +177,16 @@ export function registerWebsites(app: FastifyInstance, pool: Pool, config: Confi
   app.post(`${base}/generations`, async (request, reply) => {
     privateHeaders(reply);
     const session = (await requireWrite(pool, config, request))!, { rid } = params(request);
-    const value = body(request, ['brief', 'asset_ids', 'public_assets_confirmed', 'expected_restaurant_revision'], ['expected_menu_revision', 'image_vision_confirmed']);
+    const value = body(request, ['brief', 'asset_ids', 'public_assets_confirmed', 'expected_restaurant_revision'], ['expected_menu_revision', 'image_vision_confirmed', 'base_version_id', 'required_asset_id', 'photo_layout']);
     if (Object.hasOwn(value, 'image_vision_confirmed') && value.image_vision_confirmed !== true) invalid('image_vision_confirmed', 'CONFIRMATION_REQUIRED');
     if (value.public_assets_confirmed !== true) invalid('public_assets_confirmed', 'CONFIRMATION_REQUIRED');
     if (!Array.isArray(value.asset_ids) || value.asset_ids.length > 8 || value.asset_ids.some(aid => typeof aid !== 'string' || !/^ast_[A-Za-z0-9_-]{24}$/.test(aid)) || new Set(value.asset_ids).size !== value.asset_ids.length) invalid('asset_ids');
-    const input = { brief: text(value.brief, 'brief', 3000), asset_ids: value.asset_ids as string[], public_assets_confirmed: true as const,
+    if (value.required_asset_id !== undefined && !value.asset_ids.includes(value.required_asset_id)) invalid('required_asset_id');
+    const layout = value.photo_layout;
+    if (layout !== undefined && (!value.required_asset_id || (layout !== 'cover' && layout !== 'inline'))) invalid('photo_layout');
+    const input = { ...(layout === 'cover' || layout === 'inline' ? { photo_layout: layout } : {}), ...(value.base_version_id !== undefined ? { base_version_id: objectId(value.base_version_id, 'base_version_id') } : {}),
+      ...(value.required_asset_id !== undefined ? { required_asset_id: objectId(value.required_asset_id, 'required_asset_id') } : {}),
+      brief: text(value.brief, 'brief', 3000), asset_ids: value.asset_ids as string[], public_assets_confirmed: true as const,
       expected_restaurant_revision: revision(value.expected_restaurant_revision, 'expected_restaurant_revision'),
       ...(value.image_vision_confirmed === true ? { image_vision_confirmed: true as const } : {}),
       ...(Object.hasOwn(value, 'expected_menu_revision') ? { expected_menu_revision: revision(value.expected_menu_revision, 'expected_menu_revision') } : {}) };
@@ -201,12 +201,26 @@ export function registerWebsites(app: FastifyInstance, pool: Pool, config: Confi
       if (input.expected_menu_revision !== undefined && input.expected_menu_revision !== (menuDraft?.revision ?? 0)) throw new ApiError(409, 'MENU_REVISION_CONFLICT');
       const confirmedMenu = await readConfirmedMenu(db, rid);
       const snapshot = await websiteSnapshot(db, row, input.asset_ids, true);
+      requireWebsiteTranslations(row,translationSource(row,confirmedMenu?.data));
       snapshot.menu = confirmedMenu;
+      if (input.required_asset_id) {
+        const image = snapshot.assets.find(asset => asset.id === input.required_asset_id);
+        if (!image || image.kind === 'menu_source' || !image.mime_type.startsWith('image/')) invalid('required_asset_id');
+        if (layout === 'cover' && !supportsCover(image)) invalid('photo_layout');
+        if (menuDraft?.status === 'draft') throw new ApiError(409, 'MENU_CONFIRMATION_REQUIRED');
+        const latest = (await db.query('SELECT id FROM website_versions WHERE restaurant_id=$1 ORDER BY version_number DESC LIMIT 1', [rid])).rows[0];
+        if (latest?.id !== input.base_version_id) throw new ApiError(409, 'WEBSITE_BASE_SOURCE_CONFLICT');
+        if ((await db.query(`SELECT id FROM assets WHERE restaurant_id=$1 AND id=ANY($2::text[])
+          AND rights_confirmed_at IS NOT NULL AND safety_status='approved'`, [rid, input.asset_ids])).rowCount !== input.asset_ids.length)
+          throw new ApiError(422, 'ASSET_NOT_AUTHORIZED');
+      }
+      const { design, displayedImages } = await websiteDesignInput(db, rid, input.brief, input.base_version_id);
+      const keep = input.required_asset_id ? displayedImages.filter(id => input.asset_ids.includes(id)) : [];
       await initialize(db, rid);
       const jid = id('wsj');
       const inserted = await db.query<WebsiteJobRecord>(`INSERT INTO website_jobs(id,restaurant_id,requesting_user_id,kind,idempotency_key,request_fingerprint,input,snapshot)
         VALUES($1,$2,$3,'generate',$4,$5,$6,$7) RETURNING ${websiteJobColumns}`,
-      [jid, rid, session.user.id, key, fingerprint, JSON.stringify(input), JSON.stringify(snapshot)]);
+      [jid, rid, session.user.id, key, fingerprint, JSON.stringify({ ...input, ...design, ...(keep.length ? { preserve_image_ids:keep } : {}) }), JSON.stringify(snapshot)]);
       for (const asset of snapshot.assets) await db.query(`INSERT INTO asset_references(id,restaurant_id,asset_id,purpose,resource_id)
         VALUES($1,$2,$3,'website_job',$4)`, [id('ref'), rid, asset.id, jid]);
       await websiteAudit(db, session.user.id, rid, jid, 'website_generate', request.id);
@@ -303,7 +317,7 @@ export function registerWebsites(app: FastifyInstance, pool: Pool, config: Confi
     return locked(pool, config, session, rid, async db => {
       const version = await readyWebsiteVersion(db, rid, vid!);
       // HTML 仅作为 JSON 字符串返回，后台域名绝不执行生成内容。
-      return { html: version.html, checksum: version.checksum, assets: version.snapshot.assets.map(asset => ({ id: asset.id,
+      return { html: version.html, checksum: version.checksum, image_variants: true, assets: version.snapshot.assets.map(asset => ({ id: asset.id,
         content_url: `/api/v1/restaurants/${rid}/assets/${asset.id}/content`, mime_type: asset.mime_type })) };
     });
   });

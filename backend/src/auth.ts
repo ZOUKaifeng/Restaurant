@@ -38,6 +38,24 @@ async function actionTarget(db: PoolClient, config: Config, token: string, purpo
 async function cleanupAction(db: PoolClient, tokenId: string): Promise<void> {
   await db.query(`UPDATE email_outbox SET sensitive_payload_ciphertext=NULL,status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,updated_at=now() WHERE auth_token_id=$1`, [tokenId]);
 }
+// Both login flows verify the password before the transaction, then re-check
+// the exact credential under the user lock so a password reset wins the race.
+export async function authenticatePassword(pool: Pool, value: unknown) {
+  const body = input('LoginInput', value);
+  const initial = await pool.query<{ id: string; password_hash: string }>(`SELECT u.id,i.password_hash FROM users u JOIN auth_identities i ON i.user_id=u.id AND i.provider='password' WHERE u.email_normalized=$1`, [body.email]);
+  const credentials = initial.rows[0];
+  if (!await verifyPassword(credentials?.password_hash, body.password as string) || !credentials) throw new ApiError(401);
+  return credentials;
+}
+export async function lockLoginUser(db: PoolClient, credentials: Awaited<ReturnType<typeof authenticatePassword>>, previousId?: string) {
+  // 切换账户时也先锁旧会话用户；两名用户按 ID 排序，避免互换登录死锁。
+  const result = await db.query('SELECT * FROM users WHERE id=ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE', [[credentials.id, ...(previousId ? [previousId] : [])]]);
+  const current = result.rows.find(row => row.id === credentials.id);
+  const identity = await db.query('SELECT password_hash FROM auth_identities WHERE user_id=$1', [credentials.id]);
+  if (!current || identity.rows[0]?.password_hash !== credentials.password_hash) throw new ApiError(401);
+  return current;
+}
+
 export function registerAuth(app: FastifyInstance, pool: Pool, config: Config): void {
   app.get('/api/v1/auth/registration-policy', async () => ({ terms_version: 'terms-v1', terms_url: '/legal/terms-v1', privacy_notice_version: 'privacy-v1', privacy_url: '/legal/privacy-v1', supported_locales: locales, password_min_length: 15, password_max_length: 128 }));
   app.get('/api/v1/auth/csrf', async (request, reply) => issueCsrf(pool, config, request, reply));
@@ -135,17 +153,10 @@ export function registerAuth(app: FastifyInstance, pool: Pool, config: Config): 
   });
   app.post('/api/v1/auth/login', async (request, reply) => {
     const previous = await requireWrite(pool, config, request, false);
-    const body = input('LoginInput', request.body);
-    const initial = await pool.query(`SELECT u.id,i.password_hash FROM users u JOIN auth_identities i ON i.user_id=u.id AND i.provider='password' WHERE u.email_normalized=$1`, [body.email]);
-    const credentials = initial.rows[0];
-    if (!await verifyPassword(credentials?.password_hash, body.password as string)) throw new ApiError(401);
+    const credentials = await authenticatePassword(pool, request.body);
     const token = secret(), sessionHash = digest(config, token, 'session'), expires = new Date(Date.now() + 24 * 3600 * 1000);
     const user = await transaction(pool, async db => {
-      // 切换账户时也先锁旧会话用户；两名用户按 ID 排序，避免互换登录死锁。
-      const result = await db.query('SELECT * FROM users WHERE id=ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE', [[credentials.id, ...(previous ? [previous.user.id] : [])]]);
-      const current = result.rows.find(row => row.id === credentials.id);
-      const identity = await db.query('SELECT password_hash FROM auth_identities WHERE user_id=$1', [credentials.id]);
-      if (!current || identity.rows[0]?.password_hash !== credentials.password_hash) throw new ApiError(401);
+      const current = await lockLoginUser(db, credentials, previous?.user.id);
       if (['suspended', 'deleted'].includes(current.status)) throw new ApiError(403, 'ACCOUNT_UNAVAILABLE');
       if (!current.email_verified_at || current.status !== 'active') throw new ApiError(403, 'EMAIL_VERIFICATION_REQUIRED');
       if (previous) await db.query(`UPDATE auth_sessions SET revoked_at=now(),updated_at=now()

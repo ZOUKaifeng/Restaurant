@@ -73,7 +73,7 @@ export async function findSession(pool: Pool, config: Config, request: FastifyRe
   const sessionHash = digest(config, raw, 'session');
   const result = await pool.query(`SELECT s.id AS session_id,s.expires_at,u.id,u.email,u.display_name,u.locale,u.status,u.email_verified_at,u.created_at
     FROM auth_sessions s JOIN users u ON u.id=s.user_id
-    WHERE s.session_secret_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now()
+    WHERE s.session_secret_hash=$1 AND s.session_scope='merchant' AND s.revoked_at IS NULL AND s.expires_at>now()
     AND u.status='active' AND u.email_verified_at IS NOT NULL`, [sessionHash]);
   const row = result.rows[0];
   if (!row) return null;
@@ -91,10 +91,10 @@ export async function lockAuthenticated(client: PoolClient, _config: Config, ses
     FROM users WHERE id=$1 FOR NO KEY UPDATE`, [session.user.id]);
   const user = users.rows[0];
   if (!user || user.status !== 'active' || !user.email_verified_at) throw new ApiError(401);
-  const sessions = await client.query(`SELECT id,user_id,session_secret_hash,revoked_at,expires_at
+  const sessions = await client.query(`SELECT id,user_id,session_secret_hash,session_scope,revoked_at,expires_at
     FROM auth_sessions WHERE id=$1 FOR UPDATE`, [session.sessionId]);
   const current = sessions.rows[0];
-  if (!current || current.user_id !== user.id || current.revoked_at ||
+  if (!current || current.session_scope !== 'merchant' || current.user_id !== user.id || current.revoked_at ||
       typeof current.session_secret_hash !== 'string' || !equal(current.session_secret_hash, session.sessionHash)) throw new ApiError(401);
   // 在锁等待结束后读取数据库时钟，不使用事务开始时间或锁前求值的快照。
   const clock = await client.query('SELECT $1::timestamptz > clock_timestamp() AS valid', [current.expires_at]);

@@ -18,7 +18,7 @@ import { publicationView, readyWebsiteVersion, requireWebsiteRestaurant, website
   type WebsiteVersion } from './website-access.js';
 import { renderWebsite, WebsiteValidationError, type WebsiteSnapshot } from './website-html.js';
 import { insertWebsiteSource, readWebsiteSource, websiteContentDifferences, websiteContentHash,
-  websiteSourceStatus } from './website-source.js';
+  contentVersion, websiteSourceStatus } from './website-source.js';
 import type { WebsiteContentPreviewInput, WebsiteContentPreviewResult, WebsiteContentVersion,
   WebsiteEditableContent, WebsiteWorkbenchReport, WebsiteStoredSource } from './website-content-types.js';
 
@@ -79,13 +79,6 @@ async function readVersion(db: Database, rid: string, vid: string): Promise<Webs
   if (!version) throw new ApiError(404);
   return version;
 }
-async function contentVersion(db: Database, version: WebsiteVersion): Promise<WebsiteContentVersion> {
-  const source = await readWebsiteSource(db, version.restaurant_id, version.id);
-  return { id: version.id, restaurant_id: version.restaurant_id, version_number: version.version_number,
-    summary: version.summary, created_at: version.created_at.toISOString(), checksum: version.checksum, asset_ids: version.asset_ids,
-    source_status: await websiteSourceStatus(db, version), origin: source?.origin ?? 'legacy',
-    base_version_id: source?.base_version_id ?? null, public_content_hash: source?.public_content_hash ?? null };
-}
 async function editableContent(db: Database, row: RestaurantContentRow): Promise<WebsiteEditableContent> {
   const menu = await readMenuDraft(db, row.id);
   return { restaurant: editableRestaurant(row), restaurant_revision: row.revision, opening_hours: row.intervals,
@@ -117,10 +110,25 @@ export function registerWebsiteContent(app: FastifyInstance, pool: Pool, config:
       const row = await readRestaurantContent(db, rid), content = await editableContent(db, row);
       const pub = (await db.query('SELECT revision,published_version_id,slug,deployment_mode FROM website_publications WHERE restaurant_id=$1', [rid])).rows[0];
       const latest = (await db.query<WebsiteVersion>('SELECT * FROM website_versions WHERE restaurant_id=$1 ORDER BY version_number DESC LIMIT 1', [rid])).rows[0] ?? null;
-      const published = pub?.published_version_id ? await readVersion(db, rid, pub.published_version_id) : null;
-      const editing = query.base_version_id ? await readVersion(db, rid, query.base_version_id as string) : published ?? latest;
+      // The same saved version can be latest, published and selected. Reuse only inside this transaction.
+      const versions = new Map<string, WebsiteVersion>();
+      if (latest) versions.set(latest.id, latest);
+      async function versionFor(vid: string) {
+        const version = versions.get(vid) ?? await readVersion(db, rid, vid);
+        versions.set(vid, version);
+        return version;
+      }
+      const views = new Map<string, WebsiteContentVersion>();
+      async function viewFor(version: WebsiteVersion | null) {
+        if (!version) return null;
+        const view = views.get(version.id) ?? await contentVersion(db, version);
+        views.set(version.id, view);
+        return view;
+      }
+      const published = pub?.published_version_id ? await versionFor(pub.published_version_id) : null;
+      const editing = query.base_version_id ? await versionFor(query.base_version_id as string) : published ?? latest;
       const snapshot = await websiteSnapshot(db, row, editing?.asset_ids ?? []);
-      const editingView = editing ? await contentVersion(db, editing) : null, blockers: string[] = [];
+      const editingView = await viewFor(editing), blockers: string[] = [];
       if (!editing) blockers.push('WEBSITE_BASE_REQUIRED');
       else if (editingView?.source_status === 'missing') blockers.push('WEBSITE_SOURCE_MISSING');
       else if (editingView?.source_status === 'incompatible') blockers.push('WEBSITE_SOURCE_INCOMPATIBLE');
@@ -130,11 +138,11 @@ export function registerWebsiteContent(app: FastifyInstance, pool: Pool, config:
         if ((await db.query(`SELECT id FROM ${table} WHERE restaurant_id=$1 AND status IN ('queued','running') LIMIT 1`, [rid])).rowCount) blockers.push(code);
       }
       return { restaurant_id: rid, generated_at: new Date().toISOString(), publication: publicationView(config, pub),
-        published_version: published ? await contentVersion(db, published) : null, editing_version: editingView,
-        latest_version: latest ? await contentVersion(db, latest) : null, content,
+        published_version: await viewFor(published), editing_version: editingView,
+        latest_version: await viewFor(latest), content,
         current_public_content_hash: websiteContentHash(snapshot), differences: editing ? websiteContentDifferences(editing.snapshot, snapshot) : [],
         saved_differences: editing && editingView?.origin === 'content_refresh' && editingView.base_version_id
-          ? websiteContentDifferences((await readVersion(db, rid, editingView.base_version_id)).snapshot, editing.snapshot) : [],
+          ? websiteContentDifferences((await versionFor(editingView.base_version_id)).snapshot, editing.snapshot) : [],
         blockers, model_configured: Boolean(websiteSettings(config)?.apiKey?.trim()), ai_usage_mode: 'observation' } satisfies WebsiteWorkbenchReport;
     });
   });
@@ -189,7 +197,7 @@ export function registerWebsiteContent(app: FastifyInstance, pool: Pool, config:
         const summary = `Updated ${differences.map(d => d.field === 'hours' ? 'opening hours' : d.field).join(', ') || 'website content'}`;
         const raw = { html_body: source.html_body, css: source.css, summary };
         let rendered: ReturnType<typeof renderWebsite>;
-        try { rendered = renderWebsite(raw, snapshot); }
+        try { rendered = renderWebsite(raw, snapshot, source.renderer_version === 'website-v1'); }
         catch (error) {
           if (error instanceof WebsiteValidationError) throw new ApiError(422, 'WEBSITE_CONTENT_INVALID');
           throw error;
@@ -202,7 +210,7 @@ export function registerWebsiteContent(app: FastifyInstance, pool: Pool, config:
           resultVersion = (await db.query<WebsiteVersion>(`INSERT INTO website_versions(id,restaurant_id,version_number,summary,
             html,checksum,snapshot,asset_ids,model,usage) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
           [id('wsv'), rid, max + 1, summary, rendered.html, rendered.checksum, JSON.stringify(snapshot), snapshot.assets.map(a => a.id), null, null])).rows[0]!;
-          await insertWebsiteSource(db, resultVersion, raw, { origin: 'content_refresh', baseVersionId: version.id,
+          await insertWebsiteSource(db, resultVersion, raw, { origin: 'content_refresh', legacy: source.renderer_version === 'website-v1', baseVersionId: version.id,
             restaurantRevision: saved.revision, menuRevision: content.menu.revision });
         }
       }

@@ -11,6 +11,8 @@
 !contracts/**
 !migrations/
 !migrations/**
+!skills/
+!skills/**
 
 **/.env*
 **/.workbuddy

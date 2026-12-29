@@ -1410,7 +1410,7 @@
     "/restaurants/{restaurantId}/assets/{assetId}/content": {
       "get": {
         "operationId": "getAssetContent",
-        "summary": "授权读取实际文件内容",
+        "summary": "授权读取原文件或小尺寸图片",
         "tags": [
           "Assets"
         ],
@@ -1425,6 +1425,12 @@
           },
           {
             "$ref": "#/components/parameters/AssetId"
+          },
+          {
+            "in": "query",
+            "name": "variant",
+            "description": "仅图片可用。thumbnail 最长边 512px，preview 最长边 1200px，不放大。省略时返回原文件。",
+            "schema": { "type": "string", "enum": ["thumbnail", "preview"] }
           }
         ],
         "responses": {
@@ -1761,7 +1767,7 @@
             }
           }
         },
-        "description": "所有素材私有，服务端读前后核验权限与墓碑，并核对size/checksum。图片可inline；PDF只attachment，CSP sandbox、nosniff、no-referrer。数据库存随机storage_key不出接口；无目录任意读写。"
+        "description": "所有素材私有，服务端读取前后核验权限与墓碑，并核对原文件大小和校验值。仅原文件返回 ETag 和 X-Resource-ETag。缩小图片保持原格式，不改变原文件和素材版本。PDF 只允许附件下载，使用 CSP sandbox、nosniff、no-referrer。数据库存随机 storage_key，不在接口返回。"
       }
     }
   },
@@ -1793,7 +1799,7 @@
           },
           "origin": {
             "type": "string",
-            "enum": ["upload", "ai_enhanced"]
+            "enum": ["upload", "ai_enhanced", "ai_illustration"]
           },
           "original_filename": {
             "type": "string",

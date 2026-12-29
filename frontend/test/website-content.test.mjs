@@ -104,7 +104,7 @@ function restaurant(overrides = {}) {
     description: '仅展示商家保存的事实', cuisine_label: null, country_code: null, region: null, city: null,
     address_line1: null, address_line2: null, postal_code: null, contact_email: null, phone: null,
     timezone: null, currency_code: null, primary_locale: 'zh-CN', reservation_enabled: false,
-    created_at: NOW, updated_at: NOW, readiness: { ready_for_publication: false, missing_fields: ['phone'] }, ...overrides,
+    created_at: NOW, updated_at: NOW, readiness: { profile_complete: false, missing_fields: ['phone'] }, ...overrides,
   };
 }
 function state(overrides = {}) {
@@ -1261,4 +1261,23 @@ test('图片保存中卸载后不得更新 UI，非本地预览地址拒绝',asy
   const h=photoHarness();await h.settle();h.click('Save to assets');await h.settle();h.unmount();
   pending.resolve(response(photoFixture('saved')));await turn();await turn();
   assert.throws(()=>load('photo-client.ts').readPhoto({...photoFixture(),preview_url:'https://external.test/image.png'},PHOTO_RID),apiError(502,'RESPONSE_INVALID'));
+});
+
+test('Info 网站语言选择只保存配置，不自动生成或发布',async()=>{
+ const rid=`rst_${'l'.repeat(24)}`,url=`/api/v1/restaurants/${rid}/website-languages`;
+ const initial={primary_locale:'en',source_locale:'en',locales:['en'],source_hash:'a'.repeat(64),source:{name:'Cedar',description:null,cuisine_type:null,categories:[]},translations:{},status:{en:'source'}};
+ let saved=0;
+ responder=call=>{
+  if(call.url!==url)throw new Error(call.url);
+  if(call.options.method==='PUT'){
+   const body=JSON.parse(call.options.body);assert.deepEqual(body.locales,['en','es']);assert.equal(body.primary_locale,'en');assert.deepEqual(body.translations,{});
+   assert.equal(call.options.headers.get('If-Match'),`"restaurant-${rid}-v1"`);
+   return response({...initial,locales:body.locales,status:{en:'source',es:'missing'}},200,{ETag:`"restaurant-${rid}-v2"`});
+  }
+  return response(initial,200,{ETag:`"restaurant-${rid}-v1"`});
+ };
+ const h=hooksHarness('WebsiteLanguagesPanel.tsx',{restaurantId:rid,active:true,busy:false,onSaved:async()=>saved++,onDirtyChange:()=>{}});
+ await h.settle();h.elements(n=>n.type==='input'&&n.props.type==='checkbox')[2].props.onChange({target:{checked:true}});h.commit();assert.match(h.text(),/Translation needed/);
+ assert.equal(calls.filter(c=>c.options.method==='PUT').length,0);h.click('Save website languages');await h.settle();
+ assert.equal(saved,1);assert.equal(calls.filter(c=>c.options.method==='PUT').length,1);
 });

@@ -151,6 +151,6 @@ export function LocaleSelect({ name, defaultValue, locales, id }: {
   name: string; defaultValue?: string; locales: string[]; id: string;
 }) {
   return <select id={id} name={name} defaultValue={defaultValue && locales.includes(defaultValue) ? defaultValue : locales.includes('en') ? 'en' : locales[0]} required>
-    {locales.map((locale) => <option key={locale} value={locale}>{locale === 'zh-CN' ? 'Chinese (Simplified)' : locale === 'en' ? 'English' : locale}</option>)}
+    {locales.map((locale) => <option key={locale} value={locale}>{locale === 'zh-CN' ? 'Chinese (Simplified)' : locale === 'en' ? 'English' : locale === 'es' ? 'Español' : locale}</option>)}
   </select>;
 }

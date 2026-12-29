@@ -104,7 +104,7 @@ function publishInput(v: WebsiteVersion, expectedRevision = 0, mode: 'current' |
 }
 
 test('纯测试：导出哈希契约稳定、原稿按精确字节，不纳入 summary', () => {
-  assert.equal(WEBSITE_RENDERER_VERSION, 'website-v1');
+  assert.equal(WEBSITE_RENDERER_VERSION, 'website-v2');
   assert.equal(websiteSourceChecksum(raw), createHash('sha256').update(JSON.stringify({ html_body: raw.html_body, css: raw.css })).digest('hex'));
   assert.equal(websiteSourceChecksum({ css: raw.css, html_body: raw.html_body }), websiteSourceChecksum(raw));
   assert.notEqual(websiteSourceChecksum({ ...raw, css: `${raw.css} ` }), websiteSourceChecksum(raw));
@@ -368,7 +368,7 @@ test('readiness 校验编译 HTML、snapshot、原稿 checksum 和 renderer 版�
     await rejected(db, () => db.query(`INSERT INTO website_version_sources(restaurant_id,version_id,origin,html_body,css,source_checksum,public_content_hash,restaurant_revision,source_job_id)
       VALUES($1,$2,'generation',$3,$4,$5,$6,1,$7)`, values));
     await rejected(db, () => db.query(`INSERT INTO website_version_sources(restaurant_id,version_id,origin,html_body,css,source_checksum,renderer_version,public_content_hash,restaurant_revision,source_job_id)
-      VALUES($1,$2,'generation',$3,$4,$5,'website-v2',$6,1,$7)`, [...values.slice(0, 4), websiteSourceChecksum(raw), ...values.slice(5)]));
+      VALUES($1,$2,'generation',$3,$4,$5,'website-v999',$6,1,$7)`, [...values.slice(0, 4), websiteSourceChecksum(raw), ...values.slice(5)]));
   });
 });
 test('应用角色仅可 SELECT/INSERT 指定列，owner 也不能改删 source/actions', async () => {
@@ -536,7 +536,7 @@ test('012 不阻旧无稿版本；真实旧成功稿只补 source/ref，不改 v
     await db.query('SAVEPOINT replay_012');
     await remove012ForMigrationReplay(db);
     const unknown = version(s, 1, raw, 'fixture-original-model');
-    const exact = version(s, 2, raw, 'fixture-original-model');
+    const exact = Object.assign(version(s, 2, raw, 'fixture-original-model'), renderWebsite(raw, s, true));
     const staleRaw = { ...raw, html_body: '<main>不同的旧任务稿</main>' };
     const inaccurate = version(s, 3, raw, 'fixture-original-model');
     await insertVersion(db, unknown);
@@ -560,7 +560,7 @@ test('012 不阻旧无稿版本；真实旧成功稿只补 source/ref，不改 v
     assert.equal(dryRun.find(e => e.version_id === exact.id)?.state, 'would_insert');
     assert.equal(dryRun.find(e => e.version_id === inaccurate.id)?.state, 'incompatible');
     assert.equal((await db.query('SELECT count(*) FROM website_version_sources')).rows[0].count, '0');
-    await insertWebsiteSource(db, exact, raw, { origin: 'generation', jobId: jobs[0]!, restaurantRevision: 1, menuRevision: null });
+    await insertWebsiteSource(db, exact, raw, { origin: 'generation', legacy: true, jobId: jobs[0]!, restaurantRevision: 1, menuRevision: null });
     await db.query('SET CONSTRAINTS ALL IMMEDIATE');
     assert.equal(await websiteSourceStatus(db, exact), 'available');
     assert.deepEqual((await db.query('SELECT to_jsonb(v) AS value FROM website_versions v WHERE restaurant_id=$1 ORDER BY version_number', [a.rid])).rows, beforeVersions);
@@ -625,5 +625,19 @@ test('回填默认 dry-run 且不读取秘密，apply 有独立环境白名单',
   assert.equal((await pool.query('SELECT count(*) FROM website_version_sources')).rows[0].count, before);
   assert.ok(!JSON.stringify(report).includes('html_body')); assert.ok(!JSON.stringify(report).includes('css'));
   await assert.rejects(() => backfillWebsiteSources(pool, config, true, {}));
+});
+
+test('version insert rejection rolls back the version and fails the job without replaying AI', async () => {
+  const a = await actor(), jid = id('wsj');
+  await pool.query(`INSERT INTO website_jobs(id,restaurant_id,requesting_user_id,kind,idempotency_key,request_fingerprint,input,snapshot)
+    VALUES($1,$2,$3,'generate',$4,$5,$6,$7)`, [jid, a.rid, a.uid, id('job'), 'a'.repeat(64), { brief: 'test', expected_restaurant_revision: -1 }, JSON.stringify(await snapshot(a))]);
+  let calls = 0;
+  const fixture: WebsiteJobClient = { chat: async () => { throw Error(); },
+    generate: async () => { calls++; return { ...raw, model:'deepseek-flash', usage:null }; } };
+  await runWebsiteJobs(pool, { ...config, website:{ ...config.website!, apiKey:'fixture-not-provider-key' } }, fixture);
+  assert.equal(calls,1);
+  assert.deepEqual((await pool.query('SELECT status,error_code,lease_token,result_version_id FROM website_jobs WHERE id=$1',[jid])).rows,
+    [{ status:'failed',error_code:'WEBSITE_SAVE_FAILED',lease_token:null,result_version_id:null }]);
+  assert.equal((await pool.query('SELECT id FROM website_versions WHERE restaurant_id=$1',[a.rid])).rowCount,0);
 });
 });

@@ -60,7 +60,7 @@ export interface RestaurantProfile {
 }
 export type RestaurantCreateInput = Pick<RestaurantProfile, 'name' | 'primary_locale'> & Partial<Omit<RestaurantProfile, 'name' | 'primary_locale'>>;
 export type RestaurantPatchInput = Partial<RestaurantProfile>;
-export interface Readiness { ready_for_publication: boolean; missing_fields: string[] }
+export interface Readiness { profile_complete: boolean; missing_fields: string[] }
 export interface Restaurant extends RestaurantProfile {
   id: string;
   slug: string;

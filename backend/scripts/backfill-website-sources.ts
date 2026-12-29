@@ -59,9 +59,14 @@ export async function backfillWebsiteSources(pool: Pool, config: Config, apply =
         !Number.isInteger(draft.restaurantRevision) || draft.restaurantRevision < 0 || draft.restaurantRevision > 2147483647) {
       entry.state = 'revision_unknown'; continue;
     }
+    let legacy = false;
     try {
       verifyWebsiteVersion(candidate);
-      const rendered = renderWebsite(draft.raw, candidate.snapshot);
+      let rendered = renderWebsite(draft.raw, candidate.snapshot);
+      if (rendered.checksum !== candidate.checksum) {
+        legacy = true;
+        rendered = renderWebsite(draft.raw, candidate.snapshot, true);
+      }
       if (rendered.html !== candidate.html || rendered.checksum !== candidate.checksum || !websiteSourceBindingsAvailable(draft.raw, candidate.snapshot)) {
         entry.state = 'incompatible'; continue;
       }
@@ -69,8 +74,8 @@ export async function backfillWebsiteSources(pool: Pool, config: Config, apply =
     const manifest = (await pool.query(`SELECT NOT EXISTS (
       SELECT 1 FROM jsonb_array_elements($2::jsonb) saved LEFT JOIN assets a ON a.restaurant_id=$1 AND a.id=saved->>'id'
         AND a.status='ready' AND a.safety_status='approved'
-        AND saved=jsonb_build_object('id',a.id,'kind',a.kind,'mime_type',a.mime_type,'checksum',a.checksum,
-          'width_px',a.width_px,'height_px',a.height_px) WHERE a.id IS NULL) AS ready`,
+        AND saved=(jsonb_build_object('id',a.id,'kind',a.kind,'mime_type',a.mime_type,'checksum',a.checksum,
+          'width_px',a.width_px,'height_px',a.height_px) || CASE WHEN a.origin='ai_illustration' THEN jsonb_build_object('origin',a.origin) ELSE '{}'::jsonb END) WHERE a.id IS NULL) AS ready`,
     [candidate.restaurant_id, JSON.stringify(candidate.snapshot.assets)])).rows[0];
     if (!manifest.ready) { entry.state = 'incompatible'; continue; }
     entry.state = 'would_insert';
@@ -80,7 +85,7 @@ export async function backfillWebsiteSources(pool: Pool, config: Config, apply =
       const existing = (await db.query('SELECT version_id FROM website_version_sources WHERE restaurant_id=$1 AND version_id=$2',
         [candidate.restaurant_id, candidate.id])).rowCount;
       if (existing) return 'already_inserted';
-      await insertWebsiteSource(db, candidate, draft.raw, { origin: 'generation', jobId: candidate.source_job_id,
+      await insertWebsiteSource(db, candidate, draft.raw, { legacy, origin: 'generation', jobId: candidate.source_job_id,
         restaurantRevision: draft.restaurantRevision, menuRevision: candidate.snapshot.menu?.revision ?? null });
       return 'inserted';
     });

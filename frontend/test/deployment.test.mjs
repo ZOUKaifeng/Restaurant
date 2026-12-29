@@ -51,11 +51,11 @@ const backendBuildCopies = [
   'COPY src/ ./src/',
   'COPY scripts/ ./scripts/',
   'COPY contracts/ ./contracts/',
-  'COPY migrations/ ./migrations/',
+  'COPY migrations/ ./migrations/', 'COPY skills/ ./skills/',
 ];
 const frontendBuildCopies = [
   'COPY frontend/package.json frontend/package-lock.json ./',
-  'COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts ./',
+  'COPY frontend/index.html frontend/admin.html frontend/tsconfig.json frontend/vite.config.ts ./',
   'COPY frontend/src/ ./src/',
   'COPY frontend/public/ ./public/',
   'COPY backend/src/billing-types.ts backend/src/ai-usage-types.ts /workspace/backend/src/',
@@ -85,6 +85,7 @@ test('后端运行层仅保留生产产物与资源，以 node 用户直接启�
     'COPY --from=build --chown=node:node /app/dist/ ./dist/',
     'COPY --from=build --chown=node:node /app/contracts/ ./contracts/',
     'COPY --from=build --chown=node:node /app/migrations/ ./migrations/',
+    'COPY --from=build --chown=node:node /app/skills/ ./skills/',
   ]);
   assert.ok(lines(runtime).includes('WORKDIR /app'));
   assert.deepEqual(lines(runtime).filter(line => line.startsWith('ENV ')), ['ENV NODE_ENV=production HOST=:: PORT=4000']);
@@ -125,13 +126,13 @@ test('前端运行层固定 Caddy，只复制静态产物与配置且端口可�
 
 test('根上下文白名单仅开放前端构建输入与两份后端类型，拒绝测试及私密文件', () => {
   assert.deepEqual(lines(rootIgnore).filter(line => line.startsWith('!')), [
-    '!frontend/', '!frontend/package.json', '!frontend/package-lock.json', '!frontend/index.html',
+    '!frontend/', '!frontend/package.json', '!frontend/package-lock.json', '!frontend/index.html', '!frontend/admin.html',
     '!frontend/tsconfig.json', '!frontend/vite.config.ts', '!frontend/Caddyfile',
     '!frontend/src/', '!frontend/src/**', '!frontend/public/', '!frontend/public/**',
     '!backend/', '!backend/src/', '!backend/src/billing-types.ts', '!backend/src/ai-usage-types.ts',
   ]);
   checkContext(rootIgnore, [
-    'frontend/package.json', 'frontend/package-lock.json', 'frontend/index.html', 'frontend/tsconfig.json',
+    'frontend/package.json', 'frontend/package-lock.json', 'frontend/index.html', 'frontend/admin.html', 'frontend/tsconfig.json',
     'frontend/vite.config.ts', 'frontend/Caddyfile', 'frontend/src/nested/example.tsx', 'frontend/public/brand/logo.svg',
     'backend/src/billing-types.ts', 'backend/src/ai-usage-types.ts',
   ], [
@@ -151,11 +152,11 @@ test('根上下文白名单仅开放前端构建输入与两份后端类型，�
 test('后端上下文只开放包锁、编译配置及源码资源，拒绝开发环境和秘密', () => {
   assert.deepEqual(lines(backendIgnore).filter(line => line.startsWith('!')), [
     '!package.json', '!package-lock.json', '!tsconfig.json', '!tsconfig.build.json',
-    '!src/', '!src/**', '!scripts/', '!scripts/**', '!contracts/', '!contracts/**', '!migrations/', '!migrations/**',
+    '!src/', '!src/**', '!scripts/', '!scripts/**', '!contracts/', '!contracts/**', '!migrations/', '!migrations/**', '!skills/', '!skills/**',
   ]);
   checkContext(backendIgnore, [
     'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.build.json', 'src/index.ts', 'src/mail-worker.ts',
-    'src/nested/module.mjs', 'scripts/migrate.ts', 'contracts/schema.json', 'migrations/001.sql',
+    'src/nested/module.mjs', 'scripts/migrate.ts', 'contracts/schema.json', 'migrations/001.sql', 'skills/website/editorial/SKILL.md',
   ], [
     '.env.local', '.env.supabase.local', '.workbuddy/private.env', '.git/config', 'test/db.test.ts',
     'node_modules/typescript/index.js', 'dist/src/index.js', 'demos/example.html', 'outputs/result.json',
@@ -175,7 +176,8 @@ test('Caddy 关闭自动 TLS 与管理接口，健康检查独立返回 200，AP
   assert.equal((caddy.match(/reverse_proxy/g) ?? []).length, 1);
   assert.ok(caddy.indexOf('handle /healthz') < caddy.indexOf('handle /api/*'));
   assert.ok(caddy.indexOf('handle /api/*') < caddy.indexOf('handle {'));
-  assert.doesNotMatch(caddy, /\b(?:handle_path|header_up|header_down|rewrite|uri|redir|tls|debug)\b|Access-Control-/i);
+  // The CSP base-uri directive is not a Caddy URI rewrite.
+  assert.doesNotMatch(caddy, /(?:^|\s)(?:handle_path|header_up|header_down|rewrite|uri|redir|tls|debug)\b|Access-Control-/i);
 });
 
 test('SPA 回退后设置首页不缓存，仅哈希静态资源使用 immutable 缓存', () => {
@@ -207,4 +209,12 @@ test('不引入秘密、构建时私网 DNS、启动迁移、TS loader 或旧式
   for (const directory of ['', 'backend', 'frontend']) for (const filename of [
     'railway.toml', 'railway.json', 'compose.yml', 'compose.yaml', 'docker-compose.yml', 'docker-compose.yaml',
   ]) assert.equal(existsSync(resolve(root, directory, filename)), false, `不应新增旧式或额外部署配置：${directory}/${filename}`);
+});
+
+test('平台管理台使用独立 HTML 和来源策略，普通商家入口不打包管理台', () => {
+  assert.match(caddy, /@adminPage \{\s*host \{\$ADMIN_HOST:admin\.tablefolk\.work\}\s*not path \/api\/\* \/brand\/\* \/assets\/\* \/healthz/);
+  assert.match(caddy, /handle @adminPage \{[^}]*frame-ancestors 'none'[^}]*try_files \/admin\.html/);
+  assert.match(caddy, /@privateFile path \/admin\.html\s*handle @privateFile \{\s*respond 404/);
+  assert.match(read('frontend/admin.html'), /\/src\/admin\/main\.tsx/);
+  assert.doesNotMatch(read('frontend/index.html')+read('frontend/src/main.tsx'), /\/admin\//);
 });

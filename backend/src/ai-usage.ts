@@ -251,7 +251,7 @@ export function registerAiUsage(app: FastifyInstance, pool: Pool, config: Config
           await lockAuthenticated(db, config, session);
           if (input.filters.restaurant_id) await lockOwnedRestaurant(db, session.user.id, input.filters.restaurant_id);
           const account = await readAccount(db, session.user.id);
-          if (isAccount) return { mode: 'observation' as const, account, payment_enabled: false as const };
+          if (isAccount) return { mode: 'observation' as const, account, payment_enabled: config.payments?.enabled ?? false };
           if (isCalls) return readCalls(db, config, session.user.id, input.filters, input.limit, cursor);
           return readReport(db, session.user.id, input.filters, account);
         });
