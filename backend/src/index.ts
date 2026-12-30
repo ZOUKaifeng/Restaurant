@@ -1,3 +1,5 @@
+import { SandboxClient } from './paypal-client.js';
+import { reconcileBatch } from './paypal-settlement.js';
 import { runDomainChecks } from './website-domains.js';
 import { databaseDiagnostics } from './database-diagnostics.js';
 import { cleanupPhotos } from './photos.js';
@@ -18,6 +20,9 @@ async function main(): Promise<void> {
   const pool = createPool(config.databaseUrl);
   startupStage = 'APP_SETUP';
   const app = createApp({ pool, config });
+  const paypal = config.payments?.sandbox && new SandboxClient(config.payments.sandbox);
+  let paymentFlight:Promise<void>|undefined;
+  let lastPaymentCheck=0;
   let lastTrafficCleanup = 0;
   let lastPhotoCleanup = 0;
   let lastDomainCheck = 0;
@@ -29,11 +34,16 @@ async function main(): Promise<void> {
   app.addHook('onClose', async () => {
     stopping = true;
     if (timer) clearInterval(timer);
-    await Promise.all([flight, conversationFlight, domainFlight]);
+    await Promise.all([flight, conversationFlight, domainFlight, paymentFlight]);
     await pool.end();
   });
   const work = () => {
     if (stopping) return;
+    if (paypal && !paymentFlight && Date.now()-lastPaymentCheck>60000) {
+      lastPaymentCheck=Date.now();
+      paymentFlight=reconcileBatch(pool,paypal).catch(()=>{process.stderr.write('PayPal 沙箱对账暂未完成，稍后重试\n');})
+        .finally(()=>{paymentFlight=undefined;});
+    }
     if (!domainFlight && Date.now() - lastDomainCheck > 60000) {
       lastDomainCheck = Date.now();
       domainFlight = runDomainChecks(pool, config).catch(() => { process.stderr.write('域名检查暂未完成，将自动重试\n'); }).finally(() => { domainFlight = undefined; });

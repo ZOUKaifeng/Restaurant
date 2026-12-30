@@ -22,7 +22,7 @@ const uid = id('usr');
 let api: FastifyInstance, pool: Pool, owner: Pool;
 const prefix = '/api/v1/admin';
 const emails = ['admin','support','none'].map(role => role+'@example.test');
-const tables = 'platform_traffic,website_domains,photo_candidates,conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,website_model_calls,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_jobs,website_versions,website_agents,asset_references,asset_upload_intents,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
+import { businessTables as tables } from './business-tables.js';
 before(async () => {
   ({ pool, owner } = await createTestDatabasePools(scope));
   await migrate(owner, 'restaurant_test_app');
@@ -99,7 +99,7 @@ test('商家、客服不能登录，管理台只接受独立会话和管理域�
   assert.equal((await report(session,'overview')).statusCode,401);
   assert.equal((await api.inject({url:'/api/v1/auth/me',headers:merchant})).statusCode,200);
 });
-test('十个模块只返回指定字段，筛选、翻页、空结果和审计记录可用',async () => {
+test('各管理模块只返回指定字段，筛选、翻页、空结果和审计记录可用',async () => {
   const auth = await signedIn(), rid = id('rst');
   await owner.query(`INSERT INTO restaurants(id,created_by_user_id,create_idempotency_key,create_request_fingerprint,slug,name,primary_locale)
     VALUES($1,$2,$3,'test','test-place','春日餐厅','en')`,[rid,uid,id('create')]);
@@ -114,7 +114,7 @@ test('十个模块只返回指定字段，筛选、翻页、空结果和审计�
     await owner.query("INSERT INTO users(id,email,email_normalized,locale,terms_version,terms_accepted_at) VALUES($1,$2,$2,'en','test',now())",
       [id('usr'),'new'+i+'@example.test']);
   }
-  for (const section of ['overview','users','restaurants','websites','domains','usage','credits','subscriptions','system','audit']) {
+  for (const section of ['overview','users','restaurants','websites','domains','usage','credits','subscriptions','payments','system','audit']) {
     const res=await report(auth,section);
     assert.equal(res.statusCode,200,section+' '+res.body);
     assert.equal(res.headers['cache-control'],'no-store');

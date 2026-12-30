@@ -8,8 +8,8 @@ import './admin.css';
 import { TrafficView, TrafficDates, type Range } from './Traffic';
 
 const names:Record<Section,string> = {overview:'数据总览', traffic:'流量分析', users:'用户管理', restaurants:'餐厅管理', websites:'网站管理',
-  domains:'域名管理', usage:'AI 用量', credits:'积分管理', subscriptions:'订阅管理', system:'系统状态', audit:'操作日志'};
-const groups = [['平台',['overview','traffic','users','restaurants','websites','domains']],['用量与账单',['usage','credits','subscriptions']],['系统',['system','audit']]] as const;
+  domains:'域名管理', usage:'AI 用量', credits:'积分管理', subscriptions:'订阅管理', payments:'沙箱交易', system:'系统状态', audit:'操作日志'};
+const groups = [['平台',['overview','traffic','users','restaurants','websites','domains']],['用量与账单',['usage','credits','subscriptions','payments']],['系统',['system','audit']]] as const;
 function currentSection():Section {
   const key=location.hash.slice(1);
   return Object.hasOwn(names,key)?key as Section:'overview';

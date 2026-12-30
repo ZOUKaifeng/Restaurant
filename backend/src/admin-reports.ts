@@ -62,6 +62,12 @@ const lists = {
       CASE WHEN p.ends_at<=now() THEN 'expired' WHEN p.starts_at>now() THEN 'upcoming' ELSE 'current' END AS status
     FROM ai_quota_periods p JOIN billing_accounts b ON b.id=p.billing_account_id JOIN users u ON u.id=b.owner_user_id
     WHERE strpos(lower(concat_ws(' ',u.email,p.id)),lower($1))>0`,
+  payments: `SELECT c.id::text||coalesce(' / '||r.transaction_id,'') AS id,u.email,c.name,c.kind,
+      coalesce(r.status,c.status) AS status,c.status AS checkout_status,c.amount_minor,c.credits,
+      coalesce(r.paid_at,c.created_at) AS created_at,r.expires_at
+    FROM paypal_checkouts c JOIN billing_accounts a ON a.id=c.account_id JOIN users u ON u.id=a.owner_user_id
+    LEFT JOIN paypal_receipts r ON r.checkout_id=c.id
+    WHERE strpos(lower(concat_ws(' ',u.email,c.name,c.id,r.transaction_id)),lower($1))>0`,
   subscriptions: `SELECT s.id,u.email,p.name,s.status,s.period_end,s.paid_through,s.created_at,v.amount_minor,v.interval
     FROM billing_subscriptions s JOIN billing_accounts b ON b.id=s.billing_account_id JOIN users u ON u.id=b.owner_user_id
     JOIN billing_plan_versions p ON p.id=s.plan_version_id JOIN billing_price_versions v ON v.id=s.price_version_id

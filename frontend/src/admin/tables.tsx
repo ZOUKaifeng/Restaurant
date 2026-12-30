@@ -3,6 +3,7 @@ import { Icon } from './icons';
 import type { Row, List, System } from './client';
 
 const labels:Record<string,string> = {
+  awaiting_approval:'待授权', refunded:'已退款', review:'待核对', creating:'创建中', approved:'待结算', subscription:'月付', pack:'积分包',
   pending_verification:'待验证', active:'正常', suspended:'已停用', deleted:'已删除', closed:'已关闭', archived:'已归档',
   draft:'草稿', published:'已发布', pending:'待验证', error:'异常', deleting:'解绑中', started:'进行中',
   failed:'失败', completed:'完成', current:'生效中', upcoming:'待生效', expired:'已过期',
@@ -62,8 +63,15 @@ export const tables = {
   credits:{hint:'账号邮箱或周期 ID',filter:['current','upcoming','expired'],
     note:'按已授予的积分周期展示，未配置额度的账号不在此列表中。',
     columns:[email,['来源',r=>label(r.kind)],state,['授予',r=>credits(r.granted_tokens)],['消耗',r=>credits(r.consumed_tokens)],['预留',r=>credits(r.reserved_tokens)],['可用',r=>credits(r.available_tokens)],['到期时间',r=>time(r.ends_at)]]},
+  payments:{hint:'邮箱、商品、订单或交易 ID',filter:['completed','refunded','review','pending','approved','failed','cancelled','creating','suspended','past_due','expired'],
+    note:'仅显示 PayPal 沙箱订单和各期交易。金额为模拟报价，不计入营收。待核对的交易暂不计入模拟余额。',
+    columns:[['时间',r=>time(r.created_at)],email,['商品',r=>pair(r.name,label(r.kind))],['报价',r=>'$'+(Number(r.amount_minor)/100).toFixed(2)],
+      ['交易 / 订单',r=><>{status({...r,status:r.status==='pending'?'awaiting_approval':r.status})}
+        {r.status!==r.checkout_status && <small>{label(r.checkout_status)}</small>}</>],
+      ['积分',r=>r.credits],['周期结束',r=>time(r.expires_at,true)],
+      ['编号',r=><details className="payment-ids"><summary>查看</summary>{String(r.id).split(' / ').map(value=><small key={value}>{value}</small>)}</details>]]},
   subscriptions:{hint:'邮箱、套餐或订阅 ID',filter:['incomplete','active','past_due','suspended','cancelled','expired'],
-    note:'仅展示已有订阅记录。PayPal 收款尚未开放。',
+    note:'仅展示正式订阅记录。测试付款请查看沙箱交易。',
     columns:[email,['套餐',r=>r.name],['订阅价格',r=>'$'+(Number(r.amount_minor)/100).toFixed(2)+(r.interval==='month'?' / 月':' / 年')],state,['周期结束',r=>time(r.period_end)],['已付至',r=>time(r.paid_through)]]},
   audit:{hint:'邮箱、操作代码或对象 ID',filter:['success','denied','failed'],
     columns:[['发生时间',r=>time(r.created_at)],['操作人',r=>pair(r.email||'系统',label(r.actor_type))],['操作',r=>label(r.action)],['对象',r=>pair(label(r.entity_type),r.entity_id)],['结果',status]]},
@@ -85,7 +93,7 @@ export function ListTools({section,filters,change}:{section:keyof typeof tables;
     <label className="search"><Icon name="search"/><input key={filters.search} type="search" name="search" aria-label="搜索关键词" placeholder={table.hint} defaultValue={filters.search} maxLength={120}/></label>
     <button type="submit" className="solid">搜索</button>
     <select aria-label="筛选状态" value={filters.status} onChange={e=>change({...filters,status:e.target.value,page:1})}>
-      <option value="">全部状态</option>{table.filter.map(key=><option key={key} value={key}>{label(key)}</option>)}
+      <option value="">全部状态</option>{table.filter.map(key=><option key={key} value={key}>{section==='payments' && key==='pending'?'待授权':label(key)}</option>)}
     </select>
     {section==='usage' && <select aria-label="时间范围" value={filters.recent?'day':'all'} onChange={e=>change({...filters,recent:e.target.value==='day',page:1})}>
       <option value="all">全部时间</option><option value="day">近 24 小时</option></select>}
@@ -101,7 +109,7 @@ export function ListResults({section,filters,data,change}:{section:keyof typeof 
   </section>;
 }
 const serviceNames:Record<string,string>={database:'PostgreSQL',storage:'素材存储',mail:'邮件服务',websites:'网站托管',domains:'自定义域名',model:'建站模型密钥',photos:'图片服务',paypal:'PayPal 收款'};
-const serviceValues:Record<string,string>={connected:'已连接',disabled:'已关闭',smtp:'SMTP',postmark:'Postmark',s3:'S3',local:'本地',hosted:'托管模式',unconfigured:'未配置',pending_integration:'待接入',missing_configuration:'缺少配置'};
+const serviceValues:Record<string,string>={sandbox:'沙箱 · 仅管理员测试',connected:'已连接',disabled:'已关闭',smtp:'SMTP',postmark:'Postmark',s3:'S3',local:'本地',hosted:'托管模式',unconfigured:'未配置',pending_integration:'待接入',missing_configuration:'缺少配置'};
 const queueNames:Record<string,string>={mail:'邮件',website:'网站生成',menu:'菜单识别',conversation:'工作区对话',photo:'图片处理'};
 export function SystemView({data}:{data:System}) {
   return <div className="row-panels"><section className="card"><h2>服务配置</h2>

@@ -224,7 +224,7 @@ Railway官方限制：Free/Trial/Hobby不允许SMTP出站。保留同一Postmark
 
 - 公共定价页 `/pricing` 和商家账单页 `/account/billing` 共用 `GET /api/v1/billing/catalog`。登录后另读 `GET /api/v1/billing/overview`，保留本人原始订阅及测试积分记录。
 - [迁移 030](backend/migrations/030_monthly_plans.sql) 退役 011 的历史草案并新增两个套餐版本、两条月价和四个积分包。部署时先迁移，再一起更新后端和前端。目录响应升级为 `billing-catalog-v2`，参见 [OpenAPI](backend/contracts/billing.openapi.json)。
-- 当前为只读预览。订阅和加购按钮禁用，不收款、不授予正式额度、不改变现有站点和订位。Railway Backend 的 `PAYPAL_ENABLED` 默认关闭。详见[套餐规则与 PayPal 接入计划](backend/docs/billing.md)。
+- 公开定价和普通商家账单保持只读。迁移 033 后可在 Railway Backend 开启管理员专用的 [PayPal 沙箱测试](backend/docs/billing.md)，默认关闭。模拟交易独立记账，正式收款保持关闭。
 
 ## 网站工作台与无AI内容更新（2026-11-19，012）
 

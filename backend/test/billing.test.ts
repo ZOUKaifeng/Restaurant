@@ -21,7 +21,7 @@ let app: FastifyInstance, pool: Pool, owner: Pool, config: Config, ready = false
 let validateCatalog: ValidateFunction, validateOverview: ValidateFunction, validateError: ValidateFunction;
 const paths = ['/billing/catalog', '/billing/overview'];
 // 目录种子不 TRUNCATE；目录变体和状态修改只存在于最终 ROLLBACK 的 owner 夹具事务。
-const tables = 'website_domains,photo_candidates,conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_model_calls,website_jobs,website_versions,website_agents,asset_upload_intents,asset_references,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
+import { businessTables as tables } from './business-tables.js';
 const password = '账单测试-Valid-Password-2026!';
 const noCredits = { status: 'not_configured', enforced: false, available: null, reserved: null, consumed: null };
 const seededPlan = (n: number) => `bpv_${String(n).padStart(24, '0')}`;
@@ -176,12 +176,13 @@ test('PayPal 默认关闭，残缺或模拟配置都不允许收费，不把密�
   for (const key of Object.keys(complete))
     assert.deepEqual(loadPaymentConfig({ ...complete, PAYPAL_ENABLED: 'true', [key]: ' ' }), { enabled: false, status: 'missing_configuration' });
   const payments = loadPaymentConfig({ ...complete, PAYPAL_ENABLED: 'true' });
-  assert.deepEqual(payments, { enabled: false, status: 'pending_integration' });
+  assert.deepEqual(payments, { enabled: false, status: 'sandbox' });
+  assert.doesNotMatch(JSON.stringify(payments), /example-secret|example-id|example-hook/);
   const instance = billingApp(pool, { ...config, payments });
   try {
     await instance.ready();
     const health = await request('GET', '/health/ready', undefined, undefined, {}, instance);
-    assert.equal(health.json().payment_status, 'pending_integration');
+    assert.equal(health.json().payment_status, 'sandbox');
     assert.equal(health.json().payment_enabled, false);
     assert.doesNotMatch(health.body, /example-secret|example-id|example-hook/);
     assert.equal((await catalog(instance)).payment_enabled, false);

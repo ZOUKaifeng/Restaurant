@@ -738,3 +738,44 @@ test('样式全部 scoped、正文14px标签11px、黑白灰细线，无依赖�
   for (const pair of [['background', '#fff'], ['--billing-line', '#dedede'], ['font-size', '14px'], ['font-size', '11px'], ['color-scheme', 'light']]) assert.ok(declarations.some(([key, value]) => key === pair[0] && value === pair[1]));
   assert.ok(selectors.includes('.billing-page .billing-primary')); assert.ok(!declarations.some(([key]) => key === 'animation' || key === 'background-image'));
 });
+
+function sandboxData() {
+  return { allow_checkout: true, plan: 1999.75, pack: 500, used: 0.25,
+    orders: [{ id: '11111111-1111-4111-8111-111111111111', name: 'Build', kind: 'subscription', status: 'active',
+      amount_minor: 2900, credits: 2000, created_at: NOW, item_id: id('bpr',9), request_key: '22222222-2222-4222-8222-222222222222' }],
+    receipts: [{ id: 'PAYMENT123', name: 'Build', status: 'completed', amount_minor: 2900, credits: 2000,
+      paid_at: NOW, expires_at: '2026-04-01T10:00:00.000Z' }] };
+}
+test('沙箱私有投影校验，现有订阅禁止重复购买，暂停后保留取消入口', () => {
+  const sandbox = sandboxData();
+  const data = overview({ account: account(), paypal_sandbox: sandbox });
+  assert.deepEqual(client.validateOverview(data), data);
+  const render = initial => renderToStaticMarkup(React.createElement(load('SandboxBilling.tsx').SandboxBilling,
+    { initial, pricing: { catalog: catalog() }, busy: false }));
+  const html = render(sandbox);
+  assert.match(html, /2,499.75/); assert.match(html, /Current plan/); assert.match(html, /Buy for/);
+  assert.doesNotMatch(html, /Subscribe to/);
+  const paused = render({ ...sandbox, allow_checkout: false });
+  assert.match(paused, /Cancel renewal/); assert.doesNotMatch(paused, /Buy for/);
+  for (const change of [s => s.plan = -1, s => s.receipts.push(s.receipts[0]), s => s.orders[0].id = 'bad',
+    s => s.orders[0].status = 'paid', s => s.allow_checkout = 'true', s => s.receipts[0].secret = 'no']) {
+    const changed = structuredClone(data); change(changed.paypal_sandbox);
+    assert.throws(() => client.validateOverview(changed), apiError());
+  }
+});
+test('沙箱支付写请求必须有 CSRF，拒绝非 PayPal Sandbox 的跳转', async () => {
+  const {item_id,request_key} = sandboxData().orders[0], signal = new AbortController().signal;
+  const valid = 'https://www.sandbox.paypal.com/checkoutnow?token=test';
+  for (const url of [valid, 'https://www.paypal.com/checkoutnow', 'https://www.sandbox.paypal.com.example.org/checkoutnow',
+    'https://user@www.sandbox.paypal.com/checkoutnow','https://www.sandbox.paypal.com/unknown','bad-url']) {
+    responder = () => response({ approval_url: url });
+    const action = client.beginSandbox(item_id,request_key,signal);
+    if (url === valid) assert.equal(await action, valid);
+    else await assert.rejects(action, apiError());
+    const req = calls.pop();
+    assert.equal(req.url, '/api/v1/billing/paypal/checkout');
+    assert.equal(req.options.method, 'POST');
+    assert.equal(req.options.headers.get('X-CSRF-Token'), 'csrf-fixture-'.repeat(4));
+    assert.deepEqual(JSON.parse(req.options.body), {item_id,request_key});
+  }
+});

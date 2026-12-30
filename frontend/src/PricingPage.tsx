@@ -45,7 +45,9 @@ function PlanIllustration({ build }: { build: boolean }) {
   </svg>;
 }
 
-function PlanCard({ plan, saving }: { plan: BillingPlan; saving: number | null }) {
+type Checkout = (id: string, kind: 'subscription' | 'pack', title: string) => React.ReactNode;
+
+function PlanCard({ plan, saving, checkout }: { checkout?: Checkout; plan: BillingPlan; saving: number | null }) {
   const build = plan.code === 'build';
   const price = plan.prices.find(price => price.status !== 'retired');
   const credits = formatBillingCredits(plan.ai.monthly_credits);
@@ -63,11 +65,12 @@ function PlanCard({ plan, saving }: { plan: BillingPlan; saving: number | null }
       <li>{build ? 'Add more credits when you need them' : 'Buy credits for occasional AI edits'}</li>
     </ul>
     {build && saving !== null && <p className="billing-saving">Save {formatBillingAmount(saving)} vs. buying {credits} credits with Maintain.</p>}
-    <button type="button" disabled className="billing-locked"><Lock />Choose {plan.name}</button>
+    {checkout && price ? checkout(price.id, 'subscription', 'Subscribe to ' + plan.name)
+      : <button type="button" disabled className="billing-locked"><Lock />Choose {plan.name}</button>}
   </article>;
 }
 
-export function PricingCatalogView({ catalog, selectedId, onPackChange }: {
+export function PricingCatalogView({ catalog, selectedId, onPackChange, checkout }: { checkout?: Checkout;
   catalog: BillingCatalog; selectedId?: string; onPackChange: (id: string) => void;
 }) {
   const packs = catalog.credit_packs.filter(pack => pack.status !== 'retired');
@@ -77,7 +80,7 @@ export function PricingCatalogView({ catalog, selectedId, onPackChange }: {
   return <div className="pricing-catalog">
     {plans.length === 0 ? <p role="status">No plans currently available.</p> : <>
       <div className="billing-plan-grid" data-plan-count={plans.length}>
-        {plans.map(plan => <PlanCard key={plan.id} plan={plan} saving={saving} />)}
+        {plans.map(plan => <PlanCard key={plan.id} plan={plan} saving={saving} checkout={checkout} />)}
       </div>
       <div className="billing-included">
         <strong>Included with {plans.length === 2 ? 'both plans' : 'every plan'}</strong>
@@ -101,17 +104,18 @@ export function PricingCatalogView({ catalog, selectedId, onPackChange }: {
         <div className="billing-pack-total">
           <p aria-live="polite">{formatBillingCredits(selected.credits)} credits · {selected.validity_policy === 'never_expires' ? 'No expiry'
             : selected.validity_days ? `Valid for ${selected.validity_days} days` : 'Validity to be confirmed'}</p>
-          <button className="billing-locked" type="button" disabled><Lock />Buy for {formatBillingAmount(selected.amount_minor)}</button>
+          {checkout ? checkout(selected.id, 'pack', 'Buy for ' + formatBillingAmount(selected.amount_minor))
+            : <button className="billing-locked" type="button" disabled><Lock />Buy for {formatBillingAmount(selected.amount_minor)}</button>}
         </div>
       </div>
     </section>}
   </div>;
 }
 
-export function CatalogPreview({ state }: { state: ReturnType<typeof useCatalog> }) {
+export function CatalogPreview({ state, checkout }: { checkout?: Checkout; state: ReturnType<typeof useCatalog> }) {
   if (state.error) return <div className="billing-error" role="alert"><p>{state.error}</p><button type="button" onClick={state.retry}>Try again</button></div>;
   if (!state.catalog) return <p className="billing-read-status" role="status">Loading plans…</p>;
-  return <PricingCatalogView catalog={state.catalog} selectedId={state.selectedId} onPackChange={state.select} />;
+  return <PricingCatalogView catalog={state.catalog} selectedId={state.selectedId} onPackChange={state.select} checkout={checkout} />;
 }
 
 export default function PricingPage({ navigate, busy, authenticated }: PricingPageProps) {

@@ -27,6 +27,7 @@ export interface BillingSubscriptionView {
   cancel_requested_at: string | null; revision: number;
 }
 export interface BillingOverview {
+  paypal_sandbox?: SandboxWallet;
   schema_version: 'billing-overview-v1'; mode: 'observation'; payment_enabled: false;
   account: { id: string; status: 'active' | 'suspended' | 'closed' } | null;
   subscription: BillingSubscriptionView | null;
@@ -35,4 +36,14 @@ export interface BillingOverview {
     | { status: 'not_configured'; enforced: false; available: null; reserved: null; consumed: null }
     | { status: 'development_test'; enforced: false; available: number; reserved: number; consumed: number; granted: number; period: AiCreditPeriod };
   addons_status: 'not_configured' | 'draft'; generated_at: string;
+}
+
+export interface SandboxOrder {
+  id:string; name:string; kind:'pack'|'subscription'; status:string; amount_minor:number;
+  credits:number; created_at:string; item_id:string; request_key:string;
+}
+export interface SandboxWallet {
+  allow_checkout:boolean; plan:number; pack:number; used:number;
+  orders:SandboxOrder[];
+  receipts:Array<{id:string;name:string;credits:number;amount_minor:number;paid_at:string;expires_at:string|null;status:string}>;
 }

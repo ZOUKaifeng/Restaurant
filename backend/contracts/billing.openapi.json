@@ -3,7 +3,7 @@
   "info": {
     "title": "账单目录与本人观测概览",
     "version": "billing-v2",
-    "description": "仅提供只读目录与已验证商家本人概览。未实现 PayPal、结账、跳转或支付受理，GET 不授予或消费额度。本人已显式登记且当前有效的自然月测试授额仅以 development_test 积分展示，月底到期不续发；未配置账户保持原 null 结构。所有 payment_enabled 固定为 false；目录只公示 Maintain、Build 月付和独立积分包，旧套餐仅在本人历史订阅可见。禁止所有查询参数，包括账户、餐厅、套餐和价格 ID。"
+    "description": "仅提供只读目录与已验证商家本人概览。管理员可选返回隔离的 PayPal 沙箱记录。GET 不授予或消费额度。本人已显式登记且当前有效的自然月测试授额仅以 development_test 积分展示，月底到期不续发；未配置账户保持原 null 结构。所有 payment_enabled 固定为 false；目录只公示 Maintain、Build 月付和独立积分包，旧套餐仅在本人历史订阅可见。禁止所有查询参数，包括账户、餐厅、套餐和价格 ID。"
   },
   "paths": {
     "/api/v1/billing/catalog": {
@@ -185,6 +185,46 @@
           }
         ]
       },
+      "SandboxOrder": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "request_key", "item_id", "kind", "created_at", "status", "name", "credits", "amount_minor"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"},
+          "request_key": {"type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"},
+          "item_id": {"type": "string", "pattern": "^b(pr|cp)_[A-Za-z0-9_-]{24}$"},
+          "kind": {"type": "string", "enum": ["subscription", "pack"]},
+          "created_at": {"$ref": "#/components/schemas/BillingTimestamp"},
+          "status": {"type": "string", "enum": ["creating", "pending", "approved", "active", "suspended", "past_due", "cancelled", "expired", "completed", "failed", "refunded", "review"]},
+          "name": {"type": "string", "minLength": 1, "maxLength": 120},
+          "credits": {"type": "integer", "minimum": 0},
+          "amount_minor": {"type": "integer", "minimum": 1}
+        }
+      },
+      "SandboxReceipt": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "status", "paid_at", "expires_at", "name", "credits", "amount_minor"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{3,100}$"},
+          "status": {"type": "string", "enum": ["completed", "refunded", "review"]},
+          "paid_at": {"$ref": "#/components/schemas/BillingTimestamp"},
+          "expires_at": {"anyOf": [{"$ref": "#/components/schemas/BillingTimestamp"}, {"type": "null"}]},
+          "name": {"type": "string", "minLength": 1, "maxLength": 120},
+          "credits": {"type": "integer", "minimum": 0},
+          "amount_minor": {"type": "integer", "minimum": 1}
+        }
+      },
+      "SandboxWallet": {
+        "type": "object", "additionalProperties": false,
+        "required": ["allow_checkout", "plan", "pack", "used", "orders", "receipts"],
+        "properties": {
+          "allow_checkout": {"type": "boolean"},
+          "plan": {"$ref": "#/components/schemas/CreditAmount"},
+          "pack": {"$ref": "#/components/schemas/CreditAmount"},
+          "used": {"$ref": "#/components/schemas/CreditAmount"},
+          "orders": {"type": "array", "maxItems": 25, "items": {"$ref": "#/components/schemas/SandboxOrder"}},
+          "receipts": {"type": "array", "maxItems": 20, "items": {"$ref": "#/components/schemas/SandboxReceipt"}}
+        }
+      },
       "BillingOverview": {
         "type": "object", "additionalProperties": false,
         "required": ["schema_version", "mode", "payment_enabled", "account", "subscription", "seed_eligibility", "credits", "addons_status", "generated_at"],
@@ -197,6 +237,7 @@
           "seed_eligibility": { "type": "string", "enum": ["not_granted", "pending", "approved", "ended"], "description": "仅本人有界种子资格；approved 不表示付款或已开通 Unlimited。" },
           "credits": { "$ref": "#/components/schemas/BillingCreditsObservation" },
           "addons_status": { "type": "string", "enum": ["not_configured", "draft"] },
+          "paypal_sandbox": { "$ref": "#/components/schemas/SandboxWallet" },
           "generated_at": { "$ref": "#/components/schemas/BillingTimestamp" }
         }
       },

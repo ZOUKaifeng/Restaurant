@@ -1,8 +1,8 @@
 import { ApiError, merchantRequest } from './api';
 import { readCreditPeriod } from './usage-client';
-import type { BillingCatalog, BillingCreditPack, BillingInterval, BillingOverview, BillingPlan, BillingPlanCode, BillingPrice, BillingSubscriptionView } from '../../backend/src/billing-types';
+import type { BillingCatalog, BillingCreditPack, BillingInterval, BillingOverview, BillingPlan, BillingPlanCode, BillingPrice, BillingSubscriptionView, SandboxWallet, SandboxOrder } from '../../backend/src/billing-types';
 
-export type { BillingCatalog, BillingCreditPack, BillingInterval, BillingOverview, BillingPlan, BillingPlanCode, BillingPrice, BillingSubscriptionView };
+export type { BillingCatalog, BillingCreditPack, BillingInterval, BillingOverview, BillingPlan, BillingPlanCode, BillingPrice, BillingSubscriptionView, SandboxWallet, SandboxOrder };
 const codes = ['maintain', 'build', 'unlimited'] as const;
 const statuses = ['draft', 'active', 'retired'] as const;
 function invalid(): never { throw new ApiError(502, 'BILLING_RESPONSE_INVALID'); }
@@ -127,7 +127,8 @@ function readCredits(value: unknown): BillingOverview['credits'] {
     reserved: creditAmount(row.reserved), consumed: creditAmount(row.consumed), period };
 }
 export function validateOverview(value: unknown, catalog?: BillingCatalog): BillingOverview {
-  const row = object(value, ['schema_version', 'mode', 'payment_enabled', 'account', 'subscription', 'seed_eligibility', 'credits', 'addons_status', 'generated_at']);
+  const sandbox = !!value && typeof value === 'object' && Object.hasOwn(value, 'paypal_sandbox');
+  const row = object(value, [...(sandbox ? ['paypal_sandbox'] : []), 'schema_version', 'mode', 'payment_enabled', 'account', 'subscription', 'seed_eligibility', 'credits', 'addons_status', 'generated_at']);
   if (row.schema_version !== 'billing-overview-v1' || row.mode !== 'observation' || row.payment_enabled !== false) invalid();
   const credits = readCredits(row.credits), generatedAt = time(row.generated_at);
   const generatedMicros = `${generatedAt.slice(0, -1).padEnd(26, '0')}Z`;
@@ -142,6 +143,7 @@ export function validateOverview(value: unknown, catalog?: BillingCatalog): Bill
   if (!account && (selected || credits.status === 'development_test')) invalid();
   return { schema_version: 'billing-overview-v1', mode: 'observation', payment_enabled: false, account, subscription: selected,
     seed_eligibility: choice(row.seed_eligibility, ['not_granted', 'pending', 'approved', 'ended']),
+    ...(sandbox ? { paypal_sandbox: readSandbox(row.paypal_sandbox) } : {}),
     credits, addons_status: choice(row.addons_status, ['not_configured', 'draft']), generated_at: generatedAt };
 }
 export async function readCatalog(signal?: AbortSignal): Promise<BillingCatalog> {
@@ -181,4 +183,50 @@ export function monthlySaving(catalog: BillingCatalog): number | null {
   const total = maintain.prices[0].amount_minor + packs[0].amount_minor;
   const saving = total - build.prices[0].amount_minor;
   return Number.isSafeInteger(total) && saving > 0 ? saving : null;
+}
+
+function uuid(value: unknown): string {
+  if (typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value)) invalid();
+  return value;
+}
+function readSandbox(value: unknown): SandboxWallet {
+  const row = object(value, ['allow_checkout', 'plan', 'pack', 'used', 'orders', 'receipts']);
+  if (typeof row.allow_checkout !== 'boolean' || !Array.isArray(row.orders) || row.orders.length > 25
+    || !Array.isArray(row.receipts) || row.receipts.length > 20) invalid();
+  const orders = row.orders.map((value): SandboxOrder => {
+    const item = object(value, ['id','name','kind','status','amount_minor','credits','created_at','item_id','request_key']);
+    const kind = choice(item.kind, ['subscription', 'pack']);
+    return { kind, id: uuid(item.id), request_key: uuid(item.request_key), name: label(item.name),
+      status: choice(item.status, ['creating','pending','approved','active','suspended','past_due','cancelled','expired','completed','failed','refunded','review']),
+      item_id: identifier(item.item_id, kind === 'pack' ? 'bcp' : 'bpr'), created_at: time(item.created_at),
+      credits: integer(item.credits), amount_minor: integer(item.amount_minor, 1) };
+  });
+  const receipts = row.receipts.map(value => {
+    const item = object(value, ['id','name','status','amount_minor','credits','paid_at','expires_at']);
+    const id = label(item.id), expires = nullableTime(item.expires_at), paid = time(item.paid_at);
+    if (!/^[a-zA-Z0-9_-]{3,100}$/.test(id) || (expires && Date.parse(expires) <= Date.parse(paid))) invalid();
+    return { id, name: label(item.name), status: choice(item.status, ['completed','refunded','review']),
+      credits: integer(item.credits), amount_minor: integer(item.amount_minor, 1), paid_at: paid, expires_at: expires };
+  });
+  if (new Set(orders.map(o => o.id)).size !== orders.length || new Set(receipts.map(r => r.id)).size !== receipts.length) invalid();
+  return { allow_checkout: row.allow_checkout, plan: creditAmount(row.plan), pack: creditAmount(row.pack), used: creditAmount(row.used), orders, receipts };
+}
+
+export async function beginSandbox(item_id: string, request_key: string, signal: AbortSignal): Promise<string> {
+  const { data } = await merchantRequest('/billing/paypal/checkout', {
+    method: 'POST', session: true, csrf: true, body: { item_id, request_key }, signal,
+  });
+  const { approval_url } = object(data, ['approval_url']);
+  if (typeof approval_url !== 'string' || !URL.canParse(approval_url)) invalid();
+  const url = new URL(approval_url);
+  if (url.origin !== 'https://www.sandbox.paypal.com' || url.username || url.password ||
+    !['/checkoutnow','/webapps/billing/subscriptions','/webapps/billing/subscriptions/'].includes(url.pathname)) invalid();
+  return url.href;
+}
+
+export type SandboxAction = 'sync' | 'cancel' | 'discard';
+export async function manageSandbox(checkout_id: string, action: SandboxAction, signal: AbortSignal) {
+  await merchantRequest('/billing/paypal/manage', {
+    method: 'POST', session: true, csrf: true, body: { checkout_id, action }, signal,
+  });
 }

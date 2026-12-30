@@ -1,3 +1,4 @@
+import { SandboxBilling } from './SandboxBilling';
 import { useEffect, useRef, useState } from 'react';
 import { CatalogPreview, useCatalog } from './PricingPage';
 import { onSessionExpired } from './api';
@@ -94,7 +95,7 @@ function BillingReader({ userId, busy, navigate }: Omit<BillingPageProps, 'activ
     </header>
     {state.loading && <p className="billing-read-status" role="status">Loading billing…</p>}
     {state.error && <p className="billing-error" role="alert">{state.error}</p>}
-    {state.data && <>
+    {state.data?.paypal_sandbox ? <SandboxBilling initial={state.data.paypal_sandbox} pricing={pricing} busy={busy} /> : state.data && <>
       <BillingOverviewView overview={state.data} />
       <section className="billing-compare" aria-label="Plan preview">
         <h2>Plans &amp; credits</h2>

@@ -1,3 +1,5 @@
+import { SandboxClient } from './paypal-client.js';
+import { registerPayPal } from './paypal.js';
 import { registerWebsiteDomains } from './website-domains.js';
 import { registerWebsiteLanguages } from './website-languages.js';
 import { registerPhotos } from './photos.js';
@@ -23,7 +25,7 @@ import { registerBilling } from './billing.js';
 import { registerWebsiteContent } from './website-content.js';
 import { registerConversation } from './conversation.js';
 
-export function createApp({ pool, config }: { pool: Pool; config: Config }) {
+export function createApp({ pool, config, paypalFetch }: { pool: Pool; config: Config; paypalFetch?: typeof fetch }) {
   const app = Fastify({
     bodyLimit: 32768, requestTimeout: 30000, connectionTimeout: 60000,
     trustProxy: false, requestIdHeader: false, genReqId: () => randomUUID(),
@@ -104,6 +106,7 @@ export function createApp({ pool, config }: { pool: Pool; config: Config }) {
     registerAnalytics(routes, pool, config);
     registerAiUsage(routes, pool, config);
     registerBilling(routes, pool, config);
+    if (config.payments?.sandbox) registerPayPal(routes,pool,config,new SandboxClient(config.payments.sandbox,paypalFetch));
   });
   return app;
 }

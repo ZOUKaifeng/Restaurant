@@ -11,6 +11,13 @@ export function readRoute(): RouteState {
   };
   const page = pages[path] ?? (path.startsWith('/legal/privacy') ? 'privacy' : path.startsWith('/legal/terms') ? 'terms' : 'not-found');
   let token: string | null = null;
+  if (page === 'billing' && window.location.search) {
+    // Retain only the local checkout reference until the authenticated view mounts.
+    const params = new URLSearchParams(window.location.search);
+    const checkout = params.get('checkout') ?? '', result = params.get('result');
+    const keep = /^[a-f0-9-]{36}$/.test(checkout) && (result === 'return' || result === 'cancel');
+    window.history.replaceState(window.history.state, '', path + (keep ? '?checkout=' + checkout + '&result=' + result : ''));
+  }
   if (page === 'verify' || page === 'reset') {
     const candidate = new URLSearchParams(window.location.hash.slice(1)).get('token')
       ?? new URLSearchParams(window.location.search).get('token');

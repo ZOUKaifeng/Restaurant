@@ -1,3 +1,4 @@
+import { sandboxWallet } from './paypal-wallet.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import type { BillingCatalog, BillingCreditPack, BillingOverview, BillingPlan, BillingPrice, BillingSubscriptionView } from './billing-types.js';
@@ -43,7 +44,7 @@ async function readAddonsStatus(db: PoolClient): Promise<BillingOverview['addons
     SELECT 1 FROM billing_credit_pack_versions WHERE status<>'retired') AS configured`)).rows[0]!;
   return row.configured ? 'draft' : 'not_configured';
 }
-async function readCatalog(db: PoolClient, config: Config): Promise<BillingCatalog> {
+export async function readCatalog(db: PoolClient, config: Config): Promise<BillingCatalog> {
   const rows = (await db.query<PlanRow>(`SELECT id,code,name,version::text,status,ai_mode,monthly_credits::text,
       tokens_per_credit::text,hosted_site_limit::text,allocation_status,grant_schedule FROM (
       SELECT DISTINCT ON (code) * FROM billing_plan_versions
@@ -110,6 +111,7 @@ async function readOverview(db: PoolClient, userId: string, config: Config): Pro
     granted: quota.granted_tokens / 100, period: quota.period,
   } : { status: 'not_configured', enforced: false, available: null, reserved: null, consumed: null };
   return {
+    ...(config.payments?.sandbox ? {paypal_sandbox: await sandboxWallet(db,config.payments.sandbox,userId)} : {}),
     schema_version: 'billing-overview-v1', mode: 'observation', payment_enabled: config.payments?.enabled ?? false,
     account, subscription: account ? await readSubscription(db, account.id) : null,
     seed_eligibility: account ? await readSeedEligibility(db, account.id, generated) : 'not_granted',
