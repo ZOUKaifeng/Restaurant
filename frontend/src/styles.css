@@ -327,8 +327,15 @@ input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px;
 .sidebar-bottom { margin-top: auto; padding-top: 48px; display: grid; gap: 10px; font-size: 11px; }
 .sidebar-bottom a, .sidebar-bottom .text-button { text-decoration: none; color: #686868; text-align: left; }
 .management-body { min-width: 0; display: flex; flex-direction: column; }
-.management-header { min-height: 60px; border-bottom: 1px solid var(--line); padding: 12px clamp(24px, 3.3vw, 56px); display: flex; align-items: center; justify-content: space-between; gap: 20px; font-size: 11px; color: var(--muted); }
+.management-header { position: sticky; top: 0; z-index: 5; background: #fff; min-height: 60px; border-bottom: 1px solid var(--line); padding: 12px clamp(24px, 3.3vw, 56px); display: flex; align-items: center; justify-content: space-between; gap: 20px; font-size: 11px; color: var(--muted); }
 .management-header-context { min-width: 0; flex: 1; }
+.management-header-context:empty { display: none; }
+.management-credit-actions { display: flex; align-items: center; justify-content: flex-end; gap: 20px; margin-left: auto; min-width: 0; }
+.management-plans-link { display: inline-flex; align-items: center; gap: 12px; min-height: 36px; padding: 8px 14px; border-radius: 3px; background: #191919; color: #fff; font-size: 13px; font-weight: 500; white-space: nowrap; text-decoration: none; }
+.management-plans-link:hover { background: #383838; text-decoration: none; }
+.management-plans-link:focus-visible { outline: 2px solid #191919; outline-offset: 3px; }
+.management-plans-link[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.management-body > main :focus { scroll-margin-top: 72px; }
 .management-token-balance { flex-shrink: 0; white-space: nowrap; color: #666; font-size: 12px; text-decoration: none; }
 .management-token-balance:hover { color: #161616; text-decoration: underline; text-underline-offset: 3px; }
 .management-token-balance:focus-visible { outline: 2px solid #161616; outline-offset: 3px; }
@@ -372,12 +379,19 @@ input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px;
   .shell-nav-link { padding: 9px 12px; }
   .sidebar-bottom { margin-top: 14px; padding-top: 0; display: flex; align-items: center; gap: 24px; }
   .management-header { min-height: 54px; padding: 10px 20px; gap: 12px; }
-  .management-token-balance { max-width: 48%; white-space: normal; text-align: right; font-size: 11px; }
+  .management-credit-actions { gap: 12px; }
+  .management-plans-link { gap: 6px; padding: 8px 10px; font-size: 12px; }
+  .management-token-balance { flex-shrink: 1; white-space: normal; text-align: right; font-size: 11px; overflow-wrap: anywhere; }
   .restaurant-topbar { gap: 6px 14px; }
   .management-body > main.restaurant-workspace-main { padding-top: 10px; padding-bottom: 32px; }
   .management-body > main { padding: 32px 20px 48px; }
   .management-footer { padding: 18px 20px; flex-wrap: wrap; }
   .account-settings-grid { grid-template-columns: 1fr; gap: 30px; padding-top: 28px; margin-top: 28px; }
+}
+@media (max-width: 510px) {
+  .management-header { flex-wrap: wrap; row-gap: 2px; }
+  .management-header-context { flex-basis: 100%; }
+  .management-body > main :focus { scroll-margin-top: 96px; }
 }
 @media (max-width: 420px) {
   .table-folk-app .site-header, .table-folk-app main.marketing-main, .table-folk-app .site-footer, .table-folk-app main.account-main { width: calc(100% - 36px); }

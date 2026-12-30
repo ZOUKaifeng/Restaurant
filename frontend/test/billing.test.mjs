@@ -562,11 +562,12 @@ test('Billing 新账户正常显示无订阅与未配置积分，不造零余额
   assert.doesNotMatch(html, /Unlimited|\$|PayPal/i);
   const creditSection = nodes(parseFragment(html), node => node.tagName === 'section' && attr(node, 'aria-label') === 'Credits')[0];
   assert.doesNotMatch(text(creditSection), /\b0\b/);
-  setup(); const paths = [], h = billingReader({ busy: true, navigate: path => paths.push(path) }); await h.settle();
+  setup(); const h = billingReader({ busy: true }); await h.settle();
   assert.match(h.text(), /No purchases yet/); assert.doesNotMatch(h.text(), /No subscription|2,000 AI credits per month/);
   assert.equal(requests('overview').length, 1); assert.equal(requests('catalog').length, 0); calls.forEach(checkGet);
-  h.setProps({ busy: false }); const links = h.elements(node => node.type === 'a'); assert.deepEqual(links.map(node => node.props.href), ['/account/billing/plans']);
-  links[0].props.onClick({ button: 0, preventDefault() {} }); assert.deepEqual(paths, ['/account/billing/plans']); assert.equal(calls.length, 1);
+  h.setProps({ busy: false });
+  assert.equal(h.elements(node => node.props.href === '/account/billing/plans').length, 0);
+  assert.doesNotMatch(h.text(), /Plans & credits/); assert.equal(calls.length, 1);
   const record = billingMarkup(overview({ account: account(), subscription: subscription({ status: 'active', period_start: NOW, period_end: '2026-04-01T10:00:00.123456Z' }) }));
   assert.match(record, /Recorded subscription/); assert.match(record, /not proof of payment or entitlement/); assert.doesNotMatch(record, /Current plan|No active subscription/);
   assert.match(record, /Build/); assert.match(record, /\$29\.00/); assert.match(record, /UTC/);

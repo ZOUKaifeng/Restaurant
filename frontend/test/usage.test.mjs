@@ -837,7 +837,7 @@ for (const configured of [false, true]) test(`App 顶栏真实 TokenBalance ${co
   window.location.pathname = '/app';
   const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx', 'traffic.ts'], expandChildren: false }); await app.settle();
   const header = app.elements(node => node.type === 'header' && node.props.className === 'management-header'); assert.equal(header.length, 1);
-  assert.equal(app.content(header[0]), ''); assert.doesNotMatch(app.content(header[0]), /owner@example|Chome/);
+  assert.match(app.content(header[0]), /Plans & credits/); assert.doesNotMatch(app.content(header[0]), /owner@example|Chome/);
   const main = app.elements(node => node.type === 'main' && node.props.id === 'main'); assert.equal(main.length, 1);
   assert.equal(main[0].props.className, 'restaurant-workspace-main');
   const context = app.elements(node => node.props.className === 'management-header-context'); assert.equal(context.length, 1);
@@ -856,6 +856,32 @@ for (const configured of [false, true]) test(`App 顶栏真实 TokenBalance ${co
   assert.deepEqual(pushes, ['/account/usage']); assert.equal(window.location.pathname, '/account/usage');
   h.setProps(appBalanceElement(app).props); await h.settle(); assert.equal(readRequests('/api/v1/ai/usage').length, 2);
   assert.equal(appBalanceElement(app).props.refreshKey, '/account/usage');
+});
+test('工作区顶栏常驻一个套餐入口，保留脏稿确认和忙碌态，余额仍跳转到用量页', async () => {
+  setupResponses({ extra: request => request.url === '/api/v1/auth/me' ? response(session()) : response({ supported_locales: ['en'] }) });
+  window.location.pathname = '/app';
+  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx', 'traffic.ts'], expandChildren: false });
+  await app.settle();
+  function plans() {
+    const links = app.elements(node => node.props.className === 'management-plans-link');
+    assert.equal(links.length, 1);
+    assert.equal(links[0].props.href, '/account/billing/plans');
+    return links[0].type(links[0].props);
+  }
+  const click = () => { plans().props.onClick({ button: 0, preventDefault() {} }); app.commit(); };
+  appDashboardElement(app).props.onBusyChange(true); app.commit();
+  assert.equal(plans().props['aria-disabled'], true); click();
+  assert.equal(window.location.pathname, '/app');
+  appDashboardElement(app).props.onBusyChange(false); appDashboardElement(app).props.onDirtyChange(true); app.commit();
+  click(); assert.match(app.text(), /Leave your unsaved changes/);
+  app.click('Discard and leave'); assert.equal(window.location.pathname, '/account/billing/plans');
+  for (const path of ['/account/billing/plans', '/account/billing', '/account/usage', '/account/sessions', '/app/reservations', '/app/analytics']) {
+    window.location.pathname = path; window.emit('popstate'); app.commit();
+    assert.equal(appBalanceElement(app).props.refreshKey, path);
+    assert.equal(plans().props['aria-disabled'], undefined);
+  }
+  transport.notifySessionExpired(); app.commit();
+  assert.equal(app.elements(node => node.props.className === 'management-plans-link').length, 0);
 });
 test('App 同账户退出完成边界：头部移除 TokenBalance/邮箱，登录后新组件不复用旧读取', async () => {
   setupResponses({ extra: request => request.url === '/api/v1/auth/me' ? response(session()) : response({ supported_locales: ['en'] }) });

@@ -1,4 +1,3 @@
-import { billingPlansPath } from './routing';
 import { PurchaseHistory, SandboxBilling } from './SandboxBilling';
 import { useEffect, useRef, useState } from 'react';
 import { CatalogPreview, useCatalog } from './PricingPage';
@@ -107,15 +106,8 @@ function BillingReader({ userId, busy, navigate, plans }: Omit<BillingPageProps,
   const wallet = state.data?.paypal_sandbox;
   return <div className="billing-page account-billing">
     <header className="billing-heading">
-      {plans ? <div>
-        <PageLink href="/account/billing" navigate={navigate} disabled={busy}>← Back to billing</PageLink>
-        <h1 tabIndex={-1}>Plans &amp; credits</h1>
-      </div> : <>
-        <h1 tabIndex={-1}>Billing</h1>
-        <PageLink href={billingPlansPath} navigate={navigate} disabled={busy} className="billing-primary">
-          Plans &amp; credits <span aria-hidden="true">→</span>
-        </PageLink>
-      </>}
+      {plans && <PageLink href="/account/billing" navigate={navigate} disabled={busy}>← Back to billing</PageLink>}
+      <h1 tabIndex={-1}>{plans ? 'Plans & credits' : 'Billing'}</h1>
     </header>
     {state.loading && <p className="billing-read-status" role="status">Loading billing…</p>}
     {state.error && <p className="billing-error" role="alert">{state.error}</p>}
