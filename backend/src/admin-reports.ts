@@ -1,3 +1,4 @@
+import { trafficReport } from './traffic-report.js';
 import type { PoolClient } from 'pg';
 import { websiteDeploymentMode, type Config } from './config.js';
 import { ApiError } from './errors.js';
@@ -87,6 +88,7 @@ async function system(db: PoolClient, config: Config) {
 const pageSize = 20;
 export async function adminReport(db: PoolClient, config: Config, section: string, body: unknown) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ApiError(400);
+  if (section === 'traffic') return trafficReport(db,config,body);
   if (section === 'overview' || section === 'system') {
     if (Object.keys(body).length) throw new ApiError(400);
     return section === 'overview' ? overview(db) : system(db, config);

@@ -331,7 +331,7 @@ beforeEach(() => {
     addEventListener(type, fn) { listeners.set(type, fn); }, removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type); },
     emit(type, event = {}) { listeners.get(type)?.(event); }, scrollTo() {}, requestAnimationFrame() { return 1; }, cancelAnimationFrame() {},
     setTimeout(fn, ms) { const id = ++nextTimer; timers.set(id, { fn, ms }); return id; }, clearTimeout(id) { timers.delete(id); } };
-  globalThis.document = { documentElement: { lang: 'en' }, querySelector: () => null };
+  globalThis.document = { visibilityState: 'hidden', addEventListener() {}, removeEventListener() {}, documentElement: { lang: 'en' }, querySelector: () => null };
   globalThis.fetch = async (url, options) => {
     const request = { url: String(url), options }; calls.push(request);
     if (request.url === '/api/v1/auth/csrf') return response({ csrf_token: 'csrf-fixture-'.repeat(4) });
@@ -835,7 +835,7 @@ function appDashboardElement(app) {
 for (const configured of [false, true]) test(`App 顶栏真实 TokenBalance ${configured ? '配置余额' : '未知余额'}，路由 props 和 dirty navigation 保留`, async () => {
   setupResponses({ summary: configured ? configuredReport() : report(), extra: request => request.url === '/api/v1/auth/me' ? response(session()) : response({ supported_locales: ['en'] }) });
   window.location.pathname = '/app';
-  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx'], expandChildren: false }); await app.settle();
+  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx', 'traffic.ts'], expandChildren: false }); await app.settle();
   const header = app.elements(node => node.type === 'header' && node.props.className === 'management-header'); assert.equal(header.length, 1);
   assert.equal(app.content(header[0]), ''); assert.doesNotMatch(app.content(header[0]), /owner@example|Chome/);
   const main = app.elements(node => node.type === 'main' && node.props.id === 'main'); assert.equal(main.length, 1);
@@ -860,7 +860,7 @@ for (const configured of [false, true]) test(`App 顶栏真实 TokenBalance ${co
 test('App 同账户退出完成边界：头部移除 TokenBalance/邮箱，登录后新组件不复用旧读取', async () => {
   setupResponses({ extra: request => request.url === '/api/v1/auth/me' ? response(session()) : response({ supported_locales: ['en'] }) });
   window.location.pathname = '/account/sessions';
-  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx'], expandChildren: false }); await app.settle();
+  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx', 'traffic.ts'], expandChildren: false }); await app.settle();
   const late = deferred(); responder = () => late.promise;
   const h = balance(appBalanceElement(app).props);
   const settings = app.elements(node => typeof node.type === 'function' && node.props.onLoggedOut);
@@ -884,7 +884,7 @@ test('App 同账户退出完成边界：头部移除 TokenBalance/邮箱，登�
 test('App 同账户脏稿 session 失效：隐藏 workspace，头部不保邮箱/余额；重新登录只新 GET', async () => {
   setupResponses({ extra: request => request.url === '/api/v1/auth/me' ? response(session()) : response({ supported_locales: ['en'] }) });
   window.location.pathname = '/app';
-  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx'], expandChildren: false }); await app.settle();
+  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx', 'traffic.ts'], expandChildren: false }); await app.settle();
   const h = balance(appBalanceElement(app).props); await h.settle();
   appDashboardElement(app).props.onDirtyChange(true); app.commit();
   const late = deferred(); responder = () => late.promise;
@@ -1099,7 +1099,7 @@ test('route 精确/account/usage；未认证及boot不渲染Usage，不自动读
   const html = renderToStaticMarkup(React.createElement(load('App.tsx').default, { initialRoute: routes.readRoute() }));
   assert.match(html, /Checking your account session/); assert.doesNotMatch(html, /Account shared|usage-report/);
   responder = request => request.url === '/api/v1/auth/me' ? response({ code: 'UNAUTHENTICATED' }, 401) : response({ supported_locales: ['en'] });
-  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx'], expandChildren: false });
+  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx', 'traffic.ts'], expandChildren: false });
   await app.settle();
   const auth = app.elements(node => typeof node.type === 'function' && node.props.onLogin)[0];
   assert.equal(auth.props.route.page, 'login');
@@ -1109,7 +1109,7 @@ test('route 精确/account/usage；未认证及boot不渲染Usage，不自动读
 });
 for (const returningUser of [UID, UID2]) test(`App Usage仅真实session且keyuserid；expiry→Auth，恢复${returningUser === UID ? '同用户' : '另一用户'}不保留pauseddata`, async () => {
   setupResponses({ extra: request => request.url === '/api/v1/auth/me' ? response(session()) : response({ supported_locales: ['en'] }) });
-  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx'], expandChildren: false }); await app.settle();
+  const app = hooksHarness('App.tsx', { initialRoute: routes.readRoute() }, { reactModules: ['ui.tsx', 'traffic.ts'], expandChildren: false }); await app.settle();
   let usage = app.elements(node => node.type === views.default);
   assert.equal(usage.length, 1); assert.equal(usage[0].key, UID); assert.equal(usage[0].props.userId, UID); assert.equal(usage[0].props.active, true);
   assert.equal(app.elements(node => node.type === 'div' && node.props.className?.includes('management-shell')).length, 1);
@@ -1128,4 +1128,13 @@ for (const returningUser of [UID, UID2]) test(`App Usage仅真实session且keyus
   setupResponses({ first: page({}, [call(5, { restaurant_name: 'AFTER AUTH FRESH' })]) });
   const resumed = reader({ userId: returningUser }); await resumed.settle();
   assert.match(resumed.text(), /AFTER AUTH FRESH/); assert.deepEqual(queryOf(readRequests('/api/v1/ai/usage/calls').at(-1)), { limit: '20' });
+});
+
+test('traffic groups referrals into categories without passing through URL data', () => {
+  const {referralChannel} = load('traffic.ts');
+  const base = 'https://tablefolk.work';
+  for (const [url, expected] of [['','direct'], [base+'/app','internal'], ['https://www.google.com/search?q=private','search'],
+    ['https://t.co/abc','social'], ['https://example.org/?token=private','referral'], ['invalid','direct']]) {
+    assert.equal(referralChannel(url, base), expected);
+  }
 });

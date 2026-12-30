@@ -9,13 +9,13 @@ import { verifyRecoverySequences } from './recovery-all.js';
 
 test('Supabase empty initializer catalogue contains the exact current migrations, including calendar schema but no grants', () => {
   const migrations = loadMigrations();
-  assert.equal(migrations.length, 31);
+  assert.equal(migrations.length, 32);
   assert.equal(migrations[15].version, '016_conversation_agent');
   assert.equal(migrations[16].version, '017_conversation_menu_sources');
   assert.equal(migrations[17].version, '018_conversation_menu_source_guard');
   assert.equal(migrations[18].version, '019_conversation_reply_preview');
   const tables = projectTables(migrations);
-  assert.equal(tables.length, 44);
+  assert.equal(tables.length, 45);
   assert.equal(new Set(tables).size, tables.length);
   assert.ok(tables.includes('ai_calendar_credit_grants'));
   assert.ok(!tables.includes('conversation_events_sequence_seq'));
@@ -114,7 +114,7 @@ test('017保持经典快照、不可变输入、状态与删除守卫及权限�
   assert.ok(api.indexOf("const value = body(request, ['asset_ids'") < api.indexOf('const job = await locked'));
 });
 
-test('身份序列仅接受指定 owner 的唯一 bigint ALWAYS IDENTITY，业务表共43张', () => {
+test('身份序列仅接受指定 owner 的唯一 bigint ALWAYS IDENTITY，业务表共44张', () => {
   const expected = projectTables(loadMigrations());
   const tables = expected.map((name, oid) => ({ oid, name, owner: OWNER_ROLE, kind: 'r', force_rls: false, identity_sequence: false }));
   const sequence = { oid: 100, name: 'conversation_events_sequence_seq', owner: OWNER_ROLE, kind: 'S', force_rls: false, identity_sequence: true };

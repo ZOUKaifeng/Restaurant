@@ -1,3 +1,4 @@
+import { useTraffic } from './traffic';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, onSessionExpired, refreshCsrf } from './api';
@@ -35,7 +36,7 @@ function LegalDraft({ route, policy, navigate, busy }: {
   route: RouteState; policy: RegistrationPolicy | null; navigate: Navigate; busy: boolean;
 }) {
   const privacy = route.page === 'privacy';
-  return <section className="legal-draft"><p className="eyebrow">Policy draft</p><h1 tabIndex={-1}>{privacy ? 'Privacy notice draft' : 'Terms draft'}</h1><p className="muted">Current version: {privacy ? policy?.privacy_notice_version ?? 'Not available' : policy?.terms_version ?? 'Not available'}</p><div className="notice"><p>The final policy text has not been supplied or reviewed. This page identifies the draft version returned by the registration service; it is not a complete or finalized legal document.</p><p>Acceptance of registration terms is not consent to marketing emails.</p></div><PageLink href="/auth/register" navigate={navigate} disabled={busy}>Return to registration</PageLink></section>;
+  return <section className="legal-draft"><p className="eyebrow">Policy draft</p><h1 tabIndex={-1}>{privacy ? 'Privacy notice draft' : 'Terms draft'}</h1><p className="muted">Current version: {privacy ? policy?.privacy_notice_version ?? 'Not available' : policy?.terms_version ?? 'Not available'}</p><div className="notice"><p>The final policy text has not been supplied or reviewed. This page identifies the draft version returned by the registration service; it is not a complete or finalized legal document.</p> {privacy && <p>We count page categories, device type, referral channel and approximate country. We use a first-party browser cookie for 30 days and pseudonymous account identifiers to measure activity and conversions. Events expire after 120 days. Enable Do Not Track or Global Privacy Control to opt out.</p>}<p>Acceptance of registration terms is not consent to marketing emails.</p></div><PageLink href="/auth/register" navigate={navigate} disabled={busy}>Return to registration</PageLink></section>;
 }
 
 type LeaveIntent = { type: 'navigate'; path: string } | { type: 'logout' };
@@ -60,6 +61,7 @@ export default function App({ initialRoute }: { initialRoute: RouteState }) {
   const policyAction = useAction();
   const busy = childBusy || action.pending;
   const publicPage = route.page === 'home' || route.page === 'examples' || route.page === 'pricing';
+  useTraffic(route, !booting && !bootError);
   const protectedPage = route.page === 'app' || route.page === 'sessions' || route.page === 'usage' || route.page === 'billing';
   const workspaceSession = session ?? pausedSession;
   const management = protectedPage && Boolean(['usage', 'billing'].includes(route.page) ? session : workspaceSession);

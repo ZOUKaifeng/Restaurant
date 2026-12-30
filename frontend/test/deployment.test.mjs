@@ -51,7 +51,7 @@ const backendBuildCopies = [
   'COPY src/ ./src/',
   'COPY scripts/ ./scripts/',
   'COPY contracts/ ./contracts/',
-  'COPY migrations/ ./migrations/', 'COPY skills/ ./skills/',
+  'COPY migrations/ ./migrations/', 'COPY skills/ ./skills/', 'COPY geo/ ./geo/',
 ];
 const frontendBuildCopies = [
   'COPY frontend/package.json frontend/package-lock.json ./',
@@ -86,6 +86,7 @@ test('后端运行层仅保留生产产物与资源，以 node 用户直接启�
     'COPY --from=build --chown=node:node /app/contracts/ ./contracts/',
     'COPY --from=build --chown=node:node /app/migrations/ ./migrations/',
     'COPY --from=build --chown=node:node /app/skills/ ./skills/',
+    'COPY --from=build --chown=node:node /app/geo/ ./geo/',
   ]);
   assert.ok(lines(runtime).includes('WORKDIR /app'));
   assert.deepEqual(lines(runtime).filter(line => line.startsWith('ENV ')), ['ENV NODE_ENV=production HOST=:: PORT=4000']);
@@ -152,11 +153,11 @@ test('根上下文白名单仅开放前端构建输入与两份后端类型，�
 test('后端上下文只开放包锁、编译配置及源码资源，拒绝开发环境和秘密', () => {
   assert.deepEqual(lines(backendIgnore).filter(line => line.startsWith('!')), [
     '!package.json', '!package-lock.json', '!tsconfig.json', '!tsconfig.build.json',
-    '!src/', '!src/**', '!scripts/', '!scripts/**', '!contracts/', '!contracts/**', '!migrations/', '!migrations/**', '!skills/', '!skills/**',
+    '!src/', '!src/**', '!scripts/', '!scripts/**', '!contracts/', '!contracts/**', '!migrations/', '!migrations/**', '!skills/', '!skills/**', '!geo/', '!geo/country.mmdb.gz', '!geo/README.md',
   ]);
   checkContext(backendIgnore, [
     'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.build.json', 'src/index.ts', 'src/mail-worker.ts',
-    'src/nested/module.mjs', 'scripts/migrate.ts', 'contracts/schema.json', 'migrations/001.sql', 'skills/website/editorial/SKILL.md',
+    'src/nested/module.mjs', 'scripts/migrate.ts', 'contracts/schema.json', 'migrations/001.sql', 'skills/website/editorial/SKILL.md', 'geo/country.mmdb.gz', 'geo/README.md',
   ], [
     '.env.local', '.env.supabase.local', '.workbuddy/private.env', '.git/config', 'test/db.test.ts',
     'node_modules/typescript/index.js', 'dist/src/index.js', 'demos/example.html', 'outputs/result.json',

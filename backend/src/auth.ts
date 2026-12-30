@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import type { Config } from './config.js';
+import { recordSignup } from './platform-traffic.js';
 import { audit, id, transaction } from './db.js';
 import { ApiError, invalid } from './errors.js';
 import { input, locales } from './validation.js';
@@ -67,6 +68,7 @@ export function registerAuth(app: FastifyInstance, pool: Pool, config: Config): 
     const hash = await hashPassword(body.password as string);
     // Both new and existing addresses get indistinguishable proof-shaped cookies.
     // The dummy proof cannot match any real user/token and preserves neutral registration.
+    let created = false;
     const proof = await transaction(pool, async db => {
       const userId = id('usr');
       const result = await db.query(`INSERT INTO users(id,email,email_normalized,display_name,locale,terms_version,terms_accepted_at)
@@ -76,8 +78,10 @@ export function registerAuth(app: FastifyInstance, pool: Pool, config: Config): 
       const queued = await queueAction(db, config, result.rows[0], 'verify_email');
       if (!queued) throw new Error('新账号验证任务未创建');
       await audit(db, userId, 'register', userId, request.id);
+      created = true;
       return { userId, tokenId: queued.tokenId, credential: registrationCredential(config, result.rows[0], hash), expires: queued.expires };
     });
+    if (created) recordSignup(pool,config,request);
     reply.setCookie(REGISTRATION_COOKIE, registrationProofCookie(config, proof), { ...cookieOptions, maxAge: 86400 });
     return reply.code(202).send(accepted);
   });

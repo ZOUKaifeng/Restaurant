@@ -4,7 +4,16 @@ export type Day = { day: string; users: number; restaurants: number };
 export type Overview = { metrics: Record<string, number>; days: Day[]; latest: Row[] };
 export type System = { services: Record<string,string | boolean>; queues: Record<string,number> };
 export type List = { rows: Row[]; page: number; has_more: boolean };
-export type Report = (Overview | System | List) & { deadline: string; generated_at: string };
+export type TrafficDay = {day:string;pv:number;uv:number;active:number;site_pv:number;forms:number};
+export type Traffic = {
+  start:string|null; days:TrafficDay[];
+  totals:{pv:number;uv:number;converted:number;dau:number;wau:number;mau:number};
+  segments:Array<{dimension:string;key:string;views:number}>;
+  sites:Array<{name:string;views:number;clicks:number;forms:number}>;
+  cohort:{registered:number;verified:number;created:number;published:number;paid:number};
+  retention:Array<{n:number;eligible:number;returned:number}>;
+};
+export type Report = (Overview | System | List | {traffic:Traffic}) & { deadline: string; generated_at: string };
 
 export class RequestError extends Error {
   constructor(readonly status: number) { super(String(status)); }

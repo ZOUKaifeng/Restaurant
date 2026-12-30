@@ -9,6 +9,7 @@ import type { Pool } from 'pg';
 import type { Config } from './config.js';
 import { randomUUID } from 'node:crypto';
 import { ApiError, errorBody } from './errors.js';
+import { registerPlatformTraffic } from './platform-traffic.js';
 import { registerAdmin } from './admin.js';
 import { registerAuth } from './auth.js';
 import { registerRestaurants } from './restaurant.js';
@@ -89,6 +90,7 @@ export function createApp({ pool, config }: { pool: Pool; config: Config }) {
   app.register(async routes => {
     registerAuth(routes, pool, config);
     registerAdmin(routes, pool, config);
+    registerPlatformTraffic(routes, pool, config);
     registerRestaurants(routes, pool, config);
     registerWebsiteLanguages(routes, pool, config);
     registerAssets(routes, pool, config);

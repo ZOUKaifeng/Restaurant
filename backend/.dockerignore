@@ -13,6 +13,9 @@
 !migrations/**
 !skills/
 !skills/**
+!geo/
+!geo/country.mmdb.gz
+!geo/README.md
 
 **/.env*
 **/.workbuddy

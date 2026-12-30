@@ -9,6 +9,7 @@ COPY scripts/ ./scripts/
 COPY contracts/ ./contracts/
 COPY migrations/ ./migrations/
 COPY skills/ ./skills/
+COPY geo/ ./geo/
 RUN npm run build && npm prune --omit=dev
 
 FROM node:22.22.2-bookworm-slim AS runtime
@@ -22,6 +23,7 @@ COPY --from=build --chown=node:node /app/contracts/ ./contracts/
 COPY --from=build --chown=node:node /app/migrations/ ./migrations/
 COPY --from=build --chown=node:node /app/skills/ ./skills/
 
+COPY --from=build --chown=node:node /app/geo/ ./geo/
 USER node
 EXPOSE 4000
 CMD ["node", "dist/src/index.js"]

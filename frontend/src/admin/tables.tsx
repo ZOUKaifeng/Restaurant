@@ -68,7 +68,7 @@ export const tables = {
   audit:{hint:'邮箱、操作代码或对象 ID',filter:['success','denied','failed'],
     columns:[['发生时间',r=>time(r.created_at)],['操作人',r=>pair(r.email||'系统',label(r.actor_type))],['操作',r=>label(r.action)],['对象',r=>pair(label(r.entity_type),r.entity_id)],['结果',status]]},
 } satisfies Record<string,Fields>;
-export type Section = keyof typeof tables | 'overview' | 'system';
+export type Section = keyof typeof tables | 'overview' | 'system' | 'traffic';
 export type Filters = { page: number; search: string; status: string; recent: boolean };
 export const initialFilters:Filters = {page:1,search:'',status:'',recent:false};
 export function Grid({columns,rows}:{columns:Column[];rows:Row[]}) {

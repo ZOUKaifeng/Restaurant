@@ -5,10 +5,11 @@ import OverviewView, { type Navigate } from './Overview';
 import { ListTools, ListResults, SystemView, initialFilters, type Section, time } from './tables';
 import { Icon, Wordmark } from './icons';
 import './admin.css';
+import { TrafficView, TrafficDates, type Range } from './Traffic';
 
-const names:Record<Section,string> = {overview:'数据总览', users:'用户管理', restaurants:'餐厅管理', websites:'网站管理',
+const names:Record<Section,string> = {overview:'数据总览', traffic:'流量分析', users:'用户管理', restaurants:'餐厅管理', websites:'网站管理',
   domains:'域名管理', usage:'AI 用量', credits:'积分管理', subscriptions:'订阅管理', system:'系统状态', audit:'操作日志'};
-const groups = [['平台',['overview','users','restaurants','websites','domains']],['用量与账单',['usage','credits','subscriptions']],['系统',['system','audit']]] as const;
+const groups = [['平台',['overview','traffic','users','restaurants','websites','domains']],['用量与账单',['usage','credits','subscriptions']],['系统',['system','audit']]] as const;
 function currentSection():Section {
   const key=location.hash.slice(1);
   return Object.hasOwn(names,key)?key as Section:'overview';
@@ -51,6 +52,7 @@ function Login({session,notice,onLogin,reload}:{session:Session|null;notice:stri
 
 function Console({session,reload}:{session:Session;reload:(note?:string)=>void}) {
   const [section,setSection]=useState(currentSection);
+  const [range,setRange]=useState<Range>();
   const [filters,setFilters]=useState(initialFilters);
   const [revision,refresh]=useState(0);
   const [result,setResult]=useState<Report|null>(null);
@@ -82,13 +84,13 @@ function Console({session,reload}:{session:Session;reload:(note?:string)=>void})
     document.addEventListener('visibilitychange',onVisible);
     return ()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',onVisible);};
   },[deadline,reload]);
-  const list=section!=='overview' && section!=='system';
+  const list=section!=='overview' && section!=='system' && section!=='traffic';
   useEffect(()=>{
     if(leaving) return;
     document.title=names[section]+' · Table Folk 管理台';
     const controller=new AbortController();
     setError('');
-    request<Report>('reports/'+section,session.csrf_token,list?filters:{},controller.signal).then(data=>{
+    request<Report>('reports/'+section,session.csrf_token,list?filters:section==='traffic'?range??{}:{},controller.signal).then(data=>{
       if(!controller.signal.aborted) {setResult(data);setDeadline(data.deadline);}
     }).catch(err=>{
       if(controller.signal.aborted) return;
@@ -96,7 +98,7 @@ function Console({session,reload}:{session:Session;reload:(note?:string)=>void})
       else setError(message(err));
     });
     return ()=>controller.abort();
-  },[section,filters,session,revision,leaving,list,reload]);
+  },[section,filters,session,revision,leaving,list,reload,range]);
   async function logout() {
     if(leaving) return;
     setLeaving(true);setOpen(false);setLogoutError('');setResult(null);
@@ -129,9 +131,11 @@ function Console({session,reload}:{session:Session;reload:(note?:string)=>void})
             <button aria-label="刷新数据" disabled={leaving||(!result&&!error)} onClick={update}><Icon name="refresh" size={15}/><span>刷新</span></button></div>
         </header>
         {logoutError && <p className="error" role="alert">{logoutError}</p>}
+        {section==='traffic' && <TrafficDates range={range} change={next=>{setResult(null);setRange(next);}}/>}
         {list && <ListTools key={section} section={section} filters={filters} change={next=>{setResult(null);setFilters({...next});}}/>}
         {error ? <div className="card empty" role="alert">{error}<button onClick={update}>重试</button></div>:
           !result?<div className="card empty" role="status">{leaving?'正在退出…':'正在读取数据…'}</div>:
+          'traffic' in result?<TrafficView data={result.traffic}/>:
           'metrics' in result?<OverviewView data={result} go={go}/>:
           'queues' in result?<SystemView data={result}/>:
           list?<ListResults section={section} filters={filters} data={result} change={next=>{setResult(null);setFilters(next);}}/>:null}

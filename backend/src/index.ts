@@ -18,6 +18,7 @@ async function main(): Promise<void> {
   const pool = createPool(config.databaseUrl);
   startupStage = 'APP_SETUP';
   const app = createApp({ pool, config });
+  let lastTrafficCleanup = 0;
   let lastPhotoCleanup = 0;
   let lastDomainCheck = 0;
   let domainFlight: Promise<void> | undefined;
@@ -45,6 +46,11 @@ async function main(): Promise<void> {
     if (!flight) {
       flight = (async () => {
         await closeInterruptedAiCalls(pool);
+        if (Date.now() - lastTrafficCleanup > 3600000) {
+          lastTrafficCleanup = Date.now();
+          await pool.query("DELETE FROM platform_traffic WHERE occurred_at < now()-interval '120 days'")
+            .catch(() => process.stderr.write('平台流量清理未完成，下次重试\n'));
+        }
         if (Date.now() - lastPhotoCleanup > 60000) {
           lastPhotoCleanup = Date.now();
           await cleanupPhotos(pool, config).catch(() => { process.stderr.write('图片候选清理暂未完成，将在下次清理时重试\n'); });

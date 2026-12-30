@@ -22,7 +22,7 @@ const uid = id('usr');
 let api: FastifyInstance, pool: Pool, owner: Pool;
 const prefix = '/api/v1/admin';
 const emails = ['admin','support','none'].map(role => role+'@example.test');
-const tables = 'website_domains,photo_candidates,conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,website_model_calls,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_jobs,website_versions,website_agents,asset_references,asset_upload_intents,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
+const tables = 'platform_traffic,website_domains,photo_candidates,conversation_events,conversation_calls,conversation_actions,conversation_turns,ai_calendar_credit_grants,website_content_actions,website_version_sources,billing_subscriptions,billing_offer_grants,ai_quota_ledger,ai_quota_periods,ai_model_calls,billing_accounts,analytics_events,analytics_daily,website_model_calls,menu_jobs,menu_drafts,website_publish_actions,website_publications,website_jobs,website_versions,website_agents,asset_references,asset_upload_intents,assets,reservations,reservation_events,reservation_access_tokens,audit_logs,email_outbox,opening_hours,restaurant_members,auth_tokens,auth_sessions,auth_identities,restaurants,users';
 before(async () => {
   ({ pool, owner } = await createTestDatabasePools(scope));
   await migrate(owner, 'restaurant_test_app');
@@ -140,6 +140,56 @@ test('十个模块只返回指定字段，筛选、翻页、空结果和审计�
   assert.equal((await owner.query('SELECT count(*)::int AS n FROM ai_quota_ledger')).rows[0].n,1);
   await assert.rejects(pool.query('SELECT changed_fields FROM audit_logs'),{code:'42501'});
   await assert.rejects(pool.query("UPDATE users SET platform_role='admin' WHERE id=$1",[uid]),{code:'42501'});
+});
+test('流量报告隔离管理域名，按访客和账号去重，忽略跟踪退出及伪造的注册',async()=>{
+  const auth=await signedIn();
+  assert.equal((await report(headers,'traffic')).statusCode,401);
+  for(const invalid of [{from:'2026-02-30',to:'2026-03-01'},{from:'2000-01-01',to:'2001-01-01'},{to:'tomorrow'},{email:'x'}])
+    assert.equal((await report(auth,'traffic',invalid)).statusCode,400);
+  const init=await api.inject({url:'/api/v1/auth/csrf',headers:{origin:env.APP_ORIGIN}});
+  const flow=init.cookies[0],cookie=flow.name+'='+flow.value;
+  const base={cookie,origin:env.APP_ORIGIN,'x-csrf-token':init.json().csrf_token,'user-agent':'Mobile Safari','x-real-ip':'8.8.8.8'};
+  const view=(payload:object,extra:Record<string,string>={})=>api.inject({url:'/api/v1/traffic/view',method:'POST',headers:{...base,...extra},payload});
+  const first={id:'aa77d212-7777-4321-8888-1234567890ab',page:'home',channel:'search'};
+  assert.equal((await view(first,{origin:env.ADMIN_ORIGIN})).statusCode,403);
+  assert.equal((await view({...first,page:'signup'})).statusCode,400);
+  assert.equal((await view({...first,url:'/secret'})).statusCode,400);
+  for(const extra of [{dnt:'1'},{'sec-gpc':'1'},{'user-agent':'crawler'}] as Record<string,string>[]) {
+    assert.equal((await view(first,extra)).cookies.length,0);
+  }
+  assert.equal((await owner.query('SELECT 1 FROM platform_traffic')).rowCount,0);
+  const saved=await view(first);
+  assert.equal(saved.statusCode,204,saved.body);
+  const visit=saved.cookies[0];
+  assert.ok(visit.httpOnly&&visit.secure&&!visit.domain);
+  const next={cookie:cookie+'; '+visit.name+'='+visit.value};
+  assert.equal((await view(first,next)).statusCode,204);
+  assert.equal((await view({...first,id:'aa77d212-7777-4321-8888-1234567890ac',page:'pricing'},next)).statusCode,204);
+  await owner.query(`INSERT INTO platform_traffic(event_id,visitor,account,page,channel,device,country,occurred_at)
+    SELECT gen_random_uuid(),repeat('a',64),repeat('b',64),'app','internal','desktop','GB',now()-n*interval '1 day'
+    FROM unnest(ARRAY[0,0,1,7,8,29]) n`);
+  const result=await report(auth,'traffic');
+  assert.equal(result.statusCode,200,result.body);
+  const {traffic}=result.json();
+  assert.equal(traffic.days.length,7);
+  assert.deepEqual(traffic.totals,{pv:5,uv:2,converted:0,dau:1,wau:1,mau:1});
+  assert.ok(traffic.segments.some((s:{key:string;views:number})=>s.key==='mobile'&&s.views===2));
+  assert.equal(traffic.days.at(-1).pv,4);
+  assert.doesNotMatch(result.body,/8\.8\.8\.8|Safari|aaaaaaaaaaaaaaaa|example\.test/);
+  const create=()=>api.inject({url:'/api/v1/auth/register',method:'POST',headers:{...base,...next},
+    payload:{email:'new-visitor@example.test',password,locale:'en',terms_version:'terms-v1',accepted_terms:true}});
+  assert.equal((await create()).statusCode,202);
+  assert.equal((await create()).statusCode,202);
+  const iso=(ago:number)=>new Date(Date.now()-ago*86400000).toISOString().slice(0,10);
+  const period=(await report(auth,'traffic',{from:iso(9),to:iso(0)})).json().traffic;
+  assert.equal(period.totals.converted,1);
+  assert.equal(period.totals.pv,7);
+  assert.equal(period.cohort.registered,24);
+  assert.equal(period.cohort.verified,3);
+  assert.equal((await owner.query("SELECT 1 FROM platform_traffic WHERE page='signup'")).rowCount,1);
+  for(const n of [1,7]) assert.deepEqual(period.retention.find((r:{n:number})=>r.n===n),{n,eligible:1,returned:1});
+  assert.equal((await pool.query('DELETE FROM platform_traffic')).rowCount,0);
+  await assert.rejects(pool.query("UPDATE platform_traffic SET country='US'"),{code:'42501'});
 });
 test('空闲、绝对超时和撤销管理员权限都会终止会话，重新授权不会复活旧会话',async () => {
   const stale = await signedIn();
