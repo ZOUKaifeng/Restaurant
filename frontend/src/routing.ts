@@ -1,10 +1,11 @@
 export type Page = 'home' | 'examples' | 'app' | 'login' | 'register' | 'forgot' | 'resend' | 'verify' | 'reset' | 'sessions' | 'usage' | 'pricing' | 'billing' | 'terms' | 'privacy' | 'not-found';
+export const billingPlansPath = '/account/billing/plans';
 export interface RouteState { page: Page; path: string; token: string | null }
 
 export function readRoute(): RouteState {
   const path = window.location.pathname;
   const pages: Record<string, Page> = {
-    '/': 'home', '/examples': 'examples', '/pricing': 'pricing', '/account/billing': 'billing', '/app': 'app', '/app/restaurants': 'app',
+    '/': 'home', '/examples': 'examples', '/pricing': 'pricing', '/account/billing': 'billing', [billingPlansPath]: 'billing', '/app': 'app', '/app/restaurants': 'app',
     '/app/reservations': 'app', '/app/analytics': 'app',
     '/auth/login': 'login', '/auth/register': 'register',
     '/auth/forgot': 'forgot', '/auth/resend': 'resend', '/auth/verify': 'verify', '/auth/reset': 'reset', '/account/sessions': 'sessions', '/account/usage': 'usage',

@@ -222,18 +222,18 @@ test('Billing hooks展示真实配置额度，暂停后同user只新GET，旧晚
   assert.equal(requests('overview').length, 3); assert.equal(requests('catalog').length, 0); calls.forEach(checkGet);
 });
 test('Billing配置余额user首次render、expiry和卸载隔离，不渲染未校验quota', async () => {
-  setup(catalog(), testOverview()); const h = billingReader(); await h.settle(); assert.match(h.text(), /10,000/);
+  setup(catalog(), testOverview()); const h = overviewReader(); await h.settle(); assert.match(h.text(), /10,000/);
   setup(); h.renderProps({ userId: UID2 }); assert.doesNotMatch(h.text(), /10,000|Test allowance/); h.commit(); await h.settle(); assert.match(h.text(), /No credit allowance yet/);
   setup(catalog(), testOverview()); h.setProps({ userId: UID }); await h.settle(); assert.match(h.text(), /10,000/);
   transport.notifySessionExpired(); h.commit(); assert.doesNotMatch(h.text(), /10,000|Test allowance/); h.unmount();
-  const late = deferred(); responder = () => late.promise; const fresh = billingReader(); fresh.unmount(); const updates = fresh.updates.length;
+  const late = deferred(); responder = () => late.promise; const fresh = overviewReader(); fresh.unmount(); const updates = fresh.updates.length;
   late.resolve(response(testOverview())); await turn(); assert.equal(fresh.updates.length, updates);
-  setup(catalog(), testOverview({ available: null })); const invalid = billingReader(); await invalid.settle();
+  setup(catalog(), testOverview({ available: null })); const invalid = overviewReader(); await invalid.settle();
   assert.match(invalid.text(), /failed validation/); assert.doesNotMatch(invalid.text(), /10,000|Test allowance|No credit allowance yet/);
 });
 test('真实ReactDOM Billing与TokenBalance hooks读取配置number、不启动浏览器、不接模型或支付', async () => {
   setup(catalog(), testOverview({ consumed: 0.01, available: 9999.99 }));
-  const b = await reactRoot(billing.default, { userId: UID, active: true, busy: false, navigate() {} });
+  const b = await reactRoot(billing.default, { plans: true, userId: UID, active: true, busy: false, navigate() {} });
   try {
     await b.settle(); assert.match(b.text(), /Credits left9,999.99/); assert.match(b.text(), /Used credits0.01/);
     await b.setProps({ active: false }); assert.equal(b.text(), '');
@@ -563,9 +563,10 @@ test('Billing 新账户正常显示无订阅与未配置积分，不造零余额
   const creditSection = nodes(parseFragment(html), node => node.tagName === 'section' && attr(node, 'aria-label') === 'Credits')[0];
   assert.doesNotMatch(text(creditSection), /\b0\b/);
   setup(); const paths = [], h = billingReader({ busy: true, navigate: path => paths.push(path) }); await h.settle();
-  assert.match(h.text(), /No subscription/); assert.match(h.text(), /2,000 AI credits per month/); assert.equal(requests('overview').length, 1); assert.equal(requests('catalog').length, 1); calls.forEach(checkGet);
-  h.setProps({ busy: false }); const links = h.elements(node => node.type === 'a'); assert.deepEqual(links.map(node => node.props.href), ['/pricing', '/account/usage']);
-  links[0].props.onClick({ button: 0, preventDefault() {} }); assert.deepEqual(paths, ['/pricing']); assert.equal(calls.length, 2);
+  assert.match(h.text(), /No purchases yet/); assert.doesNotMatch(h.text(), /No subscription|2,000 AI credits per month/);
+  assert.equal(requests('overview').length, 1); assert.equal(requests('catalog').length, 0); calls.forEach(checkGet);
+  h.setProps({ busy: false }); const links = h.elements(node => node.type === 'a'); assert.deepEqual(links.map(node => node.props.href), ['/account/billing/plans']);
+  links[0].props.onClick({ button: 0, preventDefault() {} }); assert.deepEqual(paths, ['/account/billing/plans']); assert.equal(calls.length, 1);
   const record = billingMarkup(overview({ account: account(), subscription: subscription({ status: 'active', period_start: NOW, period_end: '2026-04-01T10:00:00.123456Z' }) }));
   assert.match(record, /Recorded subscription/); assert.match(record, /not proof of payment or entitlement/); assert.doesNotMatch(record, /Current plan|No active subscription/);
   assert.match(record, /Build/); assert.match(record, /\$29\.00/); assert.match(record, /UTC/);
@@ -594,7 +595,7 @@ test('Billing hook 暂停立即隐藏私有数据并 abort；resume 同 user 也
 });
 test('Billing user 切换首次 render 隔离；旧请求在 cleanup 前到达也不 setState', async () => {
   const late = deferred(); responder = request => request.url.endsWith('/catalog') ? response(catalog()) : late.promise;
-  const h = billingReader(); await h.settle();
+  const h = overviewReader(); await h.settle();
   h.renderProps({ userId: UID2 }); const count = h.updates.length;
   late.resolve(response(overview({ account: account(), subscription: subscription({ plan_name: 'OLD PRIVATE' }) }))); await turn(); assert.equal(h.updates.length, count);
   setup(catalog(), overview({ account: account(), subscription: subscription({ plan_name: 'SECOND USER' }) })); h.commit(); await h.settle();
@@ -602,13 +603,13 @@ test('Billing user 切换首次 render 隔离；旧请求在 cleanup 前到达�
 });
 test('会话 expiry 撤下已读 Billing，迟到响应不恢复 private data，公共价格保留', async () => {
   setup(catalog(), overview({ account: account(), subscription: subscription({ plan_name: 'PRIVATE PLAN' }), seed_eligibility: 'approved' }));
-  const h = billingReader(), p = pricingReader({ authenticated: true, userId: UID }); await h.settle(); await p.settle();
+  const h = overviewReader(), p = pricingReader({ authenticated: true, userId: UID }); await h.settle(); await p.settle();
   assert.match(h.text(), /PRIVATE PLAN/); assert.doesNotMatch(p.text(), /Seed eligibility approved/);
   transport.notifySessionExpired(); h.commit(); p.commit(); assert.doesNotMatch(h.text(), /PRIVATE PLAN|Recorded subscription/); assert.doesNotMatch(p.text(), /Seed eligibility approved|\$39\.90/); assert.match(p.text(), /\$9\.90/);
   assert.match(h.text(), /session has expired/);
   h.unmount(); p.unmount(); const late = deferred();
   responder = request => request.url.endsWith('/catalog') ? response(catalog()) : late.promise;
-  const fresh = billingReader(); await fresh.settle();
+  const fresh = overviewReader(); await fresh.settle();
   transport.notifySessionExpired(); fresh.commit(); const count = fresh.updates.length;
   late.resolve(response(overview({ account: account(), subscription: subscription({ plan_name: 'EXPIRED LATE PRIVATE' }) }))); await fresh.settle();
   assert.equal(fresh.updates.length, count); assert.doesNotMatch(fresh.text(), /EXPIRED LATE PRIVATE/);
@@ -626,7 +627,7 @@ test('Pricing 接口失败不回落硬编码价格，卸载 catalog late 包不 
 });
 test('真实 ReactDOM 订阅与额度独立，失效后撤下账单', async () => {
   setup(catalog(), overview({ account: account(), subscription: subscription({ status: 'active', paid_through: null }), seed_eligibility: 'approved' }));
-  const b = await reactRoot(billing.default, { navigate() {}, busy: false, active: true, userId: UID });
+  const b = await reactRoot(billing.default, { plans: true, navigate() {}, busy: false, active: true, userId: UID });
   try {
     await b.settle(); assert.match(b.text(), /Recorded subscription/); assert.match(b.text(), /not proof of payment or entitlement/);
     assert.match(b.text(), /No credit allowance yet/); assert.match(b.text(), /Paid throughNot set/); assert.doesNotMatch(b.text(), /Current plan|Payment successful/);
@@ -698,9 +699,13 @@ test('报价缺失不显示历史价格，目录请求失败可重试，重试�
 });
 test('账单读取与公开价格独立，目录故障仍能查看本人测试余额', async () => {
   responder = request => request.url.endsWith('/catalog') ? response({}, 503) : response(testOverview());
-  const h = billingReader(); await h.settle();
-  assert.match(h.text(), /Credits left10,000/); assert.match(h.text(), /Unable to load/);
-  assert.doesNotMatch(h.text(), /\$|Choose Build/); calls.forEach(checkGet);
+  const h = await reactRoot(billing.default, { navigate() {}, busy: false, active: true, userId: UID });
+  try {
+    await h.settle(); assert.match(h.text(), /No purchases yet/); assert.equal(requests('catalog').length,0);
+    await h.setProps({plans:true}); await h.settle();
+    assert.match(h.text(), /Credits left10,000/); assert.match(h.text(), /Unable to load/);
+    assert.doesNotMatch(h.text(), /\$|Choose Build/); calls.forEach(checkGet);
+  } finally { await h.unmount(); }
 });
 for (const [policy, days, expected] of [['unconfirmed', null, 'Validity to be confirmed'], ['never_expires', null, 'No expiry'], ['days', 30, '30 days']]) test(`积分包 ${policy} 有效期契约完整保留并按真实策略展示 ${expected}`, async () => {
   const data = packCatalog([creditPack({ validity_policy: policy, validity_days: days })]);
@@ -778,4 +783,39 @@ test('沙箱支付写请求必须有 CSRF，拒绝非 PayPal Sandbox 的跳转',
     assert.equal(req.options.headers.get('X-CSRF-Token'), 'csrf-fixture-'.repeat(4));
     assert.deepEqual(JSON.parse(req.options.body), {item_id,request_key});
   }
+});
+
+test('Billing 只列已成交记录，付款、未完成订单、余额和目录在二级页，返回后重新读账单', async () => {
+  const wallet = sandboxData();
+  wallet.orders[0].status = 'pending';
+  wallet.orders[0].name = 'Pending order';
+  wallet.receipts.push({ ...wallet.receipts[0], id: 'SECOND123', name: '500 credits', status: 'refunded', amount_minor: 700, expires_at: null });
+  setup(catalog(), overview({ account: account(), paypal_sandbox: wallet }));
+  const b = await reactRoot(billing.default, { userId: UID, active: true, busy: false, navigate() {} });
+  try {
+    await b.settle();
+    assert.match(b.text(), /Purchase history/); assert.match(b.text(), /Paid\$29.00/); assert.match(b.text(), /Refunded\$7.00/);
+    assert.doesNotMatch(b.text(), /Pending order|Resume PayPal|Subscribe to|Buy for|Test allowance|Simulated AI credits/);
+    assert.equal(requests('catalog').length,0);
+    await b.setProps({plans:true}); await b.settle();
+    assert.match(b.text(), /Back to billing/); assert.match(b.text(), /Resume PayPal/); assert.match(b.text(), /Buy for/);
+    assert.doesNotMatch(b.text(), /Purchase history/); assert.equal(requests('catalog').length,1);
+    wallet.receipts[0].status = 'review';
+    await b.setProps({plans:false}); await b.settle();
+    assert.match(b.text(), /Under review/); assert.equal(requests('overview').length,3);
+    await React.act(async () => { transport.notifySessionExpired(); });
+    assert.doesNotMatch(b.text(), /Under review|Refunded|Build|\$7.00/);
+  } finally { await b.unmount(); }
+});
+test('付款二级页可直接访问并沿用受保护的 billing 路由，移除 PayPal 令牌', () => {
+  const routing = load('routing.ts');
+  window.location.pathname = '/account/billing/plans';
+  assert.equal(routing.readRoute().page,'billing');
+  window.location.pathname = '/account/billing';
+  const order = sandboxData().orders[0].id;
+  window.location.search = '?checkout=' + order + '&result=return&token=secret&PayerID=private';
+  let path;
+  window.history = { replaceState(_state, _title, url) { path = url; } };
+  routing.readRoute();
+  assert.equal(path, '/account/billing?checkout=' + order + '&result=return');
 });

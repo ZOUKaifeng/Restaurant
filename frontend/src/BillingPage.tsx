@@ -1,4 +1,5 @@
-import { SandboxBilling } from './SandboxBilling';
+import { billingPlansPath } from './routing';
+import { PurchaseHistory, SandboxBilling } from './SandboxBilling';
 import { useEffect, useRef, useState } from 'react';
 import { CatalogPreview, useCatalog } from './PricingPage';
 import { onSessionExpired } from './api';
@@ -7,7 +8,7 @@ import { creditPeriodRange } from './usage-credits';
 import { PageLink, type Navigate } from './ui';
 import './billing-page.css';
 
-export type BillingPageProps = { userId: string; busy: boolean; active: boolean; navigate: Navigate };
+export type BillingPageProps = { plans?: boolean; userId: string; busy: boolean; active: boolean; navigate: Navigate };
 type OverviewState = { scope: number; data: BillingOverview | null; loading: boolean; error: string | null };
 
 export function useBillingOverview(userId: string | null, active: boolean): OverviewState {
@@ -86,26 +87,44 @@ export function BillingOverviewView({ overview }: { overview: BillingOverview })
   </div>;
 }
 
-function BillingReader({ userId, busy, navigate }: Omit<BillingPageProps, 'active'>) {
-  const state = useBillingOverview(userId, true);
+function PlanOptions({ overview, busy }: { overview: BillingOverview; busy: boolean }) {
   const pricing = useCatalog();
+  if (overview.paypal_sandbox) return <SandboxBilling initial={overview.paypal_sandbox} pricing={pricing} busy={busy} />;
+  return <>
+    <section className="billing-compare" aria-label="Plan preview">
+      <p className="billing-muted">Preview monthly prices in USD. Payments are not enabled.</p>
+      <CatalogPreview state={pricing} />
+    </section>
+    {(overview.subscription || overview.credits.status === 'development_test') &&
+      <details className="billing-details"><summary>Account details</summary>
+        <BillingOverviewView overview={overview} />
+      </details>}
+  </>;
+}
+
+function BillingReader({ userId, busy, navigate, plans }: Omit<BillingPageProps, 'active'>) {
+  const state = useBillingOverview(userId, true);
+  const wallet = state.data?.paypal_sandbox;
   return <div className="billing-page account-billing">
-    <header className="billing-heading"><div><p className="billing-eyebrow">Account</p><h1>Billing</h1></div>
-      <nav className="billing-links" aria-label="Billing navigation"><PageLink href="/pricing" navigate={navigate} disabled={busy}>View public pricing</PageLink><PageLink href="/account/usage" navigate={navigate} disabled={busy}>Credit usage</PageLink></nav>
+    <header className="billing-heading">
+      {plans ? <div>
+        <PageLink href="/account/billing" navigate={navigate} disabled={busy}>← Back to billing</PageLink>
+        <h1 tabIndex={-1}>Plans &amp; credits</h1>
+      </div> : <>
+        <h1 tabIndex={-1}>Billing</h1>
+        <PageLink href={billingPlansPath} navigate={navigate} disabled={busy} className="billing-primary">
+          Plans &amp; credits <span aria-hidden="true">→</span>
+        </PageLink>
+      </>}
     </header>
     {state.loading && <p className="billing-read-status" role="status">Loading billing…</p>}
     {state.error && <p className="billing-error" role="alert">{state.error}</p>}
-    {state.data?.paypal_sandbox ? <SandboxBilling initial={state.data.paypal_sandbox} pricing={pricing} busy={busy} /> : state.data && <>
-      <BillingOverviewView overview={state.data} />
-      <section className="billing-compare" aria-label="Plan preview">
-        <h2>Plans &amp; credits</h2>
-        <p className="billing-muted">Preview monthly prices in USD. Payments are not enabled.</p>
-        <CatalogPreview state={pricing} />
-      </section>
-    </>}
+    {state.data && (plans ? <PlanOptions overview={state.data} busy={busy} />
+      : wallet ? <SandboxBilling initial={wallet} busy={busy} />
+      : <PurchaseHistory />)}
   </div>;
 }
 
 export default function BillingPage({ active, ...props }: BillingPageProps) {
-  return active ? <BillingReader key={props.userId} {...props} /> : null;
+  return active ? <BillingReader key={props.plans ? props.userId + '/plans' : props.userId} {...props} /> : null;
 }

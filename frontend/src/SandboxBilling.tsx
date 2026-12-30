@@ -11,7 +11,7 @@ const statuses: Record<string,string> = {
 const date = (value: string) => new Date(value).toLocaleDateString('en-US', { dateStyle: 'medium' });
 const open = (order: SandboxOrder) => ['creating','pending','approved','active','suspended','past_due'].includes(order.status);
 
-type Props = { initial: SandboxWallet; pricing: ReturnType<typeof useCatalog>; busy: boolean };
+type Props = { initial: SandboxWallet; pricing?: ReturnType<typeof useCatalog>; busy: boolean };
 export function SandboxBilling({ initial, pricing, busy }: Props) {
   const [wallet, setWallet] = useState<SandboxWallet | undefined>(initial);
   const [message, setMessage] = useState('');
@@ -31,7 +31,7 @@ export function SandboxBilling({ initial, pricing, busy }: Props) {
       if (controller.signal.aborted) return;
       // A provider request may have completed even if we lost the response.
       try { setWallet((await readOverview(controller.signal)).paypal_sandbox); } catch { /* keep last known data */ }
-      if (!controller.signal.aborted) setMessage('Could not confirm this action. Check the order status before trying again.');
+      if (!controller.signal.aborted) setMessage('Could not confirm this action. Check the order under Plans & credits before trying again.');
     } finally {
       if (flight.current === controller) {
         flight.current = null;
@@ -54,7 +54,9 @@ export function SandboxBilling({ initial, pricing, busy }: Props) {
       if (signal.aborted) return;
       setWallet(updated);
       const match = updated?.orders.find(o => o.id === order.id);
-      if (match) setMessage(match.name + ' · ' + statuses[match.status]);
+      if (match && (pricing || !['completed', 'active'].includes(match.status))) {
+        setMessage(match.name + ' · ' + statuses[match.status]);
+      }
     });
   }
   useEffect(() => {
@@ -65,7 +67,7 @@ export function SandboxBilling({ initial, pricing, busy }: Props) {
       window.history.replaceState(window.history.state, '', window.location.pathname);
       if (!order) return;
       if (params.get('result') === 'return') manage(order, 'sync');
-      if (params.get('result') === 'cancel') setMessage('You left PayPal. You can resume an unfinished checkout below.');
+      if (params.get('result') === 'cancel') setMessage('You left PayPal. Open Plans & credits to resume checkout.');
     }, 0);
     return () => {
       window.clearTimeout(timer);
@@ -75,6 +77,11 @@ export function SandboxBilling({ initial, pricing, busy }: Props) {
   }, [initial]);
 
   if (!wallet) return <p role="status">Sandbox access has ended. Reload to see your billing details.</p>;
+  if (!pricing) return <>
+    <div role="status" className="sandbox-notice">{working ? 'Checking your sandbox payment…' : message}</div>
+    <PurchaseHistory wallet={wallet} />
+  </>;
+
   const current = wallet.orders.filter(open);
   const subscription = current.find(o => o.kind === 'subscription');
   const pack = current.find(o => o.kind === 'pack');
@@ -115,14 +122,6 @@ export function SandboxBilling({ initial, pricing, busy }: Props) {
     </div>
     {pack && <section className="sandbox-row"><strong>{pack.name} · {money(pack.amount_minor)}</strong>
       <span>{statuses[pack.status]}</span>{controls(pack)}</section>}
-    {wallet.receipts.length > 0 && <section className="sandbox-history" aria-label="Recent transactions">
-      <p className="billing-label">Recent sandbox transactions</p>
-      {wallet.receipts.map(r => <div className="sandbox-row" key={r.id}>
-        <span>{date(r.paid_at)}</span><strong>{r.name}</strong>
-        <span className="billing-muted">{r.expires_at ? 'Period ends ' + date(r.expires_at) : 'One-time purchase'}</span>
-        <span>{money(r.amount_minor)} · {statuses[r.status]}</span>
-      </div>)}
-    </section>}
     {wallet.orders.some(o => !open(o)) && <details className="billing-details">
       <summary>Past orders</summary>
       {wallet.orders.filter(o => !open(o)).map(o => <div key={o.id} className="sandbox-row">
@@ -131,7 +130,6 @@ export function SandboxBilling({ initial, pricing, busy }: Props) {
       </div>)}
     </details>}
     {wallet.allow_checkout ? <section className="billing-compare">
-      <h2>Plans &amp; credits</h2>
       <p className="billing-muted">Sandbox prices in USD. Plans renew monthly until cancelled. Credit packs are one-time purchases.</p>
       <CatalogPreview state={pricing} checkout={(id,kind,title) => {
         const existing = kind === 'pack' ? pack : subscription;
@@ -140,4 +138,29 @@ export function SandboxBilling({ initial, pricing, busy }: Props) {
       }}/>
     </section> : <p className="sandbox-notice">New sandbox purchases are paused.</p>}
   </div>;
+}
+
+export function PurchaseHistory({ wallet }: { wallet?: SandboxWallet }) {
+  const receipts = wallet?.receipts ?? [];
+  return <section className="purchase-history" aria-label="Purchase history">
+    <div className="purchase-heading">
+      <h2>{receipts.length === 20 ? 'Latest 20 purchases' : 'Purchase history'}</h2>
+      {wallet && <span className="purchase-sandbox">Sandbox · Test payments only</span>}
+    </div>
+    {receipts.length === 0 ? <div className="purchase-empty">
+      <svg aria-hidden="true" width="40" height="40" viewBox="0 0 40 40" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round">
+        <path d="M9 4h22v32l-5.5-4-5.5 4-5.5-4L9 36V4Zm6 9h10m-10 6h10m-10 6h5" />
+      </svg>
+      <p>No purchases yet</p>
+      <p className="billing-muted">Your plan payments and credit purchases will appear here.</p>
+    </div> : <table>
+      <thead><tr><th scope="col">Date</th><th scope="col">Purchase</th><th scope="col">Status</th><th scope="col">Amount (USD)</th></tr></thead>
+      <tbody>{receipts.map(r => <tr key={r.id}>
+        <td><time dateTime={r.paid_at}>{date(r.paid_at)}</time></td>
+        <th scope="row">{r.name}<small>{r.expires_at ? 'Monthly plan · Through ' + date(r.expires_at) : 'One-time purchase'}</small></th>
+        <td><span className="purchase-state" data-state={r.status}>{statuses[r.status]}</span></td>
+        <td>{money(r.amount_minor)}</td>
+      </tr>)}</tbody>
+    </table>}
+  </section>;
 }

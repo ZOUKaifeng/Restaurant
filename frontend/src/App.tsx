@@ -10,7 +10,7 @@ import UsagePage from './UsagePage';
 import PricingPage from './PricingPage';
 import BillingPage from './BillingPage';
 import TokenBalance from './TokenBalance';
-import { readRoute } from './routing';
+import { billingPlansPath, readRoute } from './routing';
 import type { RouteState } from './routing';
 import type { CurrentUser, RegistrationPolicy, SessionView } from './types';
 import { ActionFeedback, ErrorNotice, PageLink, useAction } from './ui';
@@ -209,7 +209,7 @@ export default function App({ initialRoute }: { initialRoute: RouteState }) {
             {!session && <AuthView key="reauthenticate" route={{ page: 'login', path: '/auth/login', token: null }} policy={policy} policyError={policyError} policyLoading={policyLoading} reloadPolicy={reloadPolicy} navigate={navigate} busy={busy} onBusyChange={setChildBusy} onLogin={loggedIn} onConsumed={() => undefined} />}
             <div key="saved-workspace" hidden={!session}><Dashboard key={workspaceSession.user.id} user={workspaceSession.user} headerTarget={workspaceHeaderTarget} routePath={route.path} mode={route.path === '/app/reservations' ? 'reservations' : route.path === '/app/analytics' ? 'analytics' : 'restaurants'} active={Boolean(session)} locales={policy?.supported_locales ?? []} busy={busy || !session} onBusyChange={workspaceBusyChanged} onDirtyChange={setChildDirty} /></div>
           </>
-          : route.page === 'billing' && session ? <BillingPage key={session.user.id} userId={session.user.id} active={true} busy={busy} navigate={navigate} />
+          : route.page === 'billing' && session ? <BillingPage key={session.user.id} plans={route.path === billingPlansPath} userId={session.user.id} active={true} busy={busy} navigate={navigate} />
           : route.page === 'usage' && session ? <UsagePage key={session.user.id} userId={session.user.id} active={true} busy={busy} />
           : route.page === 'sessions' && session ? <SessionSettings user={session.user} busy={busy} onBusyChange={setChildBusy} onLoggedOut={() => loggedOut(true)} />
           : <AuthView key={authRoute.page} route={authRoute} policy={policy} policyError={policyError || policyAction.error} policyLoading={policyLoading || policyAction.pending} reloadPolicy={reloadPolicy} navigate={navigate} busy={busy} onBusyChange={setChildBusy} onLogin={loggedIn} onConsumed={(reset) => { setRoute((current) => ({ ...current, token: null })); if (reset) setSession(null); }} />}
